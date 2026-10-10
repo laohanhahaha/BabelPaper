@@ -1,0 +1,36 @@
+{
+  "name": "@babelpaper/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BabelPaper — structure-preserving AI paper translator",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "node scripts/electron-vite.mjs dev",
+    "build": "electron-vite build",
+    "preview": "node scripts/electron-vite.mjs preview",
+    "typecheck": "tsc -p tsconfig.node.json && tsc -p tsconfig.web.json && tsc -p tsconfig.test.json",
+    "test": "vitest run",
+    "postinstall": "node scripts/copy-pdfjs-assets.mjs",
+    "predev": "node scripts/copy-pdfjs-assets.mjs",
+    "prebuild": "node scripts/copy-pdfjs-assets.mjs",
+    "start": "node scripts/electron-vite.mjs preview"
+  },
+  "dependencies": {
+    "@babelpaper/core": "workspace:*",
+    "pdfjs-dist": "6.4.299",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "zustand": "5.0.15"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "electron": "44.7.0",
+    "electron-vite": "5.0.0",
+    "typescript": "6.0.3",
+    "vite": "7.3.7",
+    "vitest": "4.1.11"
+  }
+}

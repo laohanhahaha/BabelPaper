@@ -1,0 +1,69 @@
+import { useDocumentStore } from '../store/documentStore';
+import { useSettingsStore } from '../store/settingsStore';
+import { useUiStore } from '../store/uiStore';
+import { useAnnotationStore } from '../store/annotationStore';
+import { useTranslationProgress } from './TitleBar';
+
+const PROVIDER_LABEL: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  gemini: 'Gemini',
+  'openai-compatible': 'OpenAI 兼容',
+};
+
+export function StatusBar() {
+  const engine = useDocumentStore((s) => s.engine);
+  const doc = useDocumentStore((s) => s.doc);
+  const pages = useDocumentStore((s) => s.pages.length);
+  const analyzedPages = useDocumentStore((s) => s.pageBlocks.filter(Boolean).length);
+  const usage = useDocumentStore((s) => s.usage);
+  const settings = useSettingsStore((s) => s.settings.model);
+  const budget = settings.budget;
+  const keyConfigured = useSettingsStore((s) => s.keyStatus.configured);
+  const annotations = useAnnotationStore((s) => s.annotations.length);
+  const currentPage = useUiStore((s) => s.currentPage);
+  const syncScroll = useUiStore((s) => s.syncScroll);
+  const layoutMode = useUiStore((s) => s.layoutMode);
+  const set = useUiStore((s) => s.set);
+  const progress = useTranslationProgress();
+  const ratio = progress.total ? progress.committed / progress.total : 0;
+
+  return (
+    <footer className="statusbar">
+      <span className="sb-item" title={engine?.simulated ? '未接入真实模型，译文为占位文本' : undefined}>
+        <span className={`dot ${engine?.simulated ? 'sim' : keyConfigured ? 'ok' : 'off'}`} />
+        {engine?.simulated ? '模拟引擎' : `${PROVIDER_LABEL[settings.provider]} · ${settings.translationModel}`}
+      </span>
+      {doc && (
+        <>
+          <span className="sb-item">
+            第 {currentPage + 1} / {pages} 页
+          </span>
+          {analyzedPages < pages && (
+            <span className="sb-item">
+              解析 {analyzedPages}/{pages}
+            </span>
+          )}
+          <span className="sb-item sb-progress" title={`${progress.committed} 已完成 · ${progress.translating} 翻译中 · ${progress.failed} 失败`}>
+            <span className="bar">
+              <span style={{ width: `${ratio * 100}%` }} />
+            </span>
+            翻译 {progress.committed}/{progress.total}
+            {progress.failed > 0 && <span className="sb-failed"> · {progress.failed} 失败</span>}
+          </span>
+          <span className={`sb-item${budget > 0 && usage.cost > budget ? ' over' : ''}`} title={`输入 ${usage.inputTokens.toLocaleString()} · 输出 ${usage.outputTokens.toLocaleString()} tokens`}>
+            ≈ ¥{usage.cost.toFixed(2)}
+            {budget > 0 && <span className="muted"> / {budget.toFixed(0)}</span>}
+          </span>
+          <span className="sb-item">批注 {annotations}</span>
+        </>
+      )}
+      <span className="sb-spacer" />
+      {doc && layoutMode === 'faithful' && (
+        <button className={`sb-toggle${syncScroll ? ' on' : ''}`} onClick={() => set({ syncScroll: !syncScroll })} title="Ctrl+L">
+          ⟳ 同步滚动{syncScroll ? '' : '（关）'}
+        </button>
+      )}
+    </footer>
+  );
+}

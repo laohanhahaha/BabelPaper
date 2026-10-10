@@ -1,0 +1,9 @@
+node_modules/
+out/
+dist/
+release/
+*.log
+.DS_Store
+samples/
+scratch/
+packages/desktop/src/renderer/public/pdfjs/
