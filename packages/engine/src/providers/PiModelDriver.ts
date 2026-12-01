@@ -7,7 +7,17 @@
  */
 
 import type { Api, AssistantMessage, Model, Models } from '@earendil-works/pi-ai';
-import { normalizeModelExecutionLimits, normalizeContextWindowTokens, DEFAULT_MODEL_EXECUTION_LIMITS, type ModelExecutionLimits } from '@babelpaper/core';
+import {
+  clampEffortToPreset,
+  DEFAULT_MODEL_EXECUTION_LIMITS,
+  inferModelCapabilities,
+  normalizeContextWindowTokens,
+  normalizeModelExecutionLimits,
+  type ModelEffortPreset,
+  type ModelExecutionLimits,
+  type ModelReasoningEffort,
+  type ModelServiceTier,
+} from '@babelpaper/core';
 import { classifyError, parseRetryAfter, type ModelCall, type ModelCallResult, type ModelDriver } from './ModelDriver';
 import { estimateInputTokens, IMAGE_INPUT_ALLOWANCE_TOKENS } from './tokens';
 
@@ -22,6 +32,10 @@ export interface ModelProfile {
   /** Application context ceiling, independent of the provider's maximum. */
   contextWindowTokens?: number;
   executionLimits?: Partial<ModelExecutionLimits>;
+  /** User-configurable or inferred discrete reasoning effort capability preset. */
+  effortPreset?: ModelEffortPreset;
+  /** Optional OpenAI `service_tier` (`default` | `priority` | `flex`); omitted when `default`. */
+  serviceTier?: ModelServiceTier;
 }
 
 export interface PiDriverOptions {
@@ -69,7 +83,10 @@ async function buildModels(profile: ModelProfile): Promise<{ models: Models; mod
       api: 'openai-completions',
       provider: providerId,
       baseUrl: profile.baseUrl,
-      reasoning: step5 || deepSeekFlash,
+      reasoning:
+        profile.effortPreset !== undefined
+          ? profile.effortPreset !== 'none'
+          : step5 || deepSeekFlash,
       // Step 5 accepts low/medium/high. Never send unsupported "off" or "minimal".
       // https://platform.stepfun.com/docs/zh/guides/models/step-5-preview
       thinkingLevelMap: step5 ? { off: null, minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: null }
@@ -140,13 +157,24 @@ export class PiModelDriver implements ModelDriver {
     private readonly piModel: Model<Api>,
     private readonly apiKey: string,
     private readonly options: PiDriverOptions,
+    private readonly effortPreset?: ModelEffortPreset,
+    private readonly serviceTier?: ModelServiceTier,
   ) {}
 
   /** Builds a driver for a user profile. */
   static async create(profile: ModelProfile, options: PiDriverOptions = {}): Promise<PiModelDriver> {
     const { models, model } = await buildModels(profile);
-    return new PiModelDriver(models, model, profile.apiKey, { ...options,
-      timeoutMs: options.timeoutMs ?? normalizeModelExecutionLimits(profile.executionLimits).requestTimeoutMs });
+    return new PiModelDriver(
+      models,
+      model,
+      profile.apiKey,
+      {
+        ...options,
+        timeoutMs: options.timeoutMs ?? normalizeModelExecutionLimits(profile.executionLimits).requestTimeoutMs,
+      },
+      profile.effortPreset,
+      profile.serviceTier,
+    );
   }
 
   /** Builds a driver around an existing pi `Models` collection (tests use pi's faux provider). */
@@ -204,6 +232,27 @@ export class PiModelDriver implements ModelDriver {
     let received = 0;
     // Required SDK metadata only; BabelPaper does not calculate monetary usage.
     const model = { ...this.piModel, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    const preset = this.effortPreset ?? inferModelCapabilities(model.provider, model.id).effortPreset;
+    const isOpenAiApi = model.api.startsWith('openai');
+    const rawEffort = request.reasoningEffort;
+    const clampedEffort =
+      rawEffort !== undefined
+        ? clampEffortToPreset(rawEffort, preset)
+        : isOpenAiApi && model.reasoning
+          ? clampEffortToPreset('low', preset)
+          : null;
+    const piReasoning: Exclude<ModelReasoningEffort, 'off'> | undefined =
+      clampedEffort && clampedEffort !== 'off' && (isOpenAiApi ? model.reasoning : rawEffort !== undefined)
+        ? clampedEffort
+        : undefined;
+    const applyServiceTier =
+      isOpenAiApi && !this.isStep5() && !this.isDeepSeekFlash() && !!this.serviceTier && this.serviceTier !== 'default';
+    const needsPayloadHook =
+      this.isStep5() ||
+      this.isDeepSeekFlash() ||
+      applyServiceTier ||
+      (model.api === 'openai-responses' && model.input.includes('image'));
+
     const stream = this.models.streamSimple(
       model,
       {
@@ -222,17 +271,33 @@ export class PiModelDriver implements ModelDriver {
         timeoutMs,
         // The Google adapter rejects a custom fetch.
         fetch: model.api.startsWith('google') ? undefined : this.options.fetch,
-        reasoning: model.reasoning && model.api.startsWith('openai') ? request.reasoningEffort ?? 'low' : undefined,
-        // Preserve document pixels on supported vision APIs; explicitly select thinking
-        // on Flash instead of depending on the server's default mode/effort.
-        onPayload: this.isStep5() || this.isDeepSeekFlash() || model.api === 'openai-responses' && model.input.includes('image') ? (payload) => {
+        reasoning: piReasoning,
+        // Preserve document pixels on supported vision APIs; translate DeepSeek thinking
+        // and optional OpenAI service_tier cleanly without sending invalid vendor parameters.
+        onPayload: needsPayloadHook ? (payload) => {
           const body = payload as { messages?: Array<{ content?: unknown }>; input?: Array<{ content?: unknown }> };
-          return { ...body, ...(this.isDeepSeekFlash() ? { thinking: { type: 'enabled' }, reasoning_effort: request.reasoningEffort === 'medium' ? 'high' : request.reasoningEffort ?? 'low' } : {}),
+          const deepSeekPatch = this.isDeepSeekFlash()
+            ? clampedEffort === 'off'
+              ? { thinking: { type: 'disabled' } }
+              : {
+                  thinking: { type: 'enabled' },
+                  reasoning_effort: clampedEffort === 'high' || clampedEffort === 'xhigh' || rawEffort === 'medium' ? 'high' : 'low',
+                }
+            : {};
+          return {
+            ...body,
+            ...deepSeekPatch,
+            ...(applyServiceTier ? { service_tier: this.serviceTier } : {}),
             ...(Array.isArray(body.input) ? { input: body.input.map(item => ({ ...item, content: Array.isArray(item.content)
               ? item.content.map(part => part.type === 'input_image' ? { ...part, detail: 'high' } : part) : item.content })) } : {}),
-            messages: body.messages?.map(message => ({ ...message,
-            content: Array.isArray(message.content) ? message.content.map(part => part.type === 'image_url'
-              ? { ...part, image_url: { ...part.image_url, detail: 'high' } } : part) : message.content })) };
+            ...(body.messages
+              ? {
+                  messages: body.messages.map(message => ({ ...message,
+                    content: Array.isArray(message.content) ? message.content.map(part => part.type === 'image_url'
+                      ? { ...part, image_url: { ...part.image_url, detail: 'high' } } : part) : message.content })),
+                }
+              : {}),
+          };
         } : undefined,
         onResponse: (response) => {
           status = response.status;

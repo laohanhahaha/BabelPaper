@@ -5,6 +5,7 @@ export { ProjectStore, ProjectBusyError } from './store/ProjectStore';
 export { pdfLoader, ANALYZER_VERSION, type DocumentLoader, type NativeOutlineItem, type OpenedSource } from './pdf/source';
 export { FakeModelDriver, fakeTranslation, type FakeModelOptions, type FakeResponse } from './providers/FakeModelDriver';
 export { PiModelDriver, type ModelProfile, type PiDriverOptions, type ProviderKind } from './providers/PiModelDriver';
+export { fetchProviderModels, type DiscoveredModel, type FetchModelsRequest } from './providers/fetchModels';
 export { classifyError, ModelUnavailableError, type ModelCall, type ModelCallResult, type ModelDriver, type ModelError } from './providers/ModelDriver';
 export { AgentStore, type AgentStoreOptions } from './agent/AgentStore';
 export { DocumentAgent, type DocumentAgentOptions } from './agent/DocumentAgent';

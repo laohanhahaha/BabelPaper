@@ -3,6 +3,8 @@
  * traces, structured artifacts and SSE event envelopes.
  */
 
+import type { ModelReasoningEffort } from '@babelpaper/core';
+
 export type AgentArtifactKind = 'summary' | 'table' | 'glossary' | 'notes' | 'analysis';
 
 export interface WorkspaceDocument {
@@ -154,8 +156,8 @@ export interface AgentRunRequest {
   };
   /** Optional supplementary files attached to this turn (images, CSV/XLSX, JSON/SVD, DOCX/PPTX, auxiliary PDFs). */
   attachmentIds?: string[];
-  /** Optional override for interactive latency vs depth (`low` | `medium` | `high`). */
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  /** Optional override for interactive latency vs depth (`off` .. `xhigh`). */
+  reasoningEffort?: ModelReasoningEffort;
 }
 
 export type AgentEvent =
