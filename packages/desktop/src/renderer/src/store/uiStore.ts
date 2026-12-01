@@ -5,7 +5,9 @@ import type { NodeId, Side, Span } from '@babelpaper/core';
 
 export type LayoutMode = 'faithful' | 'reading';
 export type ViewMode = 'split' | 'target' | 'source';
-export type RightTab = 'annotations' | 'details' | 'references';
+export type WorkspaceMode = 'reader' | 'split' | 'agent';
+export type LeftTab = 'workspace' | 'outline' | 'pages';
+export type RightTab = 'overview' | 'annotations' | 'details' | 'references' | 'glossary';
 
 export const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 
@@ -42,11 +44,15 @@ export interface UiState {
   fitWidth: boolean;
   layoutMode: LayoutMode;
   viewMode: ViewMode;
+  workspaceMode: WorkspaceMode;
+  splitRatio: number;
   syncScroll: boolean;
   leftOpen: boolean;
+  leftTab: LeftTab;
   rightOpen: boolean;
   rightTab: RightTab;
   settingsOpen: boolean;
+  searchOpen: boolean;
   hover: HoverTarget | null;
   selection: TextSelection | null;
   active: ActiveSegment | null;
@@ -69,11 +75,15 @@ export const useUiStore = create<UiState>((set, get) => ({
   fitWidth: true,
   layoutMode: 'faithful',
   viewMode: 'split',
+  workspaceMode: 'split',
+  splitRatio: 0.56,
   syncScroll: true,
   leftOpen: true,
-  rightOpen: false,
-  rightTab: 'annotations',
+  leftTab: 'workspace',
+  rightOpen: true,
+  rightTab: 'overview',
   settingsOpen: false,
+  searchOpen: false,
   hover: null,
   selection: null,
   active: null,

@@ -1,0 +1,169 @@
+/**
+ * Shared types for the interactive Document Agent: sessions, streaming tool
+ * traces, structured artifacts and SSE event envelopes.
+ */
+
+export type AgentArtifactKind = 'summary' | 'table' | 'glossary' | 'notes' | 'analysis';
+
+export interface WorkspaceDocument {
+  docId: string;
+  fileName: string;
+  title: string;
+  source: 'upload' | 'sample';
+  pageCount: number;
+  sizeBytes: number;
+  addedAt: string;
+  lastOpenedAt: string;
+  sessions: AgentSession[];
+}
+
+export interface AgentSession {
+  id: string;
+  docId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
+export interface AgentToolTrace {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'running' | 'done' | 'error';
+  summary?: string;
+  resultPreview?: string;
+  durationMs?: number;
+}
+
+export type EvidenceMethod = 'read' | 'image' | 'verify';
+
+export interface PageEvidenceRecord {
+  pageIndex: number;
+  methods: EvidenceMethod[];
+}
+
+export type AttachmentKind = 'image' | 'table' | 'structured' | 'pdf' | 'office' | 'text';
+
+export interface AttachmentColumnSchema {
+  name: string;
+  sqlName: string;
+  type: 'number' | 'text';
+}
+
+export interface AttachmentSummary {
+  kind: AttachmentKind;
+  preview: string;
+  width?: number;
+  height?: number;
+  pageCount?: number;
+  lineCount?: number;
+  rowCount?: number;
+  sheetNames?: string[];
+  columns?: AttachmentColumnSchema[];
+  sampleRows?: Record<string, string>[];
+  topLevelKeys?: string[];
+  embeddedImages?: string[];
+}
+
+export interface AgentAttachment {
+  id: string;
+  docId: string;
+  sessionId: string | null;
+  fileName: string;
+  mimeType: string;
+  kind: AttachmentKind;
+  sizeBytes: number;
+  /** Relative path inside `docs/<docId>/` (e.g. `attachments/att-xxx-pinmux.csv`). */
+  filePath: string;
+  summary: AttachmentSummary;
+  createdAt: string;
+}
+
+export type SourceEvidenceMethod = 'read' | 'image' | 'verify' | 'sql' | 'search';
+
+export interface SourceEvidenceRecord {
+  sourceId: string;
+  label: string;
+  kind: 'attachment' | 'document';
+  methods: SourceEvidenceMethod[];
+}
+
+export interface AgentMessage {
+  id: string;
+  sessionId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: number[];
+  /** Exact pages verified by tool calls during this turn (for transparent developer provenance). */
+  evidencePages?: PageEvidenceRecord[];
+  /** Attachments or cross-library documents verified by tool calls during this turn. */
+  evidenceSources?: SourceEvidenceRecord[];
+  /** Attachment IDs explicitly uploaded with this user message. */
+  attachmentIds?: string[];
+  toolTraces: AgentToolTrace[];
+  artifactIds: string[];
+  createdAt: string;
+}
+
+export interface AgentArtifact {
+  id: string;
+  docId: string;
+  sessionId: string | null;
+  title: string;
+  kind: AgentArtifactKind;
+  markdown: string;
+  citations: number[];
+  /** Relative path inside the document's managed folder when materialized on disk (e.g. `artifacts/...md`). */
+  filePath?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibraryDocumentStats {
+  docId: string;
+  dirPath: string;
+  hasSourcePdf: boolean;
+  pdfBytes: number;
+  dbBytes: number;
+  artifactCount: number;
+  totalBytes: number;
+}
+
+export interface LibraryStats {
+  rootDir: string;
+  documentCount: number;
+  artifactCount: number;
+  pdfBytes: number;
+  dbBytes: number;
+  totalBytes: number;
+  docs: LibraryDocumentStats[];
+}
+
+export interface AgentRunRequest {
+  sessionId: string;
+  docId: string;
+  prompt: string;
+  /** 0-based page currently visible in the reader, if any. */
+  currentPage?: number;
+  /** Optional text currently selected by the user in the reader. */
+  selection?: {
+    text: string;
+    pageIndex?: number;
+    nodeId?: string;
+  };
+  /** Optional supplementary files attached to this turn (images, CSV/XLSX, JSON/SVD, DOCX/PPTX, auxiliary PDFs). */
+  attachmentIds?: string[];
+  /** Optional override for interactive latency vs depth (`low` | `medium` | `high`). */
+  reasoningEffort?: 'low' | 'medium' | 'high';
+}
+
+export type AgentEvent =
+  | { type: 'run_start'; runId: string; sessionId: string; userMessage: AgentMessage }
+  | { type: 'text_delta'; runId: string; delta: string }
+  | { type: 'tool_start'; runId: string; trace: AgentToolTrace }
+  | { type: 'tool_end'; runId: string; trace: AgentToolTrace }
+  | { type: 'artifact_saved'; runId: string; artifact: AgentArtifact }
+  | { type: 'navigate'; runId: string; pageIndex: number }
+  | { type: 'run_done'; runId: string; message: AgentMessage; session: AgentSession }
+  | { type: 'run_error'; runId: string; message: string };

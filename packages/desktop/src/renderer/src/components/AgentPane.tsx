@@ -1,0 +1,548 @@
+/**
+ * Antigravity-inspired Document Agent conversation pane: centered airy reading
+ * column, live collapsible tool-execution traces, inline Artifact cards,
+ * clickable [p.N] citations, auditable verified-sources provenance bar, and
+ * a floating pill composer supporting multi-file multimodal/structured uploads.
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import type { AgentArtifact, AgentAttachment, AgentMessage, AgentToolTrace } from '@babelpaper/engine';
+import { useAgentStore } from '../store/agentStore';
+import { useDocumentStore } from '../store/documentStore';
+import { useSettingsStore } from '../store/settingsStore';
+import { useUiStore } from '../store/uiStore';
+import { attachmentFileUrl } from '../platform';
+import { gotoPage } from '../controllers/navigation';
+import { MarkdownView } from './MarkdownView';
+import {
+  IconArrowUp,
+  IconArtifact,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconClose,
+  IconCopy,
+  IconFile,
+  IconImage,
+  IconPlus,
+  IconSparkle,
+  IconStop,
+  IconTable,
+} from './icons';
+
+const COMPOSER_ACCEPT =
+  'image/*,.pdf,.csv,.tsv,.xlsx,.docx,.pptx,.json,.yaml,.yml,.xml,.svd,.dts,.dtsi,.md,.txt,.log,.h,.hpp,.c,.cpp,.py,.ts,.js';
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function AttachmentBadgeIcon({ kind }: { kind: AgentAttachment['kind'] }) {
+  if (kind === 'image') return <IconImage size={13} />;
+  if (kind === 'table') return <IconTable size={13} />;
+  return <IconFile size={13} />;
+}
+
+function ToolTraceList({ traces }: { traces: AgentToolTrace[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (traces.length === 0) return null;
+  const running = traces.some((t) => t.status === 'running');
+  const latest = traces[traces.length - 1]!;
+
+  return (
+    <div className={`tool-traces${running ? ' running' : ''}`}>
+      <button type="button" className="tool-traces-toggle" onClick={() => setExpanded((v) => !v)}>
+        {expanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+        <span className={`tool-dot ${running ? 'running' : 'done'}`} />
+        <span className="tool-traces-label">
+          {running
+            ? `正在执行：${latest.summary ?? latest.name}…`
+            : `已调用 ${traces.length} 项文档工具`}
+        </span>
+      </button>
+      {(expanded || running) && (
+        <ul className="tool-traces-items">
+          {traces.map((t) => (
+            <li key={t.id} className={`tool-trace s-${t.status}`}>
+              <span className="tool-trace-head">
+                <span className={`tool-dot ${t.status}`} />
+                <span className="tool-trace-title">{t.summary ?? t.name}</span>
+                {t.durationMs !== undefined && <span className="tool-trace-ms">{(t.durationMs / 1000).toFixed(1)}s</span>}
+              </span>
+              {t.resultPreview && <span className="tool-trace-preview">{t.resultPreview}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const EVIDENCE_METHOD_LABEL: Record<string, string> = {
+  read: '精读',
+  image: '看图',
+  verify: '字面核验',
+  sql: 'SQL查询',
+  search: '检索',
+};
+
+function MessageCard({
+  message,
+  artifactsById,
+  attachmentsById,
+  onPreviewImage,
+}: {
+  message: AgentMessage;
+  artifactsById: Map<string, AgentArtifact>;
+  attachmentsById: Map<string, AgentAttachment>;
+  onPreviewImage: (att: AgentAttachment) => void;
+}) {
+  const openArtifact = useAgentStore((s) => s.openArtifact);
+  const [copied, setCopied] = useState(false);
+
+  if (message.role === 'user') {
+    const msgAttachments = (message.attachmentIds ?? [])
+      .map((id) => attachmentsById.get(id))
+      .filter((a): a is AgentAttachment => !!a);
+
+    return (
+      <div className="agent-msg user">
+        {msgAttachments.length > 0 && (
+          <div className="msg-attachments">
+            {msgAttachments.map((att) =>
+              att.kind === 'image' ? (
+                <button
+                  key={att.id}
+                  type="button"
+                  className="msg-att-img-btn"
+                  title={`${att.fileName} (${att.summary.preview})`}
+                  onClick={() => onPreviewImage(att)}
+                >
+                  <img src={attachmentFileUrl(att.id)} alt={att.fileName} />
+                </button>
+              ) : (
+                <span key={att.id} className="msg-att-pill" title={att.summary.preview}>
+                  <AttachmentBadgeIcon kind={att.kind} />
+                  <span>{att.fileName}</span>
+                </span>
+              ),
+            )}
+          </div>
+        )}
+        <div className="agent-user-bubble">{message.content}</div>
+      </div>
+    );
+  }
+
+  const linkedArtifacts = message.artifactIds
+    .map((id) => artifactsById.get(id))
+    .filter((a): a is AgentArtifact => !!a);
+
+  const evidencePages = message.evidencePages ?? [];
+  const evidenceSources = message.evidenceSources ?? [];
+  const hasEvidence = evidencePages.length > 0 || evidenceSources.length > 0;
+  const verifiedSet = new Set(evidencePages.map((e) => e.pageIndex));
+  const extraCitations = message.citations.filter((p) => !verifiedSet.has(p));
+
+  return (
+    <div className="agent-msg assistant">
+      <ToolTraceList traces={message.toolTraces} />
+      <MarkdownView content={message.content} />
+      {linkedArtifacts.length > 0 && (
+        <div className="agent-artifact-cards">
+          {linkedArtifacts.map((art) => (
+            <button key={art.id} type="button" className="agent-artifact-card" onClick={() => openArtifact(art.id)}>
+              <IconArtifact size={15} />
+              <div className="agent-artifact-meta">
+                <strong>{art.title}</strong>
+                <span>Artifact · {art.citations.length > 0 ? `引用 ${art.citations.length} 页` : art.kind}</span>
+              </div>
+              <span className="agent-artifact-open">查看</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {hasEvidence && (
+        <div className="agent-evidence-bar" title="本轮回复经由文档与附件工具实际核验过的来源">
+          <span className="agent-evidence-label">
+            <IconCheck size={12} /> 已核验来源
+          </span>
+          <div className="agent-evidence-pills">
+            {evidencePages.slice(0, 8).map((ev) => (
+              <button
+                key={`p-${ev.pageIndex}`}
+                type="button"
+                className="agent-evidence-pill"
+                onClick={() => gotoPage(ev.pageIndex)}
+              >
+                <strong>p.{ev.pageIndex + 1}</strong>
+                <span>{ev.methods.map((m) => EVIDENCE_METHOD_LABEL[m] ?? m).join('·')}</span>
+              </button>
+            ))}
+            {evidenceSources.slice(0, 6).map((src) => (
+              <span key={`s-${src.sourceId}`} className="agent-evidence-pill source" title={src.label}>
+                <strong>{src.label.slice(0, 24)}</strong>
+                <span>{src.methods.map((m) => EVIDENCE_METHOD_LABEL[m] ?? m).join('·')}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="agent-msg-foot">
+        {(evidencePages.length > 0 ? extraCitations : message.citations).slice(0, 6).map((p) => (
+          <button key={p} type="button" className="md-cite subtle" onClick={() => gotoPage(p)}>
+            p.{p + 1}
+          </button>
+        ))}
+        <button
+          type="button"
+          className="icon-btn tiny"
+          title="复制回复"
+          onClick={() => {
+            void navigator.clipboard.writeText(message.content);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+        >
+          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function AgentPane() {
+  const doc = useDocumentStore((s) => s.doc);
+  const currentPage = useUiStore((s) => s.currentPage);
+  const modelName = useSettingsStore((s) => s.settings.model.translationModel);
+  const messages = useAgentStore((s) => s.messages);
+  const artifacts = useAgentStore((s) => s.artifacts);
+  const attachments = useAgentStore((s) => s.attachments);
+  const stagedIds = useAgentStore((s) => s.stagedAttachmentIds);
+  const uploadingCount = useAgentStore((s) => s.uploadingAttachments);
+  const streaming = useAgentStore((s) => s.streaming);
+  const runError = useAgentStore((s) => s.runError);
+  const draft = useAgentStore((s) => s.composerDraft);
+  const attached = useAgentStore((s) => s.attachedSelection);
+  const effort = useAgentStore((s) => s.reasoningEffort);
+  const setDraft = useAgentStore((s) => s.setComposerDraft);
+  const setAttached = useAgentStore((s) => s.setAttachedSelection);
+  const setEffort = useAgentStore((s) => s.setReasoningEffort);
+  const uploadAttachments = useAgentStore((s) => s.uploadAttachments);
+  const unstageAttachment = useAgentStore((s) => s.unstageAttachment);
+  const removeAttachment = useAgentStore((s) => s.removeAttachment);
+  const sendMessage = useAgentStore((s) => s.sendMessage);
+  const cancelRun = useAgentStore((s) => s.cancelRun);
+
+  const [draggingComposer, setDraggingComposer] = useState(false);
+  const [previewImg, setPreviewImg] = useState<AgentAttachment | null>(null);
+  const streamRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const artifactsById = new Map(artifacts.map((a) => [a.id, a]));
+  const attachmentsById = new Map(attachments.map((a) => [a.id, a]));
+  const stagedAttachments = stagedIds
+    .map((id) => attachmentsById.get(id))
+    .filter((a): a is AgentAttachment => !!a);
+  const stagedSet = new Set(stagedIds);
+  const sessionMountedAttachments = attachments.filter((a) => !stagedSet.has(a.id));
+
+  useEffect(() => {
+    const el = streamRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, streaming?.text, streaming?.toolTraces.length]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+  }, [draft]);
+
+  useEffect(() => {
+    if (attached) textareaRef.current?.focus();
+  }, [attached]);
+
+  const canSend = !!doc && !streaming && uploadingCount === 0 && (draft.trim().length > 0 || stagedIds.length > 0);
+  const submit = () => {
+    if (!canSend) return;
+    void sendMessage(draft);
+  };
+
+  const pageNum = currentPage + 1;
+  const isLongDoc = (doc?.pageCount ?? 0) > 40;
+  const quickPrompts = isLongDoc
+    ? [
+        `先浏览全书目录，帮我梳理这份 ${doc?.pageCount} 页手册的核心模块并生成概览产物`,
+        `帮我翻译当前第 ${pageNum} 页，并提取本页关键专业术语存入术语表`,
+        `高清查看第 ${pageNum} 页里的框图/时序图/表格，详细拆解关键参数`,
+        `搜索手册中的时钟树、电源或通信外设（SPI/I2C/UART）章节并汇总页码`,
+      ]
+    : [
+        `先梳理这篇论文的核心方法、实验亮点并生成一份结构化阅读摘要产物`,
+        `翻译当前第 ${pageNum} 页（保留公式和图表原样）`,
+        `高清查看第 ${pageNum} 页的图表和实验结果，帮我核对核心数据`,
+        `提取本文的核心专业术语并写入术语表`,
+      ];
+
+  return (
+    <div className="agent-pane">
+      <div className="agent-stream" ref={streamRef}>
+        <div className="agent-column">
+          {messages.length === 0 && !streaming && (
+            <div className="agent-empty">
+              <div className="agent-empty-icon">
+                <IconSparkle size={20} />
+              </div>
+              <h2>Document Agent</h2>
+              <p className="muted">
+                {doc
+                  ? `已挂载《${doc.title}》（${doc.pageCount} 页 · 当前第 ${pageNum} 页）。可直接全书检索、高清看图、按需翻译，或点击左下角 + 上传图片/表格/勘误表联合分析。`
+                  : '打开任意论文或千页芯片手册，即可用 Agent 进行检索、精读、看图和定向翻译。'}
+              </p>
+              {doc && (
+                <div className="agent-suggestions">
+                  {quickPrompts.map((prompt, idx) => (
+                    <button key={idx} type="button" className="agent-suggestion" onClick={() => void sendMessage(prompt)}>
+                      <span>{prompt}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {messages.map((msg) => (
+            <MessageCard
+              key={msg.id}
+              message={msg}
+              artifactsById={artifactsById}
+              attachmentsById={attachmentsById}
+              onPreviewImage={setPreviewImg}
+            />
+          ))}
+
+          {streaming && (
+            <div className="agent-msg assistant streaming">
+              <ToolTraceList traces={streaming.toolTraces} />
+              {streaming.text ? (
+                <MarkdownView content={streaming.text} />
+              ) : (
+                <div className="agent-thinking">
+                  <span className="tool-dot running" /> 正在思考并检索文档…
+                </div>
+              )}
+            </div>
+          )}
+
+          {runError && (
+            <div className="agent-error" role="alert">
+              {runError}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="agent-composer-wrap">
+        {sessionMountedAttachments.length > 0 && (
+          <div className="session-att-bar" title="本会话已挂载的补充文件，Agent 随时可检索或 SQL 查证">
+            <span className="session-att-title">会话附件 ({sessionMountedAttachments.length})</span>
+            <div className="session-att-list">
+              {sessionMountedAttachments.map((att) => (
+                <span key={att.id} className="session-att-chip" title={`${att.fileName} · ${att.summary.preview}`}>
+                  {att.kind === 'image' ? (
+                    <button type="button" className="session-att-open" onClick={() => setPreviewImg(att)}>
+                      <AttachmentBadgeIcon kind={att.kind} />
+                      <span>{att.fileName}</span>
+                    </button>
+                  ) : (
+                    <>
+                      <AttachmentBadgeIcon kind={att.kind} />
+                      <span className="session-att-name">{att.fileName}</span>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn tiny"
+                    title="从会话移除该附件"
+                    onClick={() => void removeAttachment(att.id)}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div
+          className={`agent-composer${draggingComposer ? ' dragging' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDraggingComposer(true);
+          }}
+          onDragLeave={(e) => {
+            e.stopPropagation();
+            if (e.currentTarget === e.target) setDraggingComposer(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDraggingComposer(false);
+            if (e.dataTransfer.files.length > 0) {
+              void uploadAttachments(e.dataTransfer.files);
+            }
+          }}
+        >
+          {attached && (
+            <div className="composer-attachment">
+              <span className="composer-attachment-tag">
+                引用选区{attached.pageIndex !== undefined ? ` · p.${attached.pageIndex + 1}` : ''}
+              </span>
+              <span className="composer-attachment-text">{attached.text}</span>
+              <button type="button" className="icon-btn tiny" title="移除引用" onClick={() => setAttached(null)}>
+                <IconClose size={12} />
+              </button>
+            </div>
+          )}
+
+          {(stagedAttachments.length > 0 || uploadingCount > 0) && (
+            <div className="composer-attachments">
+              {stagedAttachments.map((att) => (
+                <div key={att.id} className="att-chip" title={att.summary.preview}>
+                  {att.kind === 'image' ? (
+                    <button type="button" className="att-thumb-btn" onClick={() => setPreviewImg(att)}>
+                      <img className="att-thumb" src={attachmentFileUrl(att.id)} alt={att.fileName} />
+                    </button>
+                  ) : (
+                    <span className="att-kind-icon">
+                      <AttachmentBadgeIcon kind={att.kind} />
+                    </span>
+                  )}
+                  <div className="att-meta">
+                    <span className="att-name">{att.fileName}</span>
+                    <span className="att-sub">{att.summary.preview || formatBytes(att.sizeBytes)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn tiny"
+                    title="取消本次附带"
+                    onClick={() => unstageAttachment(att.id)}
+                  >
+                    <IconClose size={12} />
+                  </button>
+                </div>
+              ))}
+              {uploadingCount > 0 && (
+                <div className="att-chip uploading">
+                  <span className="tool-dot running" />
+                  <span className="att-name">正在解析 {uploadingCount} 个文件…</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <textarea
+            ref={textareaRef}
+            className="composer-input"
+            placeholder={
+              doc
+                ? `向 Document Agent 提问，点 + 上传图片/CSV/XLSX/勘误表，或直接粘贴截图…`
+                : '请先打开一份 PDF 文档…'
+            }
+            disabled={!doc}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData.files);
+              if (files.length > 0) {
+                e.preventDefault();
+                void uploadAttachments(files);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+          <div className="composer-bar">
+            <div className="composer-bar-left">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={COMPOSER_ACCEPT}
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) void uploadAttachments(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                className="composer-attach-btn"
+                title="上传补充文件（支持图片、CSV/TSV/XLSX、JSON/YAML/XML/SVD、DOCX/PPTX、代码或参考 PDF）"
+                disabled={!doc}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <IconPlus size={14} />
+              </button>
+              <span className="composer-pill model" title="当前使用的模型（可在设置中切换）">
+                <IconSparkle size={12} />
+                <span className="composer-pill-text">{modelName}</span>
+              </span>
+              <select
+                className="composer-select"
+                value={effort}
+                title="Agent 推理深度"
+                onChange={(e) => setEffort(e.target.value as 'low' | 'medium' | 'high')}
+              >
+                <option value="low">快速</option>
+                <option value="medium">均衡</option>
+                <option value="high">深度推理</option>
+              </select>
+            </div>
+            <div className="composer-bar-right">
+              {streaming ? (
+                <button type="button" className="composer-send stop" title="停止生成" onClick={() => void cancelRun()}>
+                  <IconStop size={13} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="composer-send"
+                  title="发送 (Enter)"
+                  disabled={!canSend}
+                  onClick={submit}
+                >
+                  <IconArrowUp size={15} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {previewImg && (
+        <div className="img-lightbox" role="dialog" aria-label={previewImg.fileName} onClick={() => setPreviewImg(null)}>
+          <div className="img-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="img-lightbox-head">
+              <span>{previewImg.fileName}</span>
+              <span className="muted small">{previewImg.summary.preview}</span>
+              <button type="button" className="icon-btn tiny" onClick={() => setPreviewImg(null)}>
+                <IconClose size={14} />
+              </button>
+            </div>
+            <img src={attachmentFileUrl(previewImg.id)} alt={previewImg.fileName} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

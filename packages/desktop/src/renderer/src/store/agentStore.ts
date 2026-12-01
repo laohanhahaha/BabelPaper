@@ -1,0 +1,515 @@
+/**
+ * Zustand store for the Document Agent workspace: library documents,
+ * per-document conversations, live streaming runs + tool traces, structured
+ * Artifacts, and full-document search.
+ */
+
+import { create } from 'zustand';
+import type {
+  AgentArtifact,
+  AgentAttachment,
+  AgentEvent,
+  AgentMessage,
+  AgentSession,
+  AgentToolTrace,
+  WorkspaceDocument,
+} from '@babelpaper/engine';
+import {
+  deleteAgentAttachment,
+  engineApiFetch,
+  hasEngineApi,
+  listAgentAttachments,
+  listWebPapers,
+  searchDocText,
+  uploadAgentAttachment,
+  type WebPaperEntry,
+  type WebSearchMode,
+  type WebSearchResult,
+} from '../platform';
+import { gotoPage } from '../controllers/navigation';
+import { useDocumentStore } from './documentStore';
+import { useUiStore } from './uiStore';
+
+export interface AttachedSelection {
+  text: string;
+  pageIndex?: number;
+  nodeId?: string;
+}
+
+export interface StreamingRun {
+  runId: string;
+  sessionId: string;
+  text: string;
+  toolTraces: AgentToolTrace[];
+}
+
+export interface AgentWorkspaceState {
+  library: WebPaperEntry[];
+  projects: WorkspaceDocument[];
+  sessions: AgentSession[];
+  activeSessionId: string | null;
+  messages: AgentMessage[];
+  artifacts: AgentArtifact[];
+  attachments: AgentAttachment[];
+  stagedAttachmentIds: string[];
+  uploadingAttachments: number;
+  openArtifactId: string | null;
+  streaming: StreamingRun | null;
+  runError: string | null;
+  composerDraft: string;
+  attachedSelection: AttachedSelection | null;
+  reasoningEffort: 'low' | 'medium' | 'high';
+  searchQuery: string;
+  searchMode: WebSearchMode;
+  searchResult: WebSearchResult | null;
+  searching: boolean;
+
+  loadLibrary(): Promise<void>;
+  refreshWorkspace(): Promise<void>;
+  renameProject(docId: string, title: string): Promise<void>;
+  removeProject(docId: string, purgeFiles?: boolean): Promise<void>;
+  loadForDocument(docId: string | null, preferredSessionId?: string): Promise<void>;
+  createSession(docId: string, title?: string): Promise<AgentSession | null>;
+  selectSession(sessionId: string): Promise<void>;
+  deleteSession(sessionId: string): Promise<void>;
+  uploadAttachments(files: FileList | File[]): Promise<AgentAttachment[]>;
+  unstageAttachment(attachmentId: string): void;
+  removeAttachment(attachmentId: string): Promise<void>;
+  sendMessage(prompt: string, explicitAttachmentIds?: string[]): Promise<void>;
+  cancelRun(): Promise<void>;
+  deleteArtifact(artifactId: string): Promise<void>;
+  openArtifact(artifactId: string | null): void;
+  setComposerDraft(draft: string): void;
+  setAttachedSelection(sel: AttachedSelection | null): void;
+  setReasoningEffort(effort: 'low' | 'medium' | 'high'): void;
+  askAboutSelection(sel: AttachedSelection, defaultPrompt?: string): void;
+  setSearchMode(mode: WebSearchMode): void;
+  runSearch(query: string, mode?: WebSearchMode): Promise<void>;
+  clearSearch(): void;
+}
+
+let activeAbort: AbortController | null = null;
+
+export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
+  library: [],
+  projects: [],
+  sessions: [],
+  activeSessionId: null,
+  messages: [],
+  artifacts: [],
+  attachments: [],
+  stagedAttachmentIds: [],
+  uploadingAttachments: 0,
+  openArtifactId: null,
+  streaming: null,
+  runError: null,
+  composerDraft: '',
+  attachedSelection: null,
+  reasoningEffort: 'medium',
+  searchQuery: '',
+  searchMode: 'auto',
+  searchResult: null,
+  searching: false,
+
+  async loadLibrary() {
+    if (!hasEngineApi) return;
+    const [papers] = await Promise.all([listWebPapers().catch(() => []), get().refreshWorkspace()]);
+    set({ library: papers });
+  },
+
+  async refreshWorkspace() {
+    if (!hasEngineApi) return;
+    const res = await engineApiFetch('/api/web/workspace')
+      .then((r) => (r.ok ? r.json() : { projects: [] }))
+      .catch(() => ({ projects: [] }));
+    set({ projects: ((res as { projects?: WorkspaceDocument[] }).projects ?? []) as WorkspaceDocument[] });
+  },
+
+  async renameProject(docId, title) {
+    if (!hasEngineApi || !title.trim()) return;
+    const res = await engineApiFetch(`/api/web/workspace/${encodeURIComponent(docId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title.trim() }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { projects?: WorkspaceDocument[] };
+      set({ projects: data.projects ?? [] });
+    }
+  },
+
+  async removeProject(docId, purgeFiles = false) {
+    if (!hasEngineApi) return;
+    const wasOpen = useDocumentStore.getState().doc?.docId === docId;
+    if (purgeFiles && wasOpen) {
+      await useDocumentStore.getState().closeFile();
+      await get().loadForDocument(null);
+    }
+    const qs = purgeFiles ? '?purge=1' : '';
+    const res = await engineApiFetch(`/api/web/workspace/${encodeURIComponent(docId)}${qs}`, { method: 'DELETE' });
+    if (res.ok) {
+      const data = (await res.json()) as { projects?: WorkspaceDocument[] };
+      set({ projects: data.projects ?? [] });
+    }
+  },
+
+  async loadForDocument(docId, preferredSessionId) {
+    activeAbort?.abort();
+    activeAbort = null;
+    if (!docId || !hasEngineApi) {
+      set({
+        sessions: [],
+        activeSessionId: null,
+        messages: [],
+        artifacts: [],
+        attachments: [],
+        stagedAttachmentIds: [],
+        uploadingAttachments: 0,
+        openArtifactId: null,
+        streaming: null,
+        runError: null,
+        attachedSelection: null,
+        searchQuery: '',
+        searchResult: null,
+      });
+      return;
+    }
+    const [sessionsRes, artifactsRes] = await Promise.all([
+      engineApiFetch(`/api/web/agent/sessions?docId=${encodeURIComponent(docId)}`).then((r) => (r.ok ? r.json() : { sessions: [] })).catch(() => ({ sessions: [] })),
+      engineApiFetch(`/api/web/agent/artifacts?docId=${encodeURIComponent(docId)}`).then((r) => (r.ok ? r.json() : { artifacts: [] })).catch(() => ({ artifacts: [] })),
+    ]);
+    let sessions = ((sessionsRes as { sessions?: AgentSession[] }).sessions ?? []) as AgentSession[];
+    const artifacts = ((artifactsRes as { artifacts?: AgentArtifact[] }).artifacts ?? []) as AgentArtifact[];
+    if (sessions.length === 0) {
+      const created = await engineApiFetch('/api/web/agent/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ docId, title: '新对话' }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (created?.session) sessions = [created.session as AgentSession];
+    }
+    const activeSessionId =
+      (preferredSessionId && sessions.some((s) => s.id === preferredSessionId) ? preferredSessionId : sessions[0]?.id) ?? null;
+    const [messages, attachments] = await Promise.all([
+      activeSessionId
+        ? engineApiFetch(`/api/web/agent/sessions/${encodeURIComponent(activeSessionId)}/messages`)
+            .then((r) => (r.ok ? r.json() : { messages: [] }))
+            .then((d) => ((d as { messages?: AgentMessage[] }).messages ?? []))
+            .catch(() => [])
+        : Promise.resolve([]),
+      listAgentAttachments(docId, activeSessionId).catch(() => []),
+    ]);
+    set({
+      sessions,
+      activeSessionId,
+      messages,
+      artifacts,
+      attachments,
+      stagedAttachmentIds: [],
+      uploadingAttachments: 0,
+      openArtifactId: null,
+      streaming: null,
+      runError: null,
+      searchQuery: '',
+      searchResult: null,
+    });
+    void get().refreshWorkspace();
+  },
+
+  async createSession(docId, title = '新对话') {
+    if (!hasEngineApi) return null;
+    const res = await engineApiFetch('/api/web/agent/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ docId, title }),
+    });
+    if (!res.ok) return null;
+    const { session } = (await res.json()) as { session: AgentSession };
+    const isCurrentDoc = useDocumentStore.getState().doc?.docId === docId;
+    if (isCurrentDoc) {
+      const attachments = await listAgentAttachments(docId, session.id).catch(() => []);
+      set((s) => ({
+        sessions: [session, ...s.sessions],
+        activeSessionId: session.id,
+        messages: [],
+        attachments,
+        stagedAttachmentIds: [],
+        runError: null,
+      }));
+    }
+    void get().refreshWorkspace();
+    return session;
+  },
+
+  async selectSession(sessionId) {
+    if (!hasEngineApi) return;
+    const docId = useDocumentStore.getState().doc?.docId ?? '';
+    set({ activeSessionId: sessionId, stagedAttachmentIds: [], runError: null });
+    const [res, attachments] = await Promise.all([
+      engineApiFetch(`/api/web/agent/sessions/${encodeURIComponent(sessionId)}/messages`),
+      docId ? listAgentAttachments(docId, sessionId).catch(() => []) : Promise.resolve([]),
+    ]);
+    const payload = res.ok ? ((await res.json()) as { messages?: AgentMessage[] }) : { messages: [] };
+    if (get().activeSessionId === sessionId) {
+      set({ messages: payload.messages ?? [], attachments });
+    }
+  },
+
+  async deleteSession(sessionId) {
+    if (!hasEngineApi) return;
+    await engineApiFetch(`/api/web/agent/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => undefined);
+    const remaining = get().sessions.filter((s) => s.id !== sessionId);
+    if (get().activeSessionId === sessionId) {
+      const next = remaining[0]?.id ?? null;
+      set({ sessions: remaining, activeSessionId: next, messages: [], attachments: [], stagedAttachmentIds: [] });
+      if (next) await get().selectSession(next);
+    } else {
+      set({ sessions: remaining });
+    }
+    void get().refreshWorkspace();
+  },
+
+  async uploadAttachments(rawFiles) {
+    const files = Array.from(rawFiles);
+    const docId = useDocumentStore.getState().doc?.docId;
+    if (files.length === 0 || !docId || !hasEngineApi) return [];
+
+    let sessionId = get().activeSessionId;
+    if (!sessionId) {
+      const created = await get().createSession(docId);
+      sessionId = created?.id ?? null;
+    }
+
+    set((s) => ({ uploadingAttachments: s.uploadingAttachments + files.length, runError: null }));
+    const uploaded: AgentAttachment[] = [];
+    try {
+      for (const file of files) {
+        const att = await uploadAgentAttachment(docId, sessionId, file);
+        uploaded.push(att);
+        set((s) => ({
+          attachments: [...s.attachments.filter((a) => a.id !== att.id), att],
+          stagedAttachmentIds: [...s.stagedAttachmentIds.filter((id) => id !== att.id), att.id],
+        }));
+      }
+      return uploaded;
+    } catch (error) {
+      set({ runError: error instanceof Error ? error.message : String(error) });
+      return uploaded;
+    } finally {
+      set((s) => ({ uploadingAttachments: Math.max(0, s.uploadingAttachments - files.length) }));
+    }
+  },
+
+  unstageAttachment(attachmentId) {
+    set((s) => ({ stagedAttachmentIds: s.stagedAttachmentIds.filter((id) => id !== attachmentId) }));
+  },
+
+  async removeAttachment(attachmentId) {
+    await deleteAgentAttachment(attachmentId);
+    set((s) => ({
+      attachments: s.attachments.filter((a) => a.id !== attachmentId),
+      stagedAttachmentIds: s.stagedAttachmentIds.filter((id) => id !== attachmentId),
+    }));
+  },
+
+  async sendMessage(rawPrompt, explicitAttachmentIds) {
+    const attachmentIds = explicitAttachmentIds ?? get().stagedAttachmentIds;
+    const prompt = rawPrompt.trim() || (attachmentIds.length > 0 ? '请结合当前文档分析我上传的补充文件。' : '');
+    const docId = useDocumentStore.getState().doc?.docId;
+    if (!prompt || !docId || !hasEngineApi) return;
+    if (get().streaming) return;
+
+    let sessionId = get().activeSessionId;
+    if (!sessionId) {
+      const created = await get().createSession(docId);
+      sessionId = created?.id ?? null;
+    }
+    if (!sessionId) return;
+
+    const currentPage = useUiStore.getState().currentPage;
+    const selection = get().attachedSelection ?? undefined;
+    const reasoningEffort = get().reasoningEffort;
+
+    set({ composerDraft: '', attachedSelection: null, stagedAttachmentIds: [], runError: null });
+
+    const abort = new AbortController();
+    activeAbort = abort;
+
+    try {
+      const res = await engineApiFetch(`/api/web/agent/sessions/${encodeURIComponent(sessionId)}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ docId, prompt, currentPage, selection, attachmentIds, reasoningEffort }),
+        signal: abort.signal,
+      });
+      if (!res.ok || !res.body) {
+        const err = await res.text().catch(() => 'Agent 请求失败');
+        set({ runError: err || `HTTP ${res.status}`, streaming: null });
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      const handleEvent = (event: AgentEvent) => {
+        switch (event.type) {
+          case 'run_start':
+            set((s) => ({
+              activeSessionId: event.sessionId,
+              messages: [...s.messages, event.userMessage],
+              streaming: { runId: event.runId, sessionId: event.sessionId, text: '', toolTraces: [] },
+              runError: null,
+            }));
+            break;
+          case 'text_delta':
+            set((s) =>
+              s.streaming && s.streaming.runId === event.runId
+                ? { streaming: { ...s.streaming, text: s.streaming.text + event.delta } }
+                : s,
+            );
+            break;
+          case 'tool_start':
+            set((s) =>
+              s.streaming && s.streaming.runId === event.runId
+                ? { streaming: { ...s.streaming, toolTraces: [...s.streaming.toolTraces, event.trace] } }
+                : s,
+            );
+            break;
+          case 'tool_end':
+            set((s) =>
+              s.streaming && s.streaming.runId === event.runId
+                ? {
+                    streaming: {
+                      ...s.streaming,
+                      toolTraces: s.streaming.toolTraces.map((t) => (t.id === event.trace.id ? event.trace : t)),
+                    },
+                  }
+                : s,
+            );
+            break;
+          case 'artifact_saved':
+            set((s) => ({
+              artifacts: [event.artifact, ...s.artifacts.filter((a) => a.id !== event.artifact.id)],
+            }));
+            break;
+          case 'navigate':
+            gotoPage(event.pageIndex);
+            break;
+          case 'run_done':
+            set((s) => ({
+              messages: [...s.messages, event.message],
+              sessions: [event.session, ...s.sessions.filter((x) => x.id !== event.session.id)],
+              streaming: null,
+            }));
+            void get().refreshWorkspace();
+            break;
+          case 'run_error':
+            set({ runError: event.message, streaming: null });
+            break;
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep: number;
+        while ((sep = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          for (const line of frame.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const json = line.slice(5).trim();
+            if (!json) continue;
+            try {
+              handleEvent(JSON.parse(json) as AgentEvent);
+            } catch {
+              // Ignore malformed SSE fragment.
+            }
+          }
+        }
+      }
+    } catch (error) {
+      if (!abort.signal.aborted) {
+        set({ runError: error instanceof Error ? error.message : String(error), streaming: null });
+      } else {
+        set({ streaming: null });
+      }
+    } finally {
+      if (activeAbort === abort) activeAbort = null;
+      if (get().streaming) set({ streaming: null });
+    }
+  },
+
+  async cancelRun() {
+    const runId = get().streaming?.runId;
+    activeAbort?.abort();
+    activeAbort = null;
+    if (runId && hasEngineApi) {
+      await engineApiFetch(`/api/web/agent/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }).catch(() => undefined);
+    }
+    set({ streaming: null });
+  },
+
+  async deleteArtifact(artifactId) {
+    if (!hasEngineApi) return;
+    await engineApiFetch(`/api/web/agent/artifacts/${encodeURIComponent(artifactId)}`, { method: 'DELETE' }).catch(() => undefined);
+    set((s) => ({
+      artifacts: s.artifacts.filter((a) => a.id !== artifactId),
+      openArtifactId: s.openArtifactId === artifactId ? null : s.openArtifactId,
+    }));
+  },
+
+  openArtifact(artifactId) {
+    set({ openArtifactId: artifactId });
+  },
+
+  setComposerDraft(draft) {
+    set({ composerDraft: draft });
+  },
+
+  setAttachedSelection(sel) {
+    set({ attachedSelection: sel });
+  },
+
+  setReasoningEffort(effort) {
+    set({ reasoningEffort: effort });
+  },
+
+  askAboutSelection(sel, defaultPrompt = '') {
+    set({ attachedSelection: sel, ...(defaultPrompt ? { composerDraft: defaultPrompt } : {}) });
+    const ui = useUiStore.getState();
+    if (ui.workspaceMode === 'reader') ui.set({ workspaceMode: 'split' });
+  },
+
+  setSearchMode(mode) {
+    set({ searchMode: mode });
+  },
+
+  async runSearch(query, modeOverride) {
+    const docId = useDocumentStore.getState().doc?.docId;
+    const clean = query.trim();
+    const mode = modeOverride ?? get().searchMode;
+    set({ searchQuery: query, searchMode: mode });
+    if (!docId || !clean) {
+      set({ searchResult: null, searching: false });
+      return;
+    }
+    set({ searching: true });
+    try {
+      const result = await searchDocText(docId, clean, { mode, limit: 30 });
+      if (get().searchQuery.trim() === clean && get().searchMode === mode) {
+        set({ searchResult: result, searching: false });
+      }
+    } catch {
+      set({ searching: false });
+    }
+  },
+
+  clearSearch() {
+    set({ searchQuery: '', searchResult: null, searching: false });
+  },
+}));

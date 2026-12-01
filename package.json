@@ -4,8 +4,28 @@
   "packageManager": "pnpm@10.26.2",
   "scripts": {
     "dev": "pnpm --filter @babelpaper/desktop dev",
+    "web": "pnpm --filter @babelpaper/desktop web",
     "build": "pnpm --filter @babelpaper/desktop build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "benchmark": "node scripts/benchmark.mjs",
+    "experience": "node scripts/experience-preview.mjs",
+    "quality": "node scripts/quality.mjs",
+    "corpus:audit": "node scripts/corpus-audit.mjs",
+    "corpus:live": "node scripts/corpus-live.mjs",
+    "corpus:report": "node scripts/corpus-report.mjs",
+    "corpus:progress": "node scripts/corpus-progress.mjs",
+    "test:corpus-scheduler": "node --test scripts/bounded-pool.test.mjs",
+    "test:defect-replay": "node scripts/defect-replay.mjs",
+    "test:structure-review": "node scripts/structure-review-smoke.mjs",
+    "package:smoke": "node scripts/package-smoke.mjs",
+    "package:visual": "node scripts/package-smoke.mjs --visual-review",
+    "installer:smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer-smoke.ps1",
+    "update:smoke": "node scripts/update-smoke.mjs",
+    "release:manifest": "node scripts/release-manifest.mjs",
+    "experience:smoke": "node scripts/experience-smoke.mjs",
+    "layout:smoke": "node scripts/layout-smoke.mjs",
+    "visual:smoke": "node scripts/visual-review-smoke.mjs",
+    "package:win": "pnpm build && pnpm --filter @babelpaper/desktop package:win"
   }
 }

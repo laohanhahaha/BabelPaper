@@ -2,9 +2,12 @@
 
 > 目标：一个桌面应用，左原文 / 右译文，流式翻译实时渲染，版面接近原文，图表原样保留，引用可点击，批注双向同步。
 > 范围：MVP（Born-digital PDF，英 → 中，科研论文）。
+> 2026-10-11 第二阶段定位：[以聊天驱动工作的文献 Agent](phase-2-literature-agent-design.md)。主界面演进为会话与工作区，双语 PDF、批注、比较表和笔记作为 Agent 可操作的面板；保留阅读专注模式。该提案尚未实现，下文布局描述第一阶段阅读器。
 > 关键前提：**用户自带云端大模型 API Key（BYOK）**，MVP 不需要任何自建服务器；全栈 TypeScript，日后上云复用同一套核心包。
 
-> 2026-10-10 性能约束：办公笔记本上句级更新流畅、双侧同步低延时。实时路径采用已校验的 Segment/Inline，Markdown 渲染与编辑暂缓。内嵌 Harness 和协议修订以 [后端设计](./backend-design.md) 与 [Harness 设计](./pi-harness-design.md) 为准；本文旧协议示例待实现时同步升级。
+> 2026-10-11 实现更新：截图复核使用隔离离屏窗口加载生产 SourcePage / TargetPage / ReadingPage，把批注正文渲染到页边；完成 PDF 栅格和字体后再截图。读取冻结快照，不连接引擎或读取 Key。详情面板显示结论、未解决项和“重新检查本页”；DeepSeek 与 StepFun 有独立配置入口。见 [截图复核实现](visual-review-implementation-2026-10-11.md)。
+
+> 2026-10-10 性能约束：办公笔记本上句级更新流畅、双侧同步低延时。实时路径采用已校验的 Segment/Inline，Markdown 渲染与编辑暂缓。当前桌面版已使用 v2 MessagePort 命令/事件/快照、按帧批处理、两种模式的分页挂载、布局测量缓存和页面栅格复用。本文的早期接口示例不等同于当前代码；已实现功能和性能实测见 [开发与验收记录](./development-status.md)。
 
 ---
 
@@ -13,13 +16,13 @@
 | 层 | 选择 | 理由 |
 |---|---|---|
 | 桌面壳 | **Electron** | 各平台都是同一个 Chromium，**文字度量和排版结果一致**（译文装箱依赖这一点）；pdf.js、虚拟列表等生态成熟 |
-| UI | **React 18 + TypeScript + Vite**（electron-vite） | 组件化，流式更新友好 |
+| UI | **React 19.3 + TypeScript + Vite**（electron-vite） | 组件化，流式更新友好 |
 | 状态 | **Zustand**（+ immer） | 每个块是一个独立订阅单元，流式更新只重渲染一个块 |
 | PDF 渲染 | **pdf.js**（`pdfjs-dist`） | 矢量渲染，任意缩放都清晰；图表裁剪也直接用它渲染局部区域 |
 | PDF 解析 | **pdf.js** `getTextContent` / `getOperatorList` | 文字、坐标、字号、字体、图片位置都能拿到；Apache 2.0，可商用；**与渲染同一个库，坐标系天然一致** |
 | 引擎 | TypeScript，运行在 Electron **utilityProcess** | 解析和 LLM 编排不阻塞主进程和 UI；无需打包 Python |
-| LLM | 官方 TS SDK：`@anthropic-ai/sdk`、`openai`（兼容 DeepSeek / Qwen / Kimi 等 OpenAI 协议服务）、`@google/genai` | 用户自选服务商 |
-| 存储 | `better-sqlite3`，每个文档一个工程文件 `.babel`（AST、译文缓存、批注、术语） | 单文件，可拷贝分享 |
+| LLM | 固定版本 `@earendil-works/pi-ai@1.1.0`，统一调用 Anthropic / OpenAI / Gemini / OpenAI 兼容端点 | 用户自选服务商；布局模型可单独配置 |
+| 存储 | Electron utilityProcess 的 `node:sqlite`，每个文档一个工程文件 `.babel`（AST、译文、批注、术语、排版） | 单文件；数据库由引擎持有 |
 | 密钥 | Electron **`safeStorage`** 加密后存本地 | 用系统钥匙串（Windows DPAPI / macOS Keychain） |
 | 样式 | CSS Modules + CSS 变量（design tokens） | 主题切换只改变量 |
 | 打包 | electron-builder | — |
@@ -100,7 +103,7 @@ Engine 只通过 `EngineClient` 协议与 UI 交互。上云时：
 - **中间双栏**：可拖动分隔条；两边各是一个 `<DocumentPane>`。
 - **右侧面板**（可折叠，Tab 切换）：批注、术语表、引用详情、翻译详情（provenance）。
 - **顶栏**：用 Electron 无边框窗口 + 自绘标题栏（`titleBarStyle: 'hidden'` + `titleBarOverlay`），版式模式切换、缩放、目标语言、模型设置都放这里。
-- **状态栏**：当前模型、解析进度、翻译进度、**本文档已用 token / 估算费用**（用户自己付钱，这个必须透明）、同步滚动开关。
+- **状态栏**：当前模型、解析进度、翻译进度、批注数量、同步滚动开关。不计算或显示费用与余额。
 
 其他视图（后续）：**仅译文**（隐藏左栏）、**上下交错**（原文段 → 译文段，适合精读）。
 
@@ -131,6 +134,8 @@ Engine 只通过 `EngineClient` 协议与 UI 交互。上云时：
 两种模式都是 `LayoutEngine` 接口的实现（§6）。
 
 ### 3.3 模型计划与流式排版
+
+2026-10-11 已实现：Renderer 优先请求当前页和下一页；全部解析与翻译完成后，Engine 自动覆盖所有可翻译页的原版/对照两种模式，无需用户翻到对应页。设置可关闭；重开补齐缺失缓存，局部重译只使对应页计划失效。详见 [全文自动排版验收](parallel-protocol-layout-2026-10-11.md)。
 
 先使用缓存计划或本地默认计划显示页面，后台模型规划随后提供受限的布局约束。模型输出仅从应用允许的字体、字号范围、间距档位和布局策略中选择；前端验证装箱/碰撞，失败则保留有效布局并上报诊断。
 
@@ -259,7 +264,7 @@ babelpaper/
 │           │   ├─ SelectionToolbar/     # 划词浮出：高亮 / 下划线 / 批注 / 复制 / 重译 / 加术语
 │           │   ├─ CitationPopover/
 │           │   ├─ Sidebar/              # 目录 / 缩略图 / 书签
-│           │   ├─ Settings/             # 服务商、Key、模型、并发、预算（§15）
+│           │   ├─ Settings/             # 服务商、Key、模型、并发（§15）
 │           │   └─ panels/               # Annotations, Glossary, Citation, Provenance
 │           ├─ controllers/
 │           │   ├─ useScrollSync.ts
@@ -310,18 +315,13 @@ pending ──► translating ──► committed
 - 溢出需要调整下游高度时，只更新受影响区域的布局索引，保持当前阅读锚点及块内偏移；不重新渲染原文 PDF Canvas。滚动期间优先保持锚点，昂贵的最终装箱可延后。
 - MessagePort/未来 WS 事件按帧限量合并写入 store，事件 seq 顺序和 revision 检查保持不变。块提交内容未改变时复用已显示句子的组件，不因候选转正式而全部卸载重建。
 
-### 7.3 按视口调度
+### 7.3 按文档顺序翻译
 
-调度在引擎侧（`engine/harness/scheduler`），渲染层的 `viewportReporter` 只负责上报可见块。该上报只影响后续翻译优先级，双侧滚动同步在 Renderer 内立即完成，不等待这次上报。翻译顺序：
+打开文档、原页和字体准备好后，Renderer 发送一次 `requestTranslation(docId, 'all', 'background')`。引擎持久化全文翻译意图，按页码、页内阅读顺序调度所有未完成段落，后续解析出的页面自动加入队列。
 
-1. 视口内的块
-2. 视口下方 2 屏内
-3. 摘要、标题、caption（给全文建立上下文）
-4. 其余按阅读顺序
+滚动、跳页与阅读模式切换只影响阅读与渲染，不上报翻译优先级、不撤销排队段落，也不让后面的标题或图注插队。旧 `reprioritize` 消息作为兼容入口忽略。状态条分别展示正在阅读的页面和实际处理的页面。
 
-滚动停下 200ms 后发 `reprioritize(nodeIds)`；不取消在途请求。
-
-**BYOK 下的默认策略：按需翻译，而非一打开就全文翻译。** 默认只翻视口附近 + 第 3 类；"翻译全文"是显式按钮，点击前显示预估 token 与费用。并发数受用户设置和服务商限流（429）共同约束，遇 429 自动退避。
+保留并发设置与 429 自动退避：请求按顺序启动，并发请求的完成先后可以不同。已完成段落跳过；暂停与全文翻译意图写入工程，重开后继续未完成工作，用户暂停仍需手动继续。全文确认入口可再次提交剩余工作，不估算金额。
 
 ---
 
@@ -483,10 +483,8 @@ Renderer：有界批量更新 → 当前可见块 → 局部布局/绘制
 ```ts
 // 命令（UI → 引擎）
 openDocument(path): { docId }
-requestTranslation(docId, nodeIds, priority)
-reprioritize(docId, nodeIds)
+requestTranslation(docId, nodeIds | 'all', priority)
 retranslate(docId, nodeId, style?)
-estimateCost(docId, nodeIds | 'all'): { inputTokens; outputTokens; cost }
 updateGlossary(docId, entries)
 saveAnnotations(docId, annotations)
 cancel(docId)
@@ -499,7 +497,7 @@ type EngineEvent =
   | { type: 'segmentCommitted'; nodeId; segIndex; text; inlines; alignment? }
   | { type: 'blockCommitted';   nodeId; inlines; alignment? }
   | { type: 'glossaryUpdated';  entries }
-  | { type: 'usage';            docId; inputTokens; outputTokens; cost }
+  | { type: 'usage';            docId; inputTokens; outputTokens }
   | { type: 'error';            nodeId?; code: ErrorCode; message; retryable };
 
 type ErrorCode = 'auth' | 'rate_limit' | 'quota' | 'network' | 'content_filter' | 'parse' | 'internal';
@@ -525,14 +523,13 @@ PDF 文件：渲染层通过 preload 读成 `ArrayBuffer` 交给 pdf.js；引擎
 │ 版面模型   [ 同上 ▾ ]   （需支持图像输入）              │
 │                                                      │
 │ 并发请求数 [ 4 ]                                       │
-│ 单文档预算 [ ¥ 5.00 ]  超出时暂停并询问                 │
 └──────────────────────────────────────────────────────┘
 ```
 
-- 服务商：Anthropic、OpenAI、Gemini、**OpenAI 兼容**（自定义 Base URL，覆盖 DeepSeek / Qwen / Kimi / 本地 Ollama 等）。
+- 服务商：Anthropic、OpenAI、Gemini、**OpenAI 兼容**（自定义 Base URL）。国内优先支持 DeepSeek 与 StepFun；GLM、Kimi 暂不纳入专用适配、预设或验收。通用兼容入口不等同于所有端点都已验证。
 - 翻译模型和版面模型可分开选：版面分析需要多模态，翻译可选便宜的纯文本模型。
 - 模型列表尽量从服务商的 models 接口拉取，失败时允许手填。
-- 价格表内置一份默认值，用户可覆盖（用于费用估算）。
+- 不维护金额单价、余额与文档预算；旧版本预算配置在加载和保存时移除。
 
 ### 15.2 首次启动引导
 
@@ -545,7 +542,7 @@ PDF 文件：渲染层通过 preload 读成 `ArrayBuffer` 交给 pdf.js；引擎
 | `ErrorCode` | 表现 |
 |---|---|
 | `auth` | 顶部横幅："API Key 无效或已过期"，按钮跳到设置；暂停全部翻译 |
-| `quota` | 横幅："账户余额不足"；暂停全部翻译 |
+| `quota` | 显示服务商返回的额度错误；暂停翻译，恢复后可继续 |
 | `rate_limit` | 不打扰用户，状态栏显示"限流中，自动重试…" |
 | `network` | 状态栏离线标识，恢复后自动继续 |
 | `content_filter` | 只标记该块为 `failed`，提示可换模型重试 |
@@ -563,7 +560,7 @@ PDF 文件：渲染层通过 preload 读成 `ArrayBuffer` 交给 pdf.js；引擎
 | M4 | 锚点同步滚动 + 悬停联动 + 目录跳转 | 任意位置滚动两侧对齐 |
 | M5 | 划词 → 批注 → 双侧显示 → 批注面板 → 持久化 | 重启后批注在，两侧都显示 |
 | M6 | Citation 内联节点 + popover + 跳转 | 点 [12] 两侧跳到参考文献 |
-| M7 | 设置页 + 密钥存储 + 真实引擎（pdf.js 解析 + LLM 翻译） | 真实论文端到端跑通，费用显示正确 |
+| M7 | 设置页 + 密钥存储 + 真实引擎（pdf.js 解析 + LLM 翻译） | 真实论文端到端跑通，等待、暂停与恢复状态正确 |
 | M8 | 阅读模式 | 切换模式后批注、阅读位置保持 |
 
 前端 M1–M6 用 Mock 引擎完成；引擎的解析与翻译可在 `packages/engine` 里用单测 + CLI 独立开发，两条线并行。

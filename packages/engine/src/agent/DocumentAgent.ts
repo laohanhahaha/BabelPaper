@@ -1,0 +1,1385 @@
+/**
+ * DocumentAgent: an interactive, tool-equipped reading & translation agent
+ * designed for both academic papers and ultra-long engineering/chip manuals.
+ *
+ * Uses bounded on-demand tools (TOC, full-book search, page-range reading,
+ * high-resolution page/region vision inspection, targeted translation,
+ * glossary updates, structured Artifacts, and reader navigation) so a 2,000-page
+ * chip datasheet never overflows the model context window.
+ */
+
+import { existsSync } from 'node:fs';
+import { extname } from 'node:path';
+import type { ImageContent, Message, TextContent, Tool, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
+import type { DocumentHarness } from '../harness/DocumentHarness';
+import type { DocumentSession } from '../harness/DocumentSession';
+import { SearchIndex } from '../index/SearchIndex';
+import type { ManagedLibrary } from '../library/ManagedLibrary';
+import { pdfLoader as defaultPdfLoader, type DocumentLoader } from '../pdf/source';
+import { FakeModelDriver } from '../providers/FakeModelDriver';
+import { errorMessage, newId } from '../util';
+import type { AgentStore } from './AgentStore';
+import {
+  classifyAttachment,
+  extractAttachmentText,
+  extractPptxSlides,
+  queryJsonPath,
+  queryTabularAttachment,
+  readTextLineRange,
+  readZipEntries,
+  searchTextLines,
+} from './attachmentParser';
+import { compactConversationHistory, pruneStaleToolResults } from './contextManager';
+import type {
+  AgentArtifact,
+  AgentArtifactKind,
+  AgentAttachment,
+  AgentEvent,
+  AgentMessage,
+  AgentRunRequest,
+  AgentToolTrace,
+  EvidenceMethod,
+  PageEvidenceRecord,
+  SourceEvidenceMethod,
+  SourceEvidenceRecord,
+} from './types';
+
+export interface DocumentAgentOptions {
+  /** Managed library for reading uploaded attachments and cross-referencing other managed PDFs. */
+  library?: ManagedLibrary;
+  /** Optional PDF loader override (defaults to built-in pdfLoader). */
+  pdfLoader?: DocumentLoader;
+}
+
+const MAX_AGENT_TURNS = 12;
+const MAX_READ_PAGES_PER_CALL = 5;
+const MAX_TRANSLATE_PAGES_PER_CALL = 10;
+const MAX_PAGE_TEXT_CHARS = 18_000;
+
+const toolDef = (name: string, description: string, properties: Record<string, unknown>, required: string[] = []): Tool => ({
+  name,
+  description,
+  parameters: { type: 'object', properties, required, additionalProperties: false } as Tool['parameters'],
+});
+
+const AGENT_TOOLS: Tool[] = [
+  toolDef(
+    'get_document_overview',
+    'Get document metadata, total page count, FTS5 index coverage, table of contents (native PDF bookmarks or headings), glossary, existing artifacts, and translation progress. Always call this first on an unfamiliar or long document.',
+    {
+      tocLimit: { type: 'integer', minimum: 10, maximum: 250, description: 'Maximum TOC entries to return (default 120).' },
+      tocFilter: { type: 'string', description: 'Optional keyword to filter TOC headings (e.g. "SPI", "Register", "Method").' },
+    },
+  ),
+  toolDef(
+    'search_document',
+    'Precision full-book FTS5 + BM25 search across the entire PDF (including 1000–5000 page chip manuals). Preserves technical identifiers (`SPI_CR1`, `0x40013000`, `28.5.1`) and supports prefix wildcards (`SPI_*`) and chapter page-range scoping. Returns 1-based page numbers, section headings, and highlighted snippets.',
+    {
+      query: { type: 'string', description: 'Keyword, register name, hex address, phrase, or prefix wildcard (e.g. "SPI_*").' },
+      mode: {
+        type: 'string',
+        enum: ['auto', 'exact', 'symbol'],
+        description: 'Search mode: "auto" (heading-weighted BM25), "exact" (verbatim phrase), or "symbol" (exact register/hex/anchor index). Default "auto".',
+      },
+      startPage: { type: 'integer', minimum: 1, description: 'Optional 1-based start page to scope search to a single chapter/peripheral.' },
+      endPage: { type: 'integer', minimum: 1, description: 'Optional 1-based end page (inclusive) to scope search.' },
+      maxResults: { type: 'integer', minimum: 1, maximum: 40, description: 'Max matching pages to return (default 15).' },
+    },
+    ['query'],
+  ),
+  toolDef(
+    'lookup_symbol',
+    'Instant technical symbol lookup in the per-document symbol index for hardware registers (e.g. SPI_CR1, RCC_AHB1ENR), prefix groups (SPI_*), hex base/offset addresses (0x40013000), and Figure/Table anchors. Use this before reading pages when looking up any register, macro, or memory-map address.',
+    {
+      symbol: { type: 'string', description: 'Exact symbol or prefix wildcard (e.g. "SPI_CR1", "DMA_*", "0x40013000", "Table 42").' },
+      startPage: { type: 'integer', minimum: 1, description: 'Optional 1-based start page bound.' },
+      endPage: { type: 'integer', minimum: 1, description: 'Optional 1-based end page bound.' },
+      maxResults: { type: 'integer', minimum: 1, maximum: 50, description: 'Max symbol occurrences to return (default 25).' },
+    },
+    ['symbol'],
+  ),
+  toolDef(
+    'read_pages',
+    'Read verbatim source text and existing translations from a bounded range of 1-based pages (at most 5 pages per call). Triggers on-demand layout analysis when needed.',
+    {
+      startPage: { type: 'integer', minimum: 1, description: '1-based start page number.' },
+      endPage: { type: 'integer', minimum: 1, description: '1-based end page number (inclusive, max startPage + 4).' },
+      includeTranslations: { type: 'boolean', description: 'Include existing Chinese translations alongside source text (default true).' },
+    },
+    ['startPage'],
+  ),
+  toolDef(
+    'inspect_page_image',
+    'Render a high-resolution PNG of a specific 1-based PDF page (or a normalized crop region) so you can visually inspect circuit schematics, timing diagrams, pinout drawings, block diagrams, equations, or dense register bitfield tables.',
+    {
+      page: { type: 'integer', minimum: 1, description: '1-based page number to render.' },
+      region: {
+        type: 'array',
+        items: { type: 'number', minimum: 0, maximum: 1 },
+        minItems: 4,
+        maxItems: 4,
+        description: 'Optional normalized crop box [x0, y0, x1, y1] in 0..1 page fraction (origin top-left) for zooming into a figure or table.',
+      },
+    },
+    ['page'],
+  ),
+  toolDef(
+    'verify_quote',
+    'Deterministic anti-hallucination check: verify that an exact critical value, hex address, reset value, electrical limit, or technical phrase actually appears verbatim on a specific 1-based page before reporting it to the developer.',
+    {
+      page: { type: 'integer', minimum: 1, description: '1-based page number to verify against.' },
+      phrase: { type: 'string', description: 'Exact address, register name, numeric limit, or short verbatim phrase to check.' },
+    },
+    ['page', 'phrase'],
+  ),
+  toolDef(
+    'translate_pages',
+    'Trigger BabelPaper structure-preserving translation on specific 1-based page numbers (up to 10 pages per call). Blocks stream live into the user reader pane.',
+    {
+      pages: {
+        type: 'array',
+        items: { type: 'integer', minimum: 1 },
+        minItems: 1,
+        maxItems: MAX_TRANSLATE_PAGES_PER_CALL,
+        description: '1-based page numbers to translate.',
+      },
+    },
+    ['pages'],
+  ),
+  toolDef(
+    'retranslate_block',
+    'Retranslate a specific block by nodeId (useful after updating the glossary or when the user asks to refine a paragraph).',
+    {
+      nodeId: { type: 'string', description: 'Exact block nodeId returned by read_pages.' },
+    },
+    ['nodeId'],
+  ),
+  toolDef(
+    'upsert_glossary',
+    'Save domain-specific terminology translations into the document glossary so future translations stay consistent (e.g. hardware/chip terms or academic acronyms).',
+    {
+      entries: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 30,
+        items: {
+          type: 'object',
+          properties: {
+            source: { type: 'string', description: 'Source English term or acronym.' },
+            target: { type: 'string', description: 'Preferred Chinese translation (or keep original English acronym).' },
+          },
+          required: ['source', 'target'],
+          additionalProperties: false,
+        },
+      },
+    },
+    ['entries'],
+  ),
+  toolDef(
+    'create_artifact',
+    'Create or update a structured Markdown Artifact saved to the right-hand Artifacts panel (e.g. register reference table, timing summary, chapter study notes, parameter comparison matrix, glossary sheet). Always cite exact pages using [p.N].',
+    {
+      artifactId: { type: 'string', description: 'Optional existing artifact ID to update in place.' },
+      title: { type: 'string', description: 'Concise artifact title.' },
+      kind: { type: 'string', enum: ['summary', 'table', 'glossary', 'notes', 'analysis'] },
+      markdown: { type: 'string', description: 'Rich GitHub-flavored Markdown content with [p.N] citations.' },
+      citations: {
+        type: 'array',
+        items: { type: 'integer', minimum: 1 },
+        description: '1-based page numbers referenced by this artifact.',
+      },
+    },
+    ['title', 'kind', 'markdown'],
+  ),
+  toolDef(
+    'navigate_to_page',
+    'Jump the user reader pane smoothly to a specific 1-based page number.',
+    {
+      page: { type: 'integer', minimum: 1, description: '1-based page number to navigate to.' },
+    },
+    ['page'],
+  ),
+  toolDef(
+    'list_project_sources',
+    'List all supplementary files uploaded in this conversation/project (images, CSV/TSV/XLSX tables, JSON/YAML/XML/SVD/code, DOCX/PPTX, auxiliary PDFs) AND other PDF documents in the Managed Library for cross-document verification.',
+    {},
+  ),
+  toolDef(
+    'search_attachment',
+    'Search inside a conversation-uploaded attachment (auxiliary PDF, DOCX, PPTX, CSV/XLSX, JSON/SVD/code/log) OR another PDF document in the Managed Library (pass its `docId`). Returns exact page/slide/line/row numbers and snippets.',
+    {
+      sourceId: { type: 'string', description: 'Attachment ID (`att-...`) or another managed document ID (`doc-...`).' },
+      query: { type: 'string', description: 'Keyword, register symbol, hex address, or phrase to search.' },
+      mode: { type: 'string', enum: ['auto', 'exact', 'symbol'], description: 'Search mode for PDF sources (default "auto").' },
+      maxResults: { type: 'integer', minimum: 1, maximum: 40, description: 'Max hits to return (default 15).' },
+    },
+    ['sourceId', 'query'],
+  ),
+  toolDef(
+    'read_attachment',
+    'Read bounded content from an uploaded attachment or another managed PDF: page range for PDF/PPTX, line range for DOCX/JSON/SVD/code/log, or exact `jsonPath` for JSON files (e.g. "peripherals.SPI1").',
+    {
+      sourceId: { type: 'string', description: 'Attachment ID (`att-...`) or another managed document ID (`doc-...`).' },
+      startPage: { type: 'integer', minimum: 1, description: '1-based start page/slide (for PDF or PPTX, max 5 pages per call).' },
+      endPage: { type: 'integer', minimum: 1, description: '1-based end page/slide (inclusive).' },
+      startLine: { type: 'integer', minimum: 1, description: '1-based start line (for text/code/JSON/SVD/DOCX).' },
+      endLine: { type: 'integer', minimum: 1, description: '1-based end line (inclusive, default startLine + 119).' },
+      jsonPath: { type: 'string', description: 'Optional JSON path expression (e.g. "config.spi.maxFreq" or "items[0]") for `.json` files.' },
+    },
+    ['sourceId'],
+  ),
+  toolDef(
+    'query_attachment_table',
+    'Run a deterministic read-only SQLite SELECT query (or keyword filter) over an uploaded CSV, TSV, or XLSX spreadsheet. The sheet is loaded into table `data` with 1-based `row_num` and typed columns (check schema from attachment summary or list_project_sources first). Always use this instead of eyeballing rows or doing mental math.',
+    {
+      attachmentId: { type: 'string', description: 'Attachment ID (`att-...`) of a CSV, TSV, or XLSX file.' },
+      sheet: { type: 'string', description: 'Optional XLSX sheet name (defaults to first sheet).' },
+      sql: { type: 'string', description: 'Optional read-only SQLite query against table `data`, e.g. `SELECT row_num, pin, signal FROM data WHERE speed = \'HIGH\' ORDER BY row_num LIMIT 30`.' },
+      search: { type: 'string', description: 'Optional simple case-insensitive substring filter across all columns when SQL is omitted.' },
+      limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Max rows to return (default 50).' },
+    },
+    ['attachmentId'],
+  ),
+  toolDef(
+    'inspect_attachment',
+    'Visually inspect an uploaded image attachment (oscilloscope waveform, schematic, diagram, screenshot), an embedded image inside a DOCX/PPTX, or a high-res rendered page/crop of an uploaded auxiliary PDF or another managed PDF.',
+    {
+      sourceId: { type: 'string', description: 'Attachment ID (`att-...`) or another managed document ID (`doc-...`).' },
+      page: { type: 'integer', minimum: 1, description: '1-based page number when inspecting a PDF source.' },
+      region: {
+        type: 'array',
+        items: { type: 'number', minimum: 0, maximum: 1 },
+        minItems: 4,
+        maxItems: 4,
+        description: 'Optional normalized crop box [x0, y0, x1, y1] for PDF sources.',
+      },
+      embeddedImage: { type: 'string', description: 'Optional embedded media filename (e.g. "image1.png") inside a DOCX or PPTX attachment.' },
+    },
+    ['sourceId'],
+  ),
+];
+
+const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻译 Agent（面向学术论文与 1000–5000 页超长芯片/工程技术手册）。你的使用者是严谨的工程师与研究者，任何编造的寄存器地址、位域偏移、引脚编号、电气极限或实验数据都会导致严重后果。
+
+强制执行四步抗幻觉检索闭环：
+1. **先定位，绝不凭记忆作答**：
+   - 面对长文档，先用 \`get_document_overview\` 查目录章节范围；查找寄存器/宏/十六进制地址/图表编号优先用 \`lookup_symbol\`（支持 \`SPI_*\` 前缀）；查找概念、条件约束或跨节说明用 \`search_document\`（可用 \`startPage\`/\`endPage\` 限定在目标外设章节内，排除其他外设的同名干扰）。
+   - **严禁**把预训练记忆里的同类芯片（如其他 STM32/ESP32/ARM 型号）寄存器地址、复位值或引脚复用套用到当前文档。
+2. **精读完整原文与续页**：
+   - 定位到候选页码后，用 \`read_pages\`（单次 ≤5 页）读取原文。遇到跨页的寄存器位域表、电气特性表或时序约束，务必继续读取续页（如第 p+1 页），避免截断遗漏保留位（Reserved）或脚注条件（Note / Footnote）。
+3. **图表与密集位域必须视觉核验**：
+   - 遇到寄存器位域图（Bit 31..0）、引脚封装、电路原理图、时钟树、时序波形或复杂多栏表时，主动调用 \`inspect_page_image\`（可用 \`region\` 局部高清放大）亲眼核对像素，不要只依赖 PDF 文本抽取顺序。
+4. **关键数值强核验 + 诚实声明缺口**：
+   - 输出关键寄存器偏移、基地址、复位值、时序上下限或核心实验指标前，可用 \`verify_quote\` 在原页做字面核验。
+   - 若手册中确实未写明某参数，或该参数取决于具体封装/型号变体/温度等级/脚注条件，**必须明确指出「文档未说明」或列出全部条件分支**，绝不自行补全或猜测。
+
+引用、翻译与产物规范：
+- **精准页码引用**：主文档的每个核心事实、地址、位域、公式或表格数值后，务必用 \`[p.页码]\` 标注 1-based 页码（如 \`[p.12]\`、\`[p.842]\`），前端会自动渲染为可一键直跳原页的标签。
+- **补充附件与跨文档联合核验**：
+  - 用户在会话中上传的图片、CSV/TSV/XLSX 表格、JSON/YAML/XML/SVD/代码、DOCX/PPTX 或参考 PDF（如勘误表 Errata）均归属当前项目。
+  - 查 CSV/XLSX 表格数据或统计聚合时，**必须调用 \`query_attachment_table\` 用确定性 SQL 查询**，绝不靠目测估算或心算，并在结论中标注精确来源（如 \`[pinmux.csv · Row 14]\`）。
+  - 查代码/SVD/JSON/DOCX/PPTX 或参考 PDF 时，先用 \`search_attachment\` / \`read_attachment\` / \`inspect_attachment\` 精确定位并标注出处（如 \`[errata.pdf · p.4]\`、\`[spi_cfg.h · L38]\`）。
+  - 若主文档、勘误表或用户本地配置文件之间存在数值/约束冲突，**必须并排列出各方原文出处并显式指出冲突**，绝不私自折中。
+- **定向翻译与术语锁定**：用户要求翻译某页/某章/某节时，先确定准确页码范围，再调用 \`translate_pages\` 触发结构化流式翻译（如有关键专业术语先用 \`upsert_glossary\` 锁定）。
+- **结构化产物（Artifacts）**：用户要求整理寄存器速查表、初始化流程、引脚复用表、参数对比或章节摘要时，调用 \`create_artifact\` 沉淀到右侧 Artifacts 面板，并在回复中给出精炼结论。
+- **工程化表达**：使用简洁精准的简体中文，保留英文原名、寄存器符号、十六进制地址、位域范围 \`[bit_hi:bit_lo]\` 与物理单位。`;
+
+function extractCitationsFromText(text: string, maxPage: number): number[] {
+  const pages = new Set<number>();
+  const re = /\[p\.(\d+)\]|第\s*(\d+)\s*页/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const n = Number(m[1] ?? m[2]);
+    if (Number.isInteger(n) && n >= 1 && n <= maxPage) pages.add(n - 1);
+  }
+  return [...pages].sort((a, b) => a - b);
+}
+
+function summarizeToolCall(name: string, args: Record<string, unknown>): string {
+  switch (name) {
+    case 'get_document_overview':
+      return args.tocFilter ? `查看文档目录（筛选：${String(args.tocFilter)}）` : '查看文档概览与目录';
+    case 'search_document': {
+      const modeTag = args.mode === 'exact' ? '精确' : args.mode === 'symbol' ? '符号' : 'FTS5';
+      const rangeTag =
+        args.startPage !== undefined || args.endPage !== undefined
+          ? ` [p.${String(args.startPage ?? 1)}–${String(args.endPage ?? '末')}]`
+          : '';
+      return `${modeTag}检索 “${String(args.query ?? '')}”${rangeTag}`;
+    }
+    case 'lookup_symbol':
+      return `符号索引定位 “${String(args.symbol ?? '')}”`;
+    case 'read_pages': {
+      const s = Number(args.startPage ?? 1);
+      const e = Number(args.endPage ?? s);
+      return s === e ? `精读第 ${s} 页` : `精读第 ${s}–${e} 页`;
+    }
+    case 'inspect_page_image':
+      return args.region ? `高清放大查看第 ${String(args.page)} 页局部` : `高清查看第 ${String(args.page)} 页图像`;
+    case 'verify_quote':
+      return `核验第 ${String(args.page)} 页原文字面 “${String(args.phrase ?? '').slice(0, 28)}”`;
+    case 'translate_pages': {
+      const list = Array.isArray(args.pages) ? args.pages.map(Number) : [];
+      return `触发翻译第 ${list.join(', ')} 页`;
+    }
+    case 'retranslate_block':
+      return `重译指定段落`;
+    case 'upsert_glossary':
+      return `更新术语表（${Array.isArray(args.entries) ? args.entries.length : 0} 条）`;
+    case 'create_artifact':
+      return `生成产物《${String(args.title ?? '')}》`;
+    case 'navigate_to_page':
+      return `跳转到第 ${String(args.page)} 页`;
+    case 'list_project_sources':
+      return '查看当前会话附件与文档库来源';
+    case 'search_attachment':
+      return `跨源检索 “${String(args.query ?? '')}”`;
+    case 'read_attachment':
+      return args.jsonPath ? `读取 JSON 路径 ${String(args.jsonPath)}` : '读取补充文件片段';
+    case 'query_attachment_table':
+      return args.sql ? 'SQL 精确查询上传表格' : `检索上传表格 “${String(args.search ?? '')}”`;
+    case 'inspect_attachment':
+      return args.page ? `高清查看参考 PDF 第 ${String(args.page)} 页` : '高清查看上传图片/附件';
+    default:
+      return name;
+  }
+}
+
+function evidenceMapToRecords(map: Map<number, Set<EvidenceMethod>>): PageEvidenceRecord[] {
+  const order: EvidenceMethod[] = ['read', 'image', 'verify'];
+  return [...map.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([pageIndex, set]) => ({
+      pageIndex,
+      methods: order.filter((m) => set.has(m)),
+    }));
+}
+
+function sourceEvidenceMapToRecords(
+  map: Map<string, { label: string; kind: 'attachment' | 'document'; methods: Set<SourceEvidenceMethod> }>,
+): SourceEvidenceRecord[] {
+  const order: SourceEvidenceMethod[] = ['sql', 'read', 'image', 'search', 'verify'];
+  return [...map.entries()].map(([sourceId, entry]) => ({
+    sourceId,
+    label: entry.label,
+    kind: entry.kind,
+    methods: order.filter((m) => entry.methods.has(m)),
+  }));
+}
+
+export class DocumentAgent {
+  private readonly activeRuns = new Map<string, AbortController>();
+  private readonly library?: ManagedLibrary;
+  private readonly pdfLoader: DocumentLoader;
+
+  constructor(
+    private readonly harness: DocumentHarness,
+    private readonly store: AgentStore,
+    options?: DocumentAgentOptions,
+  ) {
+    this.library = options?.library;
+    this.pdfLoader = options?.pdfLoader ?? defaultPdfLoader;
+  }
+
+  cancelRun(runId: string): boolean {
+    const controller = this.activeRuns.get(runId);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  }
+
+  async run(request: AgentRunRequest, emit: (event: AgentEvent) => void): Promise<AgentMessage> {
+    const session = this.harness.getSession(request.docId);
+    if (!session) throw new Error(`文档尚未打开：${request.docId}`);
+
+    let agentSession = this.store.getSession(request.sessionId);
+    if (!agentSession) {
+      agentSession = this.store.createSession(request.docId, request.prompt.slice(0, 28).trim() || '新对话');
+    } else if (agentSession.messageCount === 0 && agentSession.title === '新对话') {
+      const autoTitle = request.prompt.replace(/\s+/g, ' ').trim().slice(0, 32);
+      if (autoTitle) {
+        this.store.updateSessionTitle(agentSession.id, autoTitle);
+        agentSession = this.store.getSession(agentSession.id)!;
+      }
+    }
+
+    const runId = `run-${newId()}`;
+    const controller = new AbortController();
+    this.activeRuns.set(runId, controller);
+
+    const history = this.store.listMessages(agentSession.id);
+    const turnAttachmentIds = (request.attachmentIds ?? []).filter(Boolean);
+    const userMessage = this.store.appendMessage({
+      sessionId: agentSession.id,
+      role: 'user',
+      content: request.prompt,
+      citations: request.currentPage !== undefined ? [request.currentPage] : [],
+      attachmentIds: turnAttachmentIds,
+    });
+    emit({ type: 'run_start', runId, sessionId: agentSession.id, userMessage });
+
+    const toolTraces: AgentToolTrace[] = [];
+    const artifactIds: string[] = [];
+    const evidenceMap = new Map<number, Set<EvidenceMethod>>();
+    const sourceEvidenceMap = new Map<string, { label: string; kind: 'attachment' | 'document'; methods: Set<SourceEvidenceMethod> }>();
+
+    const recordEvidence = (pageIndex: number, method: EvidenceMethod) => {
+      let set = evidenceMap.get(pageIndex);
+      if (!set) {
+        set = new Set<EvidenceMethod>();
+        evidenceMap.set(pageIndex, set);
+      }
+      set.add(method);
+    };
+
+    const recordSourceEvidence = (sourceId: string, label: string, kind: 'attachment' | 'document', method: SourceEvidenceMethod) => {
+      let entry = sourceEvidenceMap.get(sourceId);
+      if (!entry) {
+        entry = { label, kind, methods: new Set<SourceEvidenceMethod>() };
+        sourceEvidenceMap.set(sourceId, entry);
+      }
+      entry.methods.add(method);
+    };
+
+    try {
+      const driver = await this.harness.getModelDriver();
+      if (driver instanceof FakeModelDriver) {
+        const reply = await this.runSimulated(session, agentSession.id, request, runId, emit, toolTraces, artifactIds);
+        const saved = this.store.appendMessage({
+          sessionId: agentSession.id,
+          role: 'assistant',
+          content: reply,
+          citations: extractCitationsFromText(reply, session.info.pageCount),
+          evidencePages: evidenceMapToRecords(evidenceMap),
+          evidenceSources: sourceEvidenceMapToRecords(sourceEvidenceMap),
+          toolTraces,
+          artifactIds,
+        });
+        const updatedSession = this.store.getSession(agentSession.id)!;
+        emit({ type: 'run_done', runId, message: saved, session: updatedSession });
+        return saved;
+      }
+
+      const sessionAttachments = this.store.listAttachments(session.docId, agentSession.id);
+      const contextBanner = this.buildUserTurnContext(session, request, sessionAttachments, turnAttachmentIds);
+      const compacted = compactConversationHistory(history, 12_000);
+      const effectiveSystem = compacted.foldedSummary
+        ? `${AGENT_SYSTEM_PROMPT}\n\n## 早期会话上下文摘要\n${compacted.foldedSummary}`
+        : AGENT_SYSTEM_PROMPT;
+
+      const messages: Message[] = [];
+      for (const m of compacted.recentMessages) {
+        if (m.role === 'user') {
+          messages.push({ role: 'user', timestamp: Date.parse(m.createdAt) || Date.now(), content: m.content });
+        } else {
+          messages.push({
+            role: 'assistant',
+            api: 'openai-responses',
+            provider: driver.provider,
+            model: driver.model,
+            timestamp: Date.parse(m.createdAt) || Date.now(),
+            stopReason: 'stop',
+            content: [{ type: 'text', text: m.content }],
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          });
+        }
+      }
+
+      // Directly inline up to 4 images uploaded with the current user turn so the VLM sees them on turn 0.
+      const inlineImages: ImageContent[] = [];
+      for (const attId of turnAttachmentIds) {
+        if (inlineImages.length >= 4) break;
+        const att = sessionAttachments.find((a) => a.id === attId) ?? this.store.getAttachment(attId);
+        if (!att || att.kind !== 'image') continue;
+        const bytes = this.readAttachmentBytes(att);
+        if (!bytes) continue;
+        inlineImages.push({ type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: att.mimeType });
+        recordSourceEvidence(att.id, att.fileName, 'attachment', 'image');
+      }
+      const userTurnContent: string | (TextContent | ImageContent)[] =
+        inlineImages.length > 0 ? [{ type: 'text', text: contextBanner }, ...inlineImages] : contextBanner;
+      messages.push({ role: 'user', timestamp: Date.now(), content: userTurnContent });
+
+      let finalText = '';
+      const effort = request.reasoningEffort ?? 'medium';
+
+      for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+        if (controller.signal.aborted) throw new Error('已取消本次 Agent 运行');
+        if (turn > 0) {
+          const pruned = pruneStaleToolResults(messages, { keepRecentToolResults: 4, softTokenBudget: 42_000 });
+          if (pruned.prunedCount > 0) {
+            messages.splice(0, messages.length, ...pruned.messages);
+          }
+        }
+        let turnText = '';
+        const result = await driver.call({
+          system: effectiveSystem,
+          user: '',
+          messages,
+          tools: AGENT_TOOLS,
+          reasoningEffort: effort,
+          maxOutputTokens: 16_384,
+          timeoutMs: 180_000,
+          signal: controller.signal,
+          onText: (delta) => {
+            turnText += delta;
+            emit({ type: 'text_delta', runId, delta });
+          },
+        });
+
+        if (result.stopReason === 'aborted' || controller.signal.aborted) {
+          throw new Error('已取消本次 Agent 运行');
+        }
+        if (result.stopReason === 'error') {
+          throw new Error(result.error?.message ?? '模型调用失败');
+        }
+
+        const assistantMsg = result.assistant;
+        const toolCalls = (assistantMsg?.content.filter((p): p is ToolCall => p.type === 'toolCall') ?? []);
+        if (assistantMsg) messages.push(assistantMsg);
+
+        if (toolCalls.length === 0) {
+          finalText += turnText;
+          break;
+        }
+
+        // If the model streamed intermediate commentary before calling tools, separate nicely.
+        if (turnText.trim()) {
+          finalText += turnText + '\n\n';
+          emit({ type: 'text_delta', runId, delta: '\n\n' });
+        }
+
+        for (const call of toolCalls) {
+          if (controller.signal.aborted) throw new Error('已取消本次 Agent 运行');
+          const args = (call.arguments ?? {}) as Record<string, unknown>;
+          const trace: AgentToolTrace = {
+            id: call.id || `tc-${newId()}`,
+            name: call.name,
+            args,
+            status: 'running',
+            summary: summarizeToolCall(call.name, args),
+          };
+          toolTraces.push(trace);
+          emit({ type: 'tool_start', runId, trace: { ...trace } });
+
+          const started = Date.now();
+          let toolMessage: ToolResultMessage;
+          try {
+            const exec = await this.executeTool(
+              session,
+              agentSession.id,
+              runId,
+              call.name,
+              args,
+              emit,
+              artifactIds,
+              recordEvidence,
+              recordSourceEvidence,
+            );
+            trace.status = 'done';
+            trace.durationMs = Date.now() - started;
+            trace.resultPreview = exec.preview;
+            toolMessage = {
+              role: 'toolResult',
+              toolCallId: call.id,
+              toolName: call.name,
+              timestamp: Date.now(),
+              isError: false,
+              content: exec.content,
+            };
+          } catch (error) {
+            const msg = errorMessage(error);
+            trace.status = 'error';
+            trace.durationMs = Date.now() - started;
+            trace.resultPreview = msg;
+            toolMessage = {
+              role: 'toolResult',
+              toolCallId: call.id,
+              toolName: call.name,
+              timestamp: Date.now(),
+              isError: true,
+              content: [{ type: 'text', text: `Error: ${msg}` }],
+            };
+          }
+          emit({ type: 'tool_end', runId, trace: { ...trace } });
+          messages.push(toolMessage);
+        }
+      }
+
+      const content = finalText.trim() || '已完成操作。';
+      const citations = extractCitationsFromText(content, session.info.pageCount);
+      const saved = this.store.appendMessage({
+        sessionId: agentSession.id,
+        role: 'assistant',
+        content,
+        citations,
+        evidencePages: evidenceMapToRecords(evidenceMap),
+        evidenceSources: sourceEvidenceMapToRecords(sourceEvidenceMap),
+        toolTraces,
+        artifactIds,
+      });
+      const updatedSession = this.store.getSession(agentSession.id)!;
+      emit({ type: 'run_done', runId, message: saved, session: updatedSession });
+      return saved;
+    } catch (error) {
+      const msg = errorMessage(error);
+      emit({ type: 'run_error', runId, message: msg });
+      throw error;
+    } finally {
+      this.activeRuns.delete(runId);
+    }
+  }
+
+  private buildUserTurnContext(
+    session: DocumentSession,
+    request: AgentRunRequest,
+    sessionAttachments: readonly AgentAttachment[],
+    turnAttachmentIds: readonly string[],
+  ): string {
+    const stats = session.getStats();
+    const lines = [
+      `[文档上下文] 标题：《${session.info.title}》，共 ${stats.pageCount} 页（FTS5 全文索引 ${stats.indexedPages}/${stats.pageCount} 页，已解析 ${stats.analyzedPages} 页，已翻译 ${stats.translatedBlocks}/${stats.translatableBlocks} 段）。`,
+    ];
+    if (request.currentPage !== undefined) {
+      lines.push(`[当前阅读位置] 第 ${request.currentPage + 1} 页。`);
+    }
+    if (request.selection?.text) {
+      const pageLabel = request.selection.pageIndex !== undefined ? `（第 ${request.selection.pageIndex + 1} 页` : '';
+      const nodeLabel = request.selection.nodeId ? `，nodeId=${request.selection.nodeId}` : '';
+      const close = pageLabel || nodeLabel ? `${pageLabel}${nodeLabel}）` : '';
+      lines.push(`[用户选中的片段${close}]\n"""\n${request.selection.text.slice(0, 2000)}\n"""`);
+    }
+    if (sessionAttachments.length > 0) {
+      const turnSet = new Set(turnAttachmentIds);
+      const attLines = sessionAttachments.slice(-15).map((a) => {
+        const tag = turnSet.has(a.id) ? '【本轮新上传】' : '';
+        const colInfo =
+          a.kind === 'table' && a.summary.columns?.length
+            ? ` | SQL列: ${a.summary.columns.map((c) => `${c.sqlName}(${c.type})`).join(', ')}`
+            : '';
+        return `- ${tag}${a.id} | ${a.fileName} (${a.kind}): ${a.summary.preview}${colInfo}`;
+      });
+      lines.push(`[本会话已上传的补充文件（可用 query_attachment_table / search_attachment / read_attachment / inspect_attachment 精准查证）]\n${attLines.join('\n')}`);
+    }
+    lines.push(`[用户问题/指令]\n${request.prompt}`);
+    return lines.join('\n\n');
+  }
+
+  private readAttachmentBytes(att: AgentAttachment): Uint8Array | null {
+    if (!this.library) return null;
+    return this.library.readAttachmentFile(att.docId, att.filePath);
+  }
+
+  private async ensureExternalPdfIndexed(
+    pdfBytes: Uint8Array,
+    indexPath: string,
+    fileName = 'document.pdf',
+  ): Promise<{ idx: SearchIndex; pageCount: number }> {
+    const idx = SearchIndex.open(indexPath);
+    const existingCount = idx.indexedCount();
+    if (existingCount > 0) {
+      return { idx, pageCount: existingCount };
+    }
+    const source = await this.pdfLoader.load(pdfBytes, fileName);
+    try {
+      const pageCount = source.pages.length;
+      const limit = Math.min(pageCount, 1200);
+      const batch: Array<{ pageIndex: number; heading: string; text: string }> = [];
+      for (let p = 0; p < limit; p++) {
+        const text = source.extractPageText ? await source.extractPageText(p).catch(() => '') : '';
+        const heading = (source.nativeOutline ?? [])
+          .filter((e) => e.pageIndex === p)
+          .map((e) => e.title)
+          .join(' · ');
+        batch.push({ pageIndex: p, heading, text });
+        if (batch.length >= 64) {
+          idx.indexPages(batch);
+          batch.length = 0;
+        }
+      }
+      if (batch.length > 0) idx.indexPages(batch);
+      return { idx, pageCount };
+    } finally {
+      await source.close();
+    }
+  }
+
+  private async executeTool(
+    session: DocumentSession,
+    sessionId: string,
+    runId: string,
+    name: string,
+    args: Record<string, unknown>,
+    emit: (event: AgentEvent) => void,
+    artifactIds: string[],
+    recordEvidence: (pageIndex: number, method: EvidenceMethod) => void,
+    recordSourceEvidence: (sourceId: string, label: string, kind: 'attachment' | 'document', method: SourceEvidenceMethod) => void,
+  ): Promise<{ preview: string; content: ToolResultMessage['content'] }> {
+    const pageCount = session.info.pageCount;
+
+    switch (name) {
+      case 'get_document_overview': {
+        const stats = session.getStats();
+        const tocLimit = Math.max(10, Math.min(250, Number(args.tocLimit ?? 120)));
+        const filter = typeof args.tocFilter === 'string' ? args.tocFilter.trim().toLowerCase() : '';
+        let toc = session.getOutlineEntries().map((e) => ({
+          title: e.title,
+          level: e.level,
+          page: e.pageIndex + 1,
+        }));
+        if (filter) toc = toc.filter((e) => e.title.toLowerCase().includes(filter));
+        const totalToc = toc.length;
+        const artifacts = this.store.listArtifacts(session.docId).slice(0, 20).map((a) => ({
+          id: a.id,
+          title: a.title,
+          kind: a.kind,
+          citations: a.citations.map((p) => p + 1),
+        }));
+        const payload = {
+          title: session.info.title,
+          pageCount: stats.pageCount,
+          indexedPages: stats.indexedPages,
+          ftsReady: stats.indexedPages >= stats.pageCount,
+          analyzedPages: stats.analyzedPages,
+          translatedBlocks: stats.translatedBlocks,
+          translatableBlocks: stats.translatableBlocks,
+          glossaryCount: session.getGlossary().length,
+          glossary: session.getGlossary().slice(0, 50).map((g) => ({ source: g.source, target: g.target })),
+          artifacts,
+          tocTotal: totalToc,
+          toc: toc.slice(0, tocLimit),
+        };
+        return {
+          preview: `${stats.pageCount} 页 · FTS5 ${stats.indexedPages}/${stats.pageCount} · ${totalToc} 条目录`,
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+        };
+      }
+
+      case 'search_document': {
+        const query = String(args.query ?? '').trim();
+        const maxResults = Math.max(1, Math.min(40, Number(args.maxResults ?? 15)));
+        const mode = args.mode === 'exact' || args.mode === 'symbol' ? args.mode : 'auto';
+        const startPage =
+          args.startPage !== undefined ? Math.max(0, Math.min(pageCount - 1, Math.trunc(Number(args.startPage)) - 1)) : undefined;
+        const endPage =
+          args.endPage !== undefined ? Math.max(0, Math.min(pageCount - 1, Math.trunc(Number(args.endPage)) - 1)) : undefined;
+        const res = await session.searchDocument(query, { mode, startPage, endPage, maxResults });
+        const formatted = {
+          query: res.query,
+          mode: res.mode,
+          indexedPages: res.ftsIndexed,
+          totalPages: res.totalPages,
+          truncated: res.truncated,
+          matches: res.matches.map((m) => ({
+            page: m.pageIndex + 1,
+            heading: m.heading || undefined,
+            matchCount: m.matchCount,
+            snippet: m.snippet,
+          })),
+        };
+        return {
+          preview: `命中 ${res.matches.length} 页（FTS5 索引 ${res.ftsIndexed}/${res.totalPages} 页）`,
+          content: [{ type: 'text', text: JSON.stringify(formatted) }],
+        };
+      }
+
+      case 'lookup_symbol': {
+        const symbol = String(args.symbol ?? '').trim();
+        const maxResults = Math.max(1, Math.min(50, Number(args.maxResults ?? 25)));
+        const startPage =
+          args.startPage !== undefined ? Math.max(0, Math.min(pageCount - 1, Math.trunc(Number(args.startPage)) - 1)) : undefined;
+        const endPage =
+          args.endPage !== undefined ? Math.max(0, Math.min(pageCount - 1, Math.trunc(Number(args.endPage)) - 1)) : undefined;
+        const res = await session.lookupSymbol(symbol, maxResults, startPage, endPage);
+        const formatted = {
+          symbol: res.symbol,
+          indexedPages: res.indexedPages,
+          totalPages: res.totalPages,
+          hits: res.hits.map((h) => ({
+            symbol: h.symbol,
+            page: h.pageIndex + 1,
+            kind: h.kind,
+            context: h.context,
+          })),
+        };
+        return {
+          preview: `符号命中 ${res.hits.length} 处（覆盖 ${res.indexedPages}/${res.totalPages} 页）`,
+          content: [{ type: 'text', text: JSON.stringify(formatted) }],
+        };
+      }
+
+      case 'read_pages': {
+        const startPage = Math.max(1, Math.min(pageCount, Math.trunc(Number(args.startPage ?? 1))));
+        const requestedEnd = args.endPage !== undefined ? Math.trunc(Number(args.endPage)) : startPage;
+        const endPage = Math.max(startPage, Math.min(pageCount, startPage + MAX_READ_PAGES_PER_CALL - 1, requestedEnd));
+        const includeTranslations = args.includeTranslations !== false;
+        const parts: string[] = [];
+        let totalChars = 0;
+
+        for (let p = startPage; p <= endPage; p++) {
+          const pageIndex = p - 1;
+          const blocks = await session.ensurePageAnalyzed(pageIndex);
+          recordEvidence(pageIndex, 'read');
+          const pageLines: string[] = [`=== Page [p.${p}] (${blocks.length} blocks) ===`];
+          for (const b of blocks) {
+            if (b.kind === 'header' || b.kind === 'footer') continue;
+            const zh = includeTranslations ? session.getTranslationText(b.id) : null;
+            const entry = zh
+              ? `[${b.kind} id=${b.id}]\nEN: ${b.sourceText}\nZH: ${zh}`
+              : `[${b.kind} id=${b.id}]\n${b.sourceText}`;
+            if (totalChars + entry.length > MAX_PAGE_TEXT_CHARS) {
+              pageLines.push('...(content truncated for context budget; request a narrower page range if needed)');
+              break;
+            }
+            totalChars += entry.length;
+            pageLines.push(entry);
+          }
+          parts.push(pageLines.join('\n'));
+        }
+
+        if (endPage < pageCount) {
+          parts.push(`[Continuity hint] Next page is [p.${endPage + 1}] of ${pageCount}. If a table or register bitfield continues across the page break, call read_pages for [p.${endPage + 1}].`);
+        }
+
+        return {
+          preview: startPage === endPage ? `已读取第 ${startPage} 页` : `已读取第 ${startPage}–${endPage} 页`,
+          content: [{ type: 'text', text: parts.join('\n\n') }],
+        };
+      }
+
+      case 'inspect_page_image': {
+        const page = Math.max(1, Math.min(pageCount, Math.trunc(Number(args.page ?? 1))));
+        const region =
+          Array.isArray(args.region) && args.region.length === 4
+            ? (args.region.map(Number) as [number, number, number, number])
+            : undefined;
+        const img = await session.previewPageImage(page - 1, region);
+        recordEvidence(page - 1, 'image');
+        return {
+          preview: region ? `已渲染第 ${page} 页局部高清图` : `已渲染第 ${page} 页高清图`,
+          content: [
+            {
+              type: 'text',
+              text: region
+                ? `High-resolution crop of [p.${page}] region=${JSON.stringify(region)}.`
+                : `High-resolution image of [p.${page}].`,
+            },
+            { type: 'image', data: img.data, mimeType: img.mimeType },
+          ],
+        };
+      }
+
+      case 'verify_quote': {
+        const page = Math.max(1, Math.min(pageCount, Math.trunc(Number(args.page ?? 1))));
+        const phrase = String(args.phrase ?? '').trim();
+        const res = await session.verifyQuote(page - 1, phrase);
+        if (res.found) recordEvidence(page - 1, 'verify');
+        return {
+          preview: res.found ? `✓ 第 ${page} 页核验通过` : `✗ 第 ${page} 页未找到该字面`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                found: res.found,
+                page,
+                phrase,
+                exactLine: res.exactLine ?? null,
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'translate_pages': {
+        const rawPages = Array.isArray(args.pages) ? args.pages.map((n) => Math.trunc(Number(n))) : [];
+        const indices = rawPages.filter((n) => n >= 1 && n <= pageCount).slice(0, MAX_TRANSLATE_PAGES_PER_CALL).map((n) => n - 1);
+        const res = await session.translatePages(indices, 'visible');
+        const humanPages = res.pageIndices.map((i) => i + 1);
+        return {
+          preview: `已提交 ${res.queued} 段翻译（第 ${humanPages.join(', ')} 页，已有 ${res.alreadyTranslated} 段）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                pages: humanPages,
+                queuedBlocks: res.queued,
+                alreadyTranslatedBlocks: res.alreadyTranslated,
+                note: 'Translation jobs are now streaming live into the reader pane.',
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'retranslate_block': {
+        const nodeId = String(args.nodeId ?? '').trim();
+        if (!nodeId || !session.getBlock(nodeId)) throw new Error(`找不到段落 nodeId=${nodeId}`);
+        session.retranslate(nodeId);
+        return {
+          preview: `已触发重译段落 ${nodeId.slice(0, 10)}`,
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, nodeId }) }],
+        };
+      }
+
+      case 'upsert_glossary': {
+        const entries = Array.isArray(args.entries) ? (args.entries as Array<{ source?: string; target?: string }>) : [];
+        const existing = session.getGlossary();
+        let savedCount = 0;
+        for (const item of entries) {
+          const source = String(item.source ?? '').trim();
+          const target = String(item.target ?? '').trim();
+          if (!source || !target) continue;
+          const match = existing.find((g) => g.source.toLowerCase() === source.toLowerCase());
+          session.saveGlossaryEntry({ id: match?.id ?? newId(), source, target });
+          savedCount++;
+        }
+        return {
+          preview: `已保存 ${savedCount} 条专业术语`,
+          content: [{ type: 'text', text: JSON.stringify({ savedCount }) }],
+        };
+      }
+
+      case 'create_artifact': {
+        const title = String(args.title ?? '').trim() || '文档产物';
+        const kind = (['summary', 'table', 'glossary', 'notes', 'analysis'].includes(String(args.kind))
+          ? String(args.kind)
+          : 'notes') as AgentArtifactKind;
+        const markdown = String(args.markdown ?? '').trim();
+        if (!markdown) throw new Error('Artifact markdown 内容不能为空');
+        const explicitCitations = Array.isArray(args.citations)
+          ? args.citations.map((n) => Math.trunc(Number(n)) - 1).filter((p) => p >= 0 && p < pageCount)
+          : [];
+        const inferredCitations = extractCitationsFromText(markdown, pageCount);
+        const artifact: AgentArtifact = this.store.saveArtifact({
+          id: typeof args.artifactId === 'string' && args.artifactId.trim() ? args.artifactId.trim() : undefined,
+          docId: session.docId,
+          sessionId,
+          title,
+          kind,
+          markdown,
+          citations: [...new Set([...explicitCitations, ...inferredCitations])].sort((a, b) => a - b),
+        });
+        if (!artifactIds.includes(artifact.id)) artifactIds.push(artifact.id);
+        emit({ type: 'artifact_saved', runId, artifact });
+        return {
+          preview: `已保存产物《${artifact.title}》`,
+          content: [{ type: 'text', text: JSON.stringify({ artifactId: artifact.id, title: artifact.title, kind: artifact.kind }) }],
+        };
+      }
+
+      case 'navigate_to_page': {
+        const page = Math.max(1, Math.min(pageCount, Math.trunc(Number(args.page ?? 1))));
+        const pageIndex = page - 1;
+        session.prioritizePage(pageIndex);
+        emit({ type: 'navigate', runId, pageIndex });
+        return {
+          preview: `已将阅读器跳转至第 ${page} 页`,
+          content: [{ type: 'text', text: JSON.stringify({ navigatedToPage: page }) }],
+        };
+      }
+
+      case 'list_project_sources': {
+        const attachments = this.store.listAttachments(session.docId, sessionId).map((a) => ({
+          id: a.id,
+          fileName: a.fileName,
+          kind: a.kind,
+          sizeBytes: a.sizeBytes,
+          summary: a.summary,
+        }));
+        const otherDocs = this.store
+          .listWorkspaceTree()
+          .filter((d) => d.docId !== session.docId)
+          .slice(0, 30)
+          .map((d) => ({
+            docId: d.docId,
+            title: d.title,
+            fileName: d.fileName,
+            pageCount: d.pageCount,
+          }));
+        return {
+          preview: `${attachments.length} 份会话附件 · ${otherDocs.length} 份库内其他 PDF`,
+          content: [{ type: 'text', text: JSON.stringify({ currentDocId: session.docId, attachments, libraryDocuments: otherDocs }) }],
+        };
+      }
+
+      case 'search_attachment': {
+        const sourceId = String(args.sourceId ?? '').trim();
+        const query = String(args.query ?? '').trim();
+        const maxResults = Math.max(1, Math.min(40, Number(args.maxResults ?? 15)));
+        const mode = args.mode === 'exact' || args.mode === 'symbol' ? args.mode : 'auto';
+        if (!sourceId || !query) throw new Error('sourceId 和 query 不能为空');
+
+        const att = this.store.getAttachment(sourceId);
+        if (att) {
+          const bytes = this.readAttachmentBytes(att);
+          if (!bytes) throw new Error(`找不到附件文件：${att.fileName}`);
+          recordSourceEvidence(att.id, att.fileName, 'attachment', 'search');
+
+          if (att.kind === 'pdf') {
+            const idxPath = this.library ? this.library.attachmentSearchIndexPath(att.docId, att.id) : ':memory:';
+            const { idx, pageCount: totalPages } = await this.ensureExternalPdfIndexed(bytes, idxPath);
+            try {
+              const hits = idx.search(query, { mode, maxResults });
+              return {
+                preview: `在 ${att.fileName} 命中 ${hits.length} 页`,
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      sourceId: att.id,
+                      fileName: att.fileName,
+                      kind: 'pdf',
+                      totalPages,
+                      matches: hits.map((m) => ({ page: m.pageIndex + 1, heading: m.heading || undefined, snippet: m.snippet })),
+                    }),
+                  },
+                ],
+              };
+            } finally {
+              idx.close();
+            }
+          }
+
+          if (att.kind === 'table') {
+            const res = queryTabularAttachment(bytes, att.fileName, { search: query, limit: maxResults });
+            return {
+              preview: `在表格 ${att.fileName} 命中 ${res.returnedRows} 行`,
+              content: [{ type: 'text', text: JSON.stringify({ sourceId: att.id, fileName: att.fileName, ...res }) }],
+            };
+          }
+
+          if (att.kind === 'image') {
+            return {
+              preview: `${att.fileName} 是图像文件，请调用 inspect_attachment 直接看图`,
+              content: [{ type: 'text', text: JSON.stringify({ sourceId: att.id, fileName: att.fileName, note: 'Image attachment — use inspect_attachment to inspect pixels.' }) }],
+            };
+          }
+
+          const text = extractAttachmentText(bytes, att.fileName, att.kind);
+          const hits = searchTextLines(text, query, maxResults);
+          return {
+            preview: `在 ${att.fileName} 命中 ${hits.length} 行`,
+            content: [{ type: 'text', text: JSON.stringify({ sourceId: att.id, fileName: att.fileName, kind: att.kind, matches: hits }) }],
+          };
+        }
+
+        // Otherwise check if `sourceId` refers to another PDF in the Managed Library!
+        const otherDoc = this.store.getDocument(sourceId);
+        if (otherDoc && this.library) {
+          const pdfBytes = this.library.readSourcePdf(otherDoc.docId);
+          const idxPath = this.library.searchIndexPath(otherDoc.docId);
+          if (!pdfBytes && !existsSync(idxPath)) throw new Error(`找不到库文档：${sourceId}`);
+          recordSourceEvidence(otherDoc.docId, otherDoc.title, 'document', 'search');
+          const { idx, pageCount: totalPages } = pdfBytes
+            ? await this.ensureExternalPdfIndexed(pdfBytes, idxPath)
+            : { idx: SearchIndex.open(idxPath), pageCount: otherDoc.pageCount };
+          try {
+            const hits = idx.search(query, { mode, maxResults });
+            return {
+              preview: `在《${otherDoc.title}》命中 ${hits.length} 页`,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    sourceId: otherDoc.docId,
+                    title: otherDoc.title,
+                    fileName: otherDoc.fileName,
+                    kind: 'document',
+                    totalPages,
+                    matches: hits.map((m) => ({ page: m.pageIndex + 1, heading: m.heading || undefined, snippet: m.snippet })),
+                  }),
+                },
+              ],
+            };
+          } finally {
+            idx.close();
+          }
+        }
+
+        throw new Error(`找不到指定附件或文档：${sourceId}`);
+      }
+
+      case 'read_attachment': {
+        const sourceId = String(args.sourceId ?? '').trim();
+        if (!sourceId) throw new Error('sourceId 不能为空');
+
+        const att = this.store.getAttachment(sourceId);
+        if (att) {
+          const bytes = this.readAttachmentBytes(att);
+          if (!bytes) throw new Error(`找不到附件文件：${att.fileName}`);
+          recordSourceEvidence(att.id, att.fileName, 'attachment', 'read');
+
+          if (att.kind === 'pdf') {
+            const idxPath = this.library ? this.library.attachmentSearchIndexPath(att.docId, att.id) : ':memory:';
+            const { idx, pageCount: totalPages } = await this.ensureExternalPdfIndexed(bytes, idxPath);
+            try {
+              const s = Math.max(1, Math.min(totalPages || 1, Math.trunc(Number(args.startPage ?? 1))));
+              const e = Math.max(s, Math.min(totalPages || 1, s + MAX_READ_PAGES_PER_CALL - 1, Math.trunc(Number(args.endPage ?? s))));
+              const pagesOut: string[] = [];
+              for (let p = s; p <= e; p++) {
+                const body = (idx.getPageContent(p - 1) ?? '').slice(0, 6000);
+                pagesOut.push(`=== ${att.fileName} [p.${p}] ===\n${body}`);
+              }
+              return {
+                preview: `已读取 ${att.fileName} 第 ${s === e ? s : `${s}–${e}`} 页`,
+                content: [{ type: 'text', text: pagesOut.join('\n\n') }],
+              };
+            } finally {
+              idx.close();
+            }
+          }
+
+          if (att.kind === 'table') {
+            const res = queryTabularAttachment(bytes, att.fileName, { limit: 30 });
+            return {
+              preview: `已预览表格 ${att.fileName} 前 ${res.returnedRows}/${res.totalRows} 行`,
+              content: [{ type: 'text', text: JSON.stringify({ sourceId: att.id, fileName: att.fileName, ...res }) }],
+            };
+          }
+
+          if (att.kind === 'image') {
+            return {
+              preview: `${att.fileName} 是图像，请调用 inspect_attachment 查看`,
+              content: [{ type: 'text', text: JSON.stringify({ sourceId: att.id, fileName: att.fileName, summary: att.summary }) }],
+            };
+          }
+
+          if (att.kind === 'office' && extname(att.fileName).toLowerCase() === '.pptx') {
+            const { slides } = extractPptxSlides(bytes);
+            const total = slides.length;
+            const s = Math.max(1, Math.min(total || 1, Math.trunc(Number(args.startPage ?? 1))));
+            const e = Math.max(s, Math.min(total || 1, s + 4, Math.trunc(Number(args.endPage ?? s + 2))));
+            const text = slides
+              .slice(s - 1, e)
+              .map((sl) => `=== ${att.fileName} [Slide ${sl.slide}/${total}] ===\n${sl.text}`)
+              .join('\n\n');
+            return {
+              preview: `已读取 ${att.fileName} 第 ${s}–${e} 页幻灯片`,
+              content: [{ type: 'text', text }],
+            };
+          }
+
+          const rawText = extractAttachmentText(bytes, att.fileName, att.kind);
+          if (typeof args.jsonPath === 'string' && args.jsonPath.trim() && extname(att.fileName).toLowerCase() === '.json') {
+            const res = queryJsonPath(rawText, args.jsonPath);
+            const serialized = JSON.stringify(res, null, 2).slice(0, 14_000);
+            return {
+              preview: res.found ? `已读取 ${att.fileName} → ${args.jsonPath}` : `路径不存在：${args.jsonPath}`,
+              content: [{ type: 'text', text: serialized }],
+            };
+          }
+
+          const startLine = Math.max(1, Math.trunc(Number(args.startLine ?? 1)));
+          const endLine = args.endLine !== undefined ? Math.trunc(Number(args.endLine)) : undefined;
+          const slice = readTextLineRange(rawText, startLine, endLine);
+          return {
+            preview: `已读取 ${att.fileName} L${slice.startLine}–L${slice.endLine}（共 ${slice.totalLines} 行）`,
+            content: [
+              {
+                type: 'text',
+                text: `=== ${att.fileName} (L${slice.startLine}–L${slice.endLine} / ${slice.totalLines}) ===\n${slice.content}`,
+              },
+            ],
+          };
+        }
+
+        // Other managed PDF in the library
+        const otherDoc = this.store.getDocument(sourceId);
+        if (otherDoc && this.library) {
+          const pdfBytes = this.library.readSourcePdf(otherDoc.docId);
+          const idxPath = this.library.searchIndexPath(otherDoc.docId);
+          if (!pdfBytes && !existsSync(idxPath)) throw new Error(`找不到库文档：${sourceId}`);
+          recordSourceEvidence(otherDoc.docId, otherDoc.title, 'document', 'read');
+          const { idx, pageCount: totalPages } = pdfBytes
+            ? await this.ensureExternalPdfIndexed(pdfBytes, idxPath)
+            : { idx: SearchIndex.open(idxPath), pageCount: otherDoc.pageCount };
+          try {
+            const s = Math.max(1, Math.min(totalPages || 1, Math.trunc(Number(args.startPage ?? 1))));
+            const e = Math.max(s, Math.min(totalPages || 1, s + MAX_READ_PAGES_PER_CALL - 1, Math.trunc(Number(args.endPage ?? s))));
+            const pagesOut: string[] = [];
+            for (let p = s; p <= e; p++) {
+              const body = (idx.getPageContent(p - 1) ?? '').slice(0, 6000);
+              pagesOut.push(`=== ${otherDoc.title} [p.${p}] ===\n${body}`);
+            }
+            return {
+              preview: `已读取《${otherDoc.title}》第 ${s === e ? s : `${s}–${e}`} 页`,
+              content: [{ type: 'text', text: pagesOut.join('\n\n') }],
+            };
+          } finally {
+            idx.close();
+          }
+        }
+
+        throw new Error(`找不到指定附件或文档：${sourceId}`);
+      }
+
+      case 'query_attachment_table': {
+        const attachmentId = String(args.attachmentId ?? '').trim();
+        const att = this.store.getAttachment(attachmentId);
+        if (!att) throw new Error(`找不到表格附件：${attachmentId}`);
+        if (att.kind !== 'table') throw new Error(`${att.fileName} 不是表格文件（支持 CSV/TSV/XLSX）`);
+        const bytes = this.readAttachmentBytes(att);
+        if (!bytes) throw new Error(`附件文件缺失：${att.fileName}`);
+        const result = queryTabularAttachment(bytes, att.fileName, {
+          sheet: typeof args.sheet === 'string' ? args.sheet : undefined,
+          sql: typeof args.sql === 'string' ? args.sql : undefined,
+          search: typeof args.search === 'string' ? args.search : undefined,
+          limit: args.limit !== undefined ? Number(args.limit) : undefined,
+        });
+        recordSourceEvidence(att.id, att.fileName, 'attachment', 'sql');
+        return {
+          preview: `${att.fileName} 返回 ${result.returnedRows}/${result.totalRows} 行`,
+          content: [{ type: 'text', text: JSON.stringify({ attachmentId: att.id, fileName: att.fileName, ...result }) }],
+        };
+      }
+
+      case 'inspect_attachment': {
+        const sourceId = String(args.sourceId ?? '').trim();
+        if (!sourceId) throw new Error('sourceId 不能为空');
+        const att = this.store.getAttachment(sourceId);
+        if (att) {
+          const bytes = this.readAttachmentBytes(att);
+          if (!bytes) throw new Error(`找不到附件文件：${att.fileName}`);
+
+          if (att.kind === 'image') {
+            recordSourceEvidence(att.id, att.fileName, 'attachment', 'image');
+            return {
+              preview: `已加载上传图片 ${att.fileName}`,
+              content: [
+                { type: 'text', text: `Uploaded image attachment "${att.fileName}" (${att.summary.preview}).` },
+                { type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: att.mimeType },
+              ],
+            };
+          }
+
+          if (att.kind === 'office' && typeof args.embeddedImage === 'string' && args.embeddedImage.trim()) {
+            const imgName = args.embeddedImage.trim();
+            const zip = readZipEntries(bytes);
+            const entry = zip.get(`word/media/${imgName}`) ?? zip.get(`ppt/media/${imgName}`);
+            if (!entry) throw new Error(`找不到内嵌图像：${imgName}`);
+            const { mimeType } = classifyAttachment(imgName);
+            recordSourceEvidence(att.id, att.fileName, 'attachment', 'image');
+            return {
+              preview: `已加载 ${att.fileName} 内嵌图 ${imgName}`,
+              content: [
+                { type: 'text', text: `Embedded image "${imgName}" inside "${att.fileName}".` },
+                { type: 'image', data: Buffer.from(entry).toString('base64'), mimeType },
+              ],
+            };
+          }
+
+          if (att.kind === 'pdf') {
+            const source = await this.pdfLoader.load(bytes, att.fileName);
+            try {
+              const page = Math.max(1, Math.min(source.pages.length || 1, Math.trunc(Number(args.page ?? 1))));
+              const region =
+                Array.isArray(args.region) && args.region.length === 4
+                  ? (args.region.map(Number) as [number, number, number, number])
+                  : undefined;
+              if (!source.previewPage) throw new Error('当前环境不支持渲染参考 PDF 页面截图');
+              const img = await source.previewPage(page - 1, region);
+              recordSourceEvidence(att.id, att.fileName, 'attachment', 'image');
+              return {
+                preview: `已高清渲染 ${att.fileName} 第 ${page} 页`,
+                content: [
+                  { type: 'text', text: `High-resolution image of attachment "${att.fileName}" [p.${page}].` },
+                  { type: 'image', data: img.data, mimeType: img.mimeType },
+                ],
+              };
+            } finally {
+              await source.close();
+            }
+          }
+
+          throw new Error(`${att.fileName} 不支持视觉看图，请使用 read_attachment 或 query_attachment_table`);
+        }
+
+        // Other managed PDF in the library
+        const otherDoc = this.store.getDocument(sourceId);
+        if (otherDoc && this.library) {
+          const pdfBytes = this.library.readSourcePdf(otherDoc.docId);
+          if (!pdfBytes) throw new Error(`找不到库文档：${sourceId}`);
+          const source = await this.pdfLoader.load(pdfBytes, otherDoc.fileName);
+          try {
+            const page = Math.max(1, Math.min(source.pages.length || 1, Math.trunc(Number(args.page ?? 1))));
+            const region =
+              Array.isArray(args.region) && args.region.length === 4
+                ? (args.region.map(Number) as [number, number, number, number])
+                : undefined;
+            if (!source.previewPage) throw new Error('当前环境不支持渲染该 PDF 截图');
+            const img = await source.previewPage(page - 1, region);
+            recordSourceEvidence(otherDoc.docId, otherDoc.title, 'document', 'image');
+            return {
+              preview: `已高清渲染《${otherDoc.title}》第 ${page} 页`,
+              content: [
+                { type: 'text', text: `High-resolution image of library document "${otherDoc.title}" [p.${page}].` },
+                { type: 'image', data: img.data, mimeType: img.mimeType },
+              ],
+            };
+          } finally {
+            await source.close();
+          }
+        }
+
+        throw new Error(`找不到指定附件或文档：${sourceId}`);
+      }
+
+      default:
+        throw new Error(`未知工具：${name}`);
+    }
+  }
+
+  /** Lightweight offline fallback when running in simulated mode without an API key. */
+  private async runSimulated(
+    session: DocumentSession,
+    sessionId: string,
+    request: AgentRunRequest,
+    runId: string,
+    emit: (event: AgentEvent) => void,
+    toolTraces: AgentToolTrace[],
+    artifactIds: string[],
+  ): Promise<string> {
+    const trace: AgentToolTrace = {
+      id: `sim-${newId()}`,
+      name: 'get_document_overview',
+      args: {},
+      status: 'running',
+      summary: '查看文档概览与目录',
+    };
+    toolTraces.push(trace);
+    emit({ type: 'tool_start', runId, trace: { ...trace } });
+    const stats = session.getStats();
+    const toc = session.getOutlineEntries().slice(0, 8);
+    trace.status = 'done';
+    trace.durationMs = 15;
+    trace.resultPreview = `${stats.pageCount} 页 · ${toc.length} 条目录`;
+    emit({ type: 'tool_end', runId, trace: { ...trace } });
+
+    const pageNum = (request.currentPage ?? 0) + 1;
+    const reply = [
+      `当前处于**模拟模式**（未配置 API Key）。已读取《${session.info.title}》概览（共 ${stats.pageCount} 页，当前位于 [p.${pageNum}]）。`,
+      '',
+      toc.length > 0 ? `**文档目录前几节**：\n${toc.map((t) => `- ${t.title} [p.${t.pageIndex + 1}]`).join('\n')}` : '',
+      '',
+      '在左下角「设置」中配置 API Key 后，Document Agent 即可真实执行全书检索、高清看图、定向翻译与结构化 Artifact 产出。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    emit({ type: 'text_delta', runId, delta: reply });
+
+    if (/摘要|总结|表|artifact/i.test(request.prompt)) {
+      const art = this.store.saveArtifact({
+        docId: session.docId,
+        sessionId,
+        title: `${session.info.title.slice(0, 20)} 概览`,
+        kind: 'summary',
+        markdown: `## 文档概览\n\n- 总页数：${stats.pageCount} 页\n- 当前页：[p.${pageNum}]\n`,
+        citations: [pageNum - 1],
+      });
+      artifactIds.push(art.id);
+      emit({ type: 'artifact_saved', runId, artifact: art });
+    }
+    return reply;
+  }
+}

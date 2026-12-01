@@ -1,0 +1,15 @@
+import { createRequire } from 'node:module';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const require = createRequire(import.meta.url);
+const { createCanvas, loadImage } = require('@napi-rs/canvas');
+const directory = resolve(dirname(fileURLToPath(import.meta.url)), '../build');
+const canvas = createCanvas(256, 256);
+canvas.getContext('2d').drawImage(await loadImage(readFileSync(resolve(directory, 'icon.svg'))), 0, 0);
+const png = canvas.toBuffer('image/png');
+const header = Buffer.alloc(22);
+header.writeUInt16LE(1, 2); header.writeUInt16LE(1, 4);
+header.writeUInt16LE(1, 10); header.writeUInt16LE(32, 12);
+header.writeUInt32LE(png.length, 14); header.writeUInt32LE(22, 18);
+writeFileSync(resolve(directory, 'icon.ico'), Buffer.concat([header, png]));

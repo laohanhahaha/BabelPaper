@@ -1,10 +1,10 @@
 /**
- * Heuristic page analysis for the mock engine.
+ * Rule-based page analysis.
  *
  * Turns raw text runs and graphics boxes from a born-digital PDF page into
  * AST blocks: columns, paragraphs, headings, captions, figures/tables,
  * equations, footnotes and bibliography entries. It is deliberately simple;
- * the real engine replaces it with native parsing plus a VLM pass.
+ * quality gates and a VLM repair pass are meant to sit on top of it.
  *
  * All coordinates are page points with a top-left origin.
  */
@@ -137,7 +137,68 @@ function median(values: number[]): number {
 
 // ------------------------------------------------------------------ lines
 
-/** Groups runs into visual lines, splitting at column gutters and table cell gaps. */
+interface RawSeg {
+  runs: TextRun[];
+  baseline: number;
+  size: number;
+  x0: number;
+  x1: number;
+  top: number;
+  bottom: number;
+  text: string;
+}
+
+function dominantRunStyle(textRuns: readonly TextRun[]): { size: number; font: string } {
+  const maxSize = Math.max(...textRuns.map((r) => r.size));
+  const totalChars = textRuns.reduce((sum, r) => sum + r.str.trim().length, 0);
+  const fullRuns = textRuns.filter((r) => r.size >= maxSize * 0.85);
+  const fullChars = fullRuns.reduce((sum, r) => sum + r.str.trim().length, 0);
+  const pool = fullChars >= totalChars * 0.25 ? fullRuns : textRuns;
+  const sizeWeight = new Map<number, number>();
+  const fontWeight = new Map<string, number>();
+  for (const r of pool) {
+    const len = Math.max(1, r.str.trim().length);
+    const bucket = Math.round(r.size * 2) / 2;
+    sizeWeight.set(bucket, (sizeWeight.get(bucket) ?? 0) + len);
+    fontWeight.set(r.font, (fontWeight.get(r.font) ?? 0) + len);
+  }
+  let bestSize = pool[0]!.size;
+  let bestWeight = -1;
+  for (const [sz, w] of sizeWeight) {
+    if (w > bestWeight || (w === bestWeight && sz > bestSize)) {
+      bestSize = sz;
+      bestWeight = w;
+    }
+  }
+  const bestFont = [...fontWeight.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? pool[0]!.font;
+  return { size: bestSize, font: bestFont };
+}
+
+function makeRawSeg(runs: TextRun[]): RawSeg {
+  const textRuns = runs.filter((r) => r.str.trim());
+  const { size } = dominantRunStyle(textRuns);
+  const mainRuns = textRuns.filter((r) => Math.abs(r.size - size) <= 1.0);
+  const refPool = mainRuns.length ? mainRuns : textRuns;
+  const baseline = median(refPool.map((r) => r.baseline));
+  return {
+    runs,
+    baseline,
+    size,
+    x0: Math.min(...textRuns.map((r) => r.x0)),
+    x1: Math.max(...textRuns.map((r) => r.x1)),
+    top: Math.min(...textRuns.map((r) => r.baseline - r.size * 0.8)),
+    bottom: Math.max(...textRuns.map((r) => r.baseline + r.size * 0.22)),
+    text: textRuns.map((r) => r.str.trim()).join(' '),
+  };
+}
+
+const ACCENT_ONLY_RE = /^[ˆ¯˜˙¨´`^~′″∗*†‡§·.,\-−+()[\]{}|]+$/;
+
+/**
+ * Groups runs into visual lines, splitting at column gutters and table cell gaps.
+ * Uses tight baseline clustering first so opposite-column lines do not steal each
+ * other's superscripts/subscripts, then attaches scripts/accents locally by x/y proximity.
+ */
 export function buildLines(runs: readonly TextRun[]): Line[] {
   // Whitespace runs are dropped: PDFs often emit one spanning a whole table
   // gap, which would glue cells into a single wide "body" line. Word spaces
@@ -145,12 +206,11 @@ export function buildLines(runs: readonly TextRun[]): Line[] {
   const visible = runs.filter((r) => r.str.trim().length > 0 && r.x1 >= r.x0);
   const sorted = [...visible].sort((a, b) => a.baseline - b.baseline || a.x0 - b.x0);
 
-  // Cluster by baseline. The reference baseline follows the largest run so
-  // superscripts and subscripts join the line they decorate.
+  // Pass 1: tight baseline clusters so misaligned columns stay separate.
   const clusters: { ref: number; refSize: number; runs: TextRun[] }[] = [];
   for (const run of sorted) {
     const cluster = clusters.find(
-      (c) => Math.abs(c.ref - run.baseline) <= 0.5 * Math.max(c.refSize, run.size),
+      (c) => Math.abs(c.ref - run.baseline) <= Math.max(1.2, 0.16 * Math.max(c.refSize, run.size)),
     );
     if (cluster) {
       cluster.runs.push(run);
@@ -163,7 +223,7 @@ export function buildLines(runs: readonly TextRun[]): Line[] {
     }
   }
 
-  const lines: Line[] = [];
+  let segs: RawSeg[] = [];
   for (const cluster of clusters) {
     const inX = cluster.runs.sort((a, b) => a.x0 - b.x0);
     let current: TextRun[] = [];
@@ -171,12 +231,110 @@ export function buildLines(runs: readonly TextRun[]): Line[] {
       const prev = current[current.length - 1];
       const size = Math.max(cluster.refSize, run.size, 1);
       if (prev && run.x0 - prev.x1 > Math.max(size, 8)) {
-        pushLine(lines, current);
+        segs.push(makeRawSeg(current));
         current = [];
       }
       current.push(run);
     }
-    pushLine(lines, current);
+    if (current.length) segs.push(makeRawSeg(current));
+  }
+
+  // Pass 2: attach small superscripts, subscripts, diacritics and stacked
+  // inline-math symbols to their horizontally adjacent/overlapping host line.
+  const absorbed = new Set<RawSeg>();
+  // Process smaller/shorter segments first; never absorb into an already-absorbed segment.
+  const candidates = [...segs].sort((a, b) => a.size - b.size || (a.x1 - a.x0) - (b.x1 - b.x0));
+  for (const seg of candidates) {
+    if (absorbed.has(seg)) continue;
+    const trimmed = seg.text.trim();
+    const isAccent = ACCENT_ONLY_RE.test(trimmed);
+    const hasProseWord = /[a-z]{4,}/.test(trimmed);
+    let bestHost: RawSeg | null = null;
+    let bestScore = Infinity;
+
+    for (const host of segs) {
+      if (host === seg || absorbed.has(host)) continue;
+      const hostWidth = host.x1 - host.x0;
+      const segWidth = seg.x1 - seg.x0;
+      const smallerFont = seg.size < host.size * 0.85;
+      const shortInlineFragment =
+        !smallerFont &&
+        hostWidth >= 3 * host.size &&
+        segWidth <= 2.5 * host.size &&
+        trimmed.length <= 5 &&
+        !hasProseWord &&
+        (isAccent || !/^[A-Za-z]{3,}$/.test(trimmed));
+      if (!smallerFont && !shortInlineFragment) continue;
+      // Do not fold a full-width smaller line (e.g. a footnote or caption) into body text.
+      if (smallerFont && segWidth > 0.65 * Math.max(hostWidth, 1) && segWidth > 5 * host.size) continue;
+
+      const dy = seg.baseline - host.baseline; // negative = superscript, positive = subscript
+      const tinyScript = smallerFont && segWidth <= 3 * host.size && trimmed.length <= 6 && !hasProseWord;
+      const upLimit = tinyScript ? 0.90 * host.size : 0.72 * host.size;
+      const downLimit = tinyScript ? 0.78 * host.size : (smallerFont ? 0.52 : 0.65) * host.size;
+      if (dy < 0 && -dy > upLimit) continue;
+      if (dy > 0 && dy > downLimit) continue;
+      if (Math.abs(dy) < 1e-3 && !isAccent) continue;
+
+      // Require horizontal proximity so scripts never cross a column gutter.
+      // Extended-reach fraction denominators / double exponents must sit within the host's x-span.
+      const extended = (dy < 0 && -dy > 0.72 * host.size) || (dy > 0 && dy > 0.52 * host.size);
+      const xPad = extended ? 0.4 * host.size : smallerFont ? 1.2 * host.size : 0.5 * host.size;
+      if (seg.x0 > host.x1 + xPad || seg.x1 < host.x0 - xPad) continue;
+      // Stacked same-size math fragments (e.g. inline matrix entries [W; B]) must overlap vertically.
+      if (!smallerFont && (seg.bottom < host.top - 0.35 * host.size || seg.top > host.bottom + 0.35 * host.size)) {
+        continue;
+      }
+
+      const hDist = seg.x0 > host.x1 ? seg.x0 - host.x1 : seg.x1 < host.x0 ? host.x0 - seg.x1 : 0;
+      const score = Math.abs(dy) + hDist * 0.15;
+      if (score < bestScore) {
+        bestScore = score;
+        bestHost = host;
+      }
+    }
+
+    if (bestHost) {
+      bestHost.runs.push(...seg.runs);
+      bestHost.x0 = Math.min(bestHost.x0, seg.x0);
+      bestHost.x1 = Math.max(bestHost.x1, seg.x1);
+      bestHost.top = Math.min(bestHost.top, seg.top);
+      bestHost.bottom = Math.max(bestHost.bottom, seg.bottom);
+      absorbed.add(seg);
+    }
+  }
+
+  // Pass 2b: re-join sibling segments on the same baseline now bridged by an attached script.
+  segs = segs.filter((s) => !absorbed.has(s)).sort((a, b) => a.baseline - b.baseline || a.x0 - b.x0);
+  const merged = new Set<RawSeg>();
+  for (const left of segs) {
+    if (merged.has(left)) continue;
+    for (;;) {
+      const gapLimit = Math.max(left.size, 8);
+      const right = segs
+        .filter(
+          (r) =>
+            r !== left &&
+            !merged.has(r) &&
+            Math.abs(r.baseline - left.baseline) <= Math.max(1.2, 0.16 * Math.max(left.size, r.size)) &&
+            r.x0 >= left.x0 - 1 &&
+            r.x0 - left.x1 <= gapLimit,
+        )
+        .sort((a, b) => a.x0 - b.x0)[0];
+      if (!right) break;
+      left.runs.push(...right.runs);
+      left.x0 = Math.min(left.x0, right.x0);
+      left.x1 = Math.max(left.x1, right.x1);
+      left.top = Math.min(left.top, right.top);
+      left.bottom = Math.max(left.bottom, right.bottom);
+      merged.add(right);
+    }
+  }
+
+  const lines: Line[] = [];
+  for (const seg of segs) {
+    if (merged.has(seg)) continue;
+    pushLine(lines, seg.runs.sort((a, b) => a.x0 - b.x0));
   }
   return lines.sort((a, b) => a.top - b.top || a.x0 - b.x0);
 }
@@ -189,7 +347,9 @@ function pushLine(out: Line[], runs: TextRun[]): void {
       chars.push({ ch: ' ', left: prev.x1, right: run.x0 });
     }
     const step = (run.x1 - run.x0) / Math.max(run.str.length, 1);
-    [...run.str].forEach((ch, i) => {
+    // Source ranges and browser selections use UTF-16 offsets, including the
+    // two code units of an astral symbol. Keep one boundary per code unit.
+    run.str.split('').forEach((ch, i) => {
       chars.push({ ch: /\s/.test(ch) ? ' ' : ch, left: run.x0 + i * step, right: run.x0 + (i + 1) * step });
     });
     prev = run;
@@ -205,7 +365,7 @@ function pushLine(out: Line[], runs: TextRun[]): void {
   if (kept.length === 0) return;
 
   const textRuns = runs.filter((r) => r.str.trim());
-  const dominant = textRuns.reduce((best, r) => (r.str.length > best.str.length ? r : best), textRuns[0]!);
+  const { size, font } = dominantRunStyle(textRuns);
   out.push({
     text: kept.map((c) => c.ch).join(''),
     charX: [...kept.map((c) => c.left), kept[kept.length - 1]!.right],
@@ -213,8 +373,8 @@ function pushLine(out: Line[], runs: TextRun[]): void {
     x1: kept[kept.length - 1]!.right,
     top: Math.min(...textRuns.map((r) => r.baseline - r.size * 0.8)),
     bottom: Math.max(...textRuns.map((r) => r.baseline + r.size * 0.22)),
-    size: dominant.size,
-    font: dominant.font,
+    size,
+    font,
     column: 'full',
     consumed: false,
     caption: false,
@@ -235,7 +395,9 @@ interface PageLayout {
 function detectLayout(lines: Line[]): PageLayout {
   const sizeWeight = new Map<number, number>();
   const fontWeight = new Map<string, number>();
-  for (const line of lines) {
+  const proseLines = lines.filter((l) => l.size >= 8.5 && l.text.length > 25 && proseWordCount(l.text) >= 4);
+  const sample = proseLines.length >= 4 ? proseLines : lines;
+  for (const line of sample) {
     const size = Math.round(line.size * 2) / 2;
     sizeWeight.set(size, (sizeWeight.get(size) ?? 0) + line.text.length);
     fontWeight.set(line.font, (fontWeight.get(line.font) ?? 0) + line.text.length);
@@ -260,7 +422,15 @@ function detectLayout(lines: Line[]): PageLayout {
     narrow.filter((l) => l.x1 < mid + 5).length,
     narrow.filter((l) => l.x0 > mid - 5).length,
   );
-  const twoColumn = sideCount >= 4 && crossing <= 0.2 * body.length;
+  // Publisher first pages often have a full-width abstract above the columns.
+  // Its many spanning lines must not turn the lower two-column band into one
+  // alternating stream of author footnotes and body fragments.
+  const spanning = body.filter((l) => l.x0 < mid - 10 && l.x1 > mid + 10);
+  const spanningBottom = Math.max(-Infinity, ...spanning.map((l) => l.bottom));
+  const lowerBand = body.filter((l) => l.top > spanningBottom + 2);
+  const lowerNarrow = lowerBand.filter((l) => l.x1 - l.x0 < .6 * contentWidth);
+  const lowerColumn = lowerNarrow.length >= 4 && lowerNarrow.length >= .8 * lowerBand.length;
+  const twoColumn = sideCount >= 4 && (crossing <= 0.2 * body.length || lowerColumn);
 
   return { twoColumn, contentLeft, contentRight, mid, bodySize, bodyFont };
 }
@@ -388,17 +558,22 @@ function growRegion(
   lines: Line[],
   claimed: readonly BBox[],
   layout: PageLayout,
+  protectedLines: ReadonlySet<Line>,
+  ownedByOther?: (region: BBox) => boolean,
 ): { bbox: BBox; graphics: number; lines: Line[]; gap: number } | null {
   const span = columnSpan(column, layout);
   const spanBox: BBox = [span[0] - 4, 0, span[1] + 4, 0];
   const inSpan = (b: BBox) => horizontalOverlap(spanBox, b) >= 0.5 * Math.max(width(b), 1);
-  // A line crossing the gutter belongs to full-width content, not to a column figure.
-  const lineInColumn = (l: Line) => (column === 'full' || l.column === column) && inSpan(lineBox(l));
+  // A line or graphic crossing the gutter belongs to full-width content, not to a column figure.
+  const fullGraphics = column === 'full' ? [] : clusters.filter((g) => columnOf(g.bbox, layout) === 'full');
+  const insideFullGraphic = (b: BBox) => fullGraphics.some((g) => containsCenter(g.bbox, b));
+  const lineInColumn = (l: Line) => (column === 'full' || l.column === column) && inSpan(lineBox(l)) && !insideFullGraphic(lineBox(l));
+  const graphicInColumn = (g: GraphicBox) => (column === 'full' || columnOf(g.bbox, layout) === column) && inSpan(g.bbox);
   const maxGap = 2.4 * layout.bodySize;
 
   type Item = { bbox: BBox; line?: Line; graphic?: GraphicBox };
   const items: Item[] = [
-    ...clusters.filter((g) => inSpan(g.bbox)).map((g) => ({ bbox: g.bbox, graphic: g })),
+    ...clusters.filter(graphicInColumn).map((g) => ({ bbox: g.bbox, graphic: g })),
     ...lines.filter((l) => !l.consumed && lineInColumn(l)).map((l) => ({ bbox: lineBox(l), line: l })),
   ].filter((it) => (direction === 'up' ? it.bbox[3] <= caption[1] + 2 : it.bbox[1] >= caption[3] - 2));
 
@@ -413,9 +588,11 @@ function growRegion(
     const gap = direction === 'up' ? edge - item.bbox[3] : item.bbox[1] - edge;
     if (gap > maxGap) break;
     if (claimed.some((c) => intersects(c, item.bbox, -1))) break;
-    if (item.line && (isBodyLine(item.line, layout) || isHeadingLine(item.line, layout) || item.line.caption)) {
-      // Body text inside an already found region (e.g. a legend) is fine; anything else ends it.
-      if (!bbox || !containsCenter(bbox, item.bbox)) break;
+    // Once a region is already found, do not cross a gap into an item hugged by another caption.
+    if (bbox && gap > 0.8 * layout.bodySize && ownedByOther?.(item.bbox)) break;
+    if (item.line && (isBodyLine(item.line, layout) || isHeadingLine(item.line, layout) || item.line.caption || protectedLines.has(item.line))) {
+      // Never swallow another caption; body text inside an already found region (e.g. a legend) is fine.
+      if (item.line.caption || protectedLines.has(item.line) || !bbox || !containsCenter(bbox, item.bbox)) break;
     }
     if (!bbox) firstGap = Math.max(0, gap);
     bbox = bbox ? union(bbox, item.bbox) : item.bbox;
@@ -465,26 +642,38 @@ function captionExtent(captionLine: Line, lines: readonly Line[]): Line[] {
   }
 }
 
-function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, layout: PageLayout): Visual[] {
+function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, layout: PageLayout): { visuals: Visual[]; protectedCaptions: Set<Line> } {
   const clusters = clusterGraphics(graphics, page);
   const visuals: Visual[] = [];
-  const claim = (bbox: BBox, taken: Line[]) => {
+  const claim = (bbox: BBox, taken: Line[], protectedCaptions: ReadonlySet<Line>) => {
     for (const line of taken) line.consumed = true;
-    for (const line of lines) if (!line.consumed && containsCenter(bbox, lineBox(line))) line.consumed = true;
+    for (const line of lines) {
+      if (!line.consumed && !protectedCaptions.has(line) && containsCenter(bbox, lineBox(line))) line.consumed = true;
+    }
   };
 
-  // Figures first: their captions sit below them almost universally, so they
-  // anchor regions that table captions must not steal.
+  // Full-width visuals first so column figures below a spanning table never steal its cells;
+  // within the same span, figures come before tables.
   const captionLines = lines
     .filter((l) => l.caption)
-    .sort((a, b) => Number(/^tab/i.test(a.text)) - Number(/^tab/i.test(b.text)));
+    .sort((a, b) => Number(a.column !== 'full') - Number(b.column !== 'full') || Number(/^tab/i.test(a.text)) - Number(/^tab/i.test(b.text)));
   const maxGap = 2.4 * layout.bodySize;
 
-  /** True when another caption sits right beyond the region's far edge, i.e. the region is probably its. */
+  // Precompute every caption's full paragraph so adjacent figures/tables cannot
+  // swallow another caption's continuation lines (e.g. stacked tables).
+  const captionBlocks = new Map<Line, Line[]>();
+  const allCaptionLines = new Set<Line>();
+  for (const cl of captionLines) {
+    const block = captionExtent(cl, lines);
+    captionBlocks.set(cl, block);
+    for (const l of block) allCaptionLines.add(l);
+  }
+
+  /** True when another unassigned caption sits right beyond the region's far edge, i.e. the region is probably its. */
   const ownedByOther = (self: Line, region: BBox, direction: 'up' | 'down') =>
-    lines.some((l) => {
-      if (!l.caption || l === self || l.consumed) return false;
-      const box = lineBox(l);
+    captionLines.some((l) => {
+      if (l === self || l.consumed || visuals.some((v) => v.captionLine === l)) return false;
+      const box = unionAll((captionBlocks.get(l) ?? [l]).map(lineBox));
       if (horizontalOverlap(box, region) <= 0) return false;
       return direction === 'up'
         ? box[3] <= region[1] + 2 && region[1] - box[3] < maxGap
@@ -496,16 +685,21 @@ function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, la
     const isTable = /^tab/i.test(match[1]!);
     const label = `${isTable ? 'Table' : 'Figure'} ${match[2]}`;
     const box = lineBox(captionLine);
-    const captionBlock = captionExtent(captionLine, lines);
+    const captionBlock = captionBlocks.get(captionLine) ?? [captionLine];
     const blockBox = unionAll(captionBlock.map(lineBox));
     // The caption's own continuation lines are neither figure content nor obstacles.
     const others = lines.filter((l) => !captionBlock.includes(l));
     const claimed = visuals.map((v) => v.bbox);
-    const up = growRegion(box, 'up', captionLine.column, clusters, others, claimed, layout);
-    const down = growRegion(blockBox, 'down', captionLine.column, clusters, others, claimed, layout);
+    const up = growRegion(box, 'up', captionLine.column, clusters, others, claimed, layout, allCaptionLines, (r) =>
+      ownedByOther(captionLine, r, 'up'),
+    );
+    const down = growRegion(blockBox, 'down', captionLine.column, clusters, others, claimed, layout, allCaptionLines, (r) =>
+      ownedByOther(captionLine, r, 'down'),
+    );
     // Drawings beat text-only tables; then a region not bordered by another
     // caption; then the side hugging the caption; then convention.
-    const tier = (r: typeof up) => (!r || height(r.bbox) < 12 ? 0 : r.graphics > 0 ? 2 : r.lines.length >= 3 && isTable ? 1 : 0);
+    const tier = (r: typeof up) =>
+      !r || height(r.bbox) < (isTable && r.graphics > 0 ? 8 : 12) ? 0 : r.graphics > 0 ? 2 : r.lines.length >= 3 && isTable ? 1 : 0;
     const rank = (r: typeof up, dir: 'up' | 'down'): number[] =>
       !r ? [0, 0, -Infinity] : [tier(r), ownedByOther(captionLine, r.bbox, dir) ? 0 : 1, -r.gap];
     const [firstDir, secondDir] = isTable ? (['down', 'up'] as const) : (['up', 'down'] as const);
@@ -522,7 +716,7 @@ function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, la
       if (i === 2 ? a[i]! + 2 >= b[i]! : a[i]! > b[i]!) break;
     }
     if (!best || tier(best) === 0) continue;
-    claim(best.bbox, best.lines);
+    claim(best.bbox, best.lines, allCaptionLines);
     visuals.push({ kind: isTable ? 'table' : 'figure', bbox: best.bbox, column: columnOf(best.bbox, layout), label, captionLine });
   }
 
@@ -532,12 +726,13 @@ function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, la
     if (width(b) < 60 || height(b) < 40) continue;
     if (visuals.some((v) => intersects(v.bbox, b))) continue;
     const covered = lines.filter((l) => !l.consumed && containsCenter(b, lineBox(l)));
-    // A box drawn behind a long passage of body text is decoration, not a figure.
+    // A box drawn behind body text or a caption is decoration/border, not a figure.
     if (covered.filter((l) => isBodyLine(l, layout)).length > 3) continue;
-    claim(b, covered);
+    if (covered.some((l) => allCaptionLines.has(l))) continue;
+    claim(b, covered, allCaptionLines);
     visuals.push({ kind: 'figure', bbox: b, column: columnOf(b, layout) });
   }
-  return visuals;
+  return { visuals, protectedCaptions: allCaptionLines };
 }
 
 // ----------------------------------------------------------------- blocks
@@ -643,18 +838,229 @@ function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState): D
   return drafts;
 }
 
+const BAD_GLYPH_RE = /[\uFFFD\uFFFE\uFFFF\u0000]/g;
+const PROSE_LEAD_RE =
+  /^(?:where|here|with|and|for|as|to|in|the|we|this|that|upon|from|since|thus|then|note|by|let|considering|similarly|generally|specifically|however|moreover|therefore|finally|additionally)\b/i;
+const MATH_OP_RE = /[=≈≠≤≥∈∉∑∏∫⊗⊙∗×·±√∞∂∇→←↑↓↔↦⇒⇔∀∃]/;
+const EQ_NUM_ONLY_RE = /^\(\d{1,3}[a-z]?\)$/;
+
+function badGlyphCount(text: string): number {
+  return text.match(BAD_GLYPH_RE)?.length ?? 0;
+}
+
+function proseWordCount(text: string): number {
+  // Count genuine English prose words (lowercase words ≥ 3 chars or capitalized
+  // Title-case words) while excluding math identifiers like LSDL, Fkpred, ypred, x_t.
+  const lower = text.match(/(?<![A-Za-z0-9_])[a-z]{3,}(?![A-Za-z0-9_(])/g)?.length ?? 0;
+  const cap = text.match(/(?<![A-Za-z0-9_])[A-Z][a-z]{2,}(?![A-Za-z0-9_(])/g)?.length ?? 0;
+  // Filter out common subscripted math tokens like "pred", "conv", "gt" when paired with =/()
+  return lower + cap;
+}
+
+const FUNCTION_WORDS_RE =
+  /\b(?:the|and|for|with|that|this|from|into|where|which|are|was|were|have|has|can|may|our|their|between|using|when|then|thus|here|each|all|more|than|both|only|such|been|being|also|shows?|shown|denotes?|represents?|defined|follows?)\b/gi;
+
+/** True when a line reads like running English prose rather than a formula row. */
+function isProseLine(line: Line, layout: PageLayout): boolean {
+  const trimmed = line.text.trim();
+  const words = proseWordCount(trimmed);
+  const bad = badGlyphCount(trimmed);
+  const hasMath = MATH_OP_RE.test(trimmed);
+  const fnWords = trimmed.match(FUNCTION_WORDS_RE)?.length ?? 0;
+  if (bad >= 3 && words < 5) return false;
+  if (hasMath) return words >= 7 || (words >= 5 && fnWords >= 2);
+  if (words >= 5) return true;
+  if (words >= 2 && /:\s*$/.test(trimmed)) return true;
+  if (words >= 3 && PROSE_LEAD_RE.test(trimmed)) return true;
+  return isBodyLine(line, layout) && words >= 4 && bad < 2;
+}
+
+/**
+ * Extracts numbered display equations before paragraph grouping so right-aligned
+ * "(1)" labels are never glued onto the following prose paragraph and multi-line
+ * or stacked-limit equations stay together as a single visual region.
+ */
+function detectEquations(
+  lines: Line[],
+  graphics: readonly GraphicBox[],
+  page: PageData,
+  layout: PageLayout,
+  protectedCaptions: ReadonlySet<Line>,
+  inReferences: boolean,
+): DraftBlock[] {
+  if (inReferences) return [];
+  const equations: DraftBlock[] = [];
+  // Do not treat numbered items after a "References" heading on the same page as equations.
+  const refHeadingTop = lines
+    .filter((l) => !l.consumed && isHeadingLine(l, layout) && REFERENCE_HEADINGS.has(l.text.trim().toLowerCase().replace(/[.:]$/, '')))
+    .reduce((min, l) => Math.min(min, l.top), Infinity);
+
+  const smallGraphics = graphics.filter(
+    (g) => !g.image && height(g.bbox) < 25 && width(g.bbox) < 0.9 * page.width && width(g.bbox) > 1,
+  );
+
+  for (const column of ['full', 'left', 'right'] as const) {
+    const [colLeft, colRight] = columnSpan(column, layout);
+    const colMid = (colLeft + colRight) / 2;
+    const colLines = lines
+      .filter((l) => !l.consumed && l.column === column && l.top < refHeadingTop)
+      .sort((a, b) => a.top - b.top || a.x0 - b.x0);
+    if (colLines.length === 0) continue;
+
+    const isEligible = (l: Line) =>
+      !l.consumed &&
+      !protectedCaptions.has(l) &&
+      !isHeadingLine(l, layout) &&
+      l.top >= 0.06 * page.height &&
+      l.bottom <= 0.93 * page.height;
+
+    const anchors = colLines.filter((l) => {
+      if (!isEligible(l)) return false;
+      const trimmed = l.text.trim();
+      if (EQ_NUM_ONLY_RE.test(trimmed)) {
+        const hasLeftFormula = colLines.some(
+          (o) =>
+            o !== l &&
+            isEligible(o) &&
+            !isProseLine(o, layout) &&
+            o.x1 <= l.x0 + 4 &&
+            Math.min(o.bottom, l.bottom) - Math.max(o.top, l.top) >= -2,
+        );
+        return l.x0 >= colMid || hasLeftFormula;
+      }
+      return EQUATION_NUMBER_RE.test(trimmed) && !isProseLine(l, layout);
+    });
+    if (anchors.length === 0) continue;
+
+    const anchorSet = new Set(anchors);
+    const anchorCenter = (a: Line) => (a.top + a.bottom) / 2;
+    const closerToOtherAnchor = (l: Line, self: Line): boolean => {
+      const cy = (l.top + l.bottom) / 2;
+      const dSelf = Math.abs(cy - anchorCenter(self));
+      return anchors.some((other) => other !== self && Math.abs(cy - anchorCenter(other)) + 1 < dSelf);
+    };
+
+    for (const anchor of anchors) {
+      if (anchor.consumed) continue;
+      const sameRow = colLines.filter(
+        (l) =>
+          l !== anchor &&
+          isEligible(l) &&
+          !anchorSet.has(l) &&
+          !isProseLine(l, layout) &&
+          Math.min(l.bottom, anchor.bottom) - Math.max(l.top, anchor.top) >= -2,
+      );
+
+      const eqLines: Line[] = [anchor, ...sameRow];
+      const maxGap = 0.85 * layout.bodySize;
+
+      // Grow upward and downward through adjacent stacked limits / multi-line formula rows.
+      const canAbsorb = (l: Line): boolean =>
+        !eqLines.includes(l) &&
+        isEligible(l) &&
+        !anchorSet.has(l) &&
+        !isProseLine(l, layout) &&
+        !closerToOtherAnchor(l, anchor);
+
+      let topEdge = Math.min(...eqLines.map((l) => l.top));
+      let bottomEdge = Math.max(...eqLines.map((l) => l.bottom));
+
+      const above = colLines.filter((l) => l.bottom <= bottomEdge + 1).sort((a, b) => b.bottom - a.bottom);
+      for (const l of above) {
+        if (eqLines.includes(l)) continue;
+        if (topEdge - l.bottom > maxGap) break;
+        if (!canAbsorb(l)) {
+          // Stop growth once we hit prose/heading/another anchor above the equation.
+          if (l.bottom <= topEdge + 2) break;
+          continue;
+        }
+        eqLines.push(l);
+        topEdge = Math.min(topEdge, l.top);
+      }
+
+      const below = colLines.filter((l) => l.top >= topEdge - 1).sort((a, b) => a.top - b.top);
+      for (const l of below) {
+        if (eqLines.includes(l)) continue;
+        if (l.top - bottomEdge > maxGap) break;
+        if (!canAbsorb(l)) {
+          if (l.top >= bottomEdge - 2) break;
+          continue;
+        }
+        eqLines.push(l);
+        bottomEdge = Math.max(bottomEdge, l.bottom);
+      }
+
+      // A standalone "(1)" with no formula content around it is not a display equation.
+      if (eqLines.length === 1 && EQ_NUM_ONLY_RE.test(anchor.text.trim())) continue;
+
+      eqLines.sort((a, b) => a.top - b.top || a.x0 - b.x0);
+      let bbox = unionAll(eqLines.map(lineBox));
+      // Include intersecting math rules (fraction bars, square-root overlines, braces).
+      for (const g of smallGraphics) {
+        if (intersects(bbox, g.bbox, 3)) bbox = union(bbox, g.bbox);
+      }
+      for (const l of eqLines) l.consumed = true;
+      equations.push({ kind: 'equation', lines: eqLines, bbox, column });
+    }
+
+    // Unnumbered stacked display equations (e.g. a formula line with "=" vertically
+    // overlapped by summation limits / fraction rows in the same column).
+    const remaining = colLines.filter((l) => isEligible(l) && !isProseLine(l, layout));
+    for (const seed of remaining) {
+      if (seed.consumed || !MATH_OP_RE.test(seed.text) || !/=/.test(seed.text)) continue;
+      const stacked = remaining.filter(
+        (o) =>
+          o !== seed &&
+          !o.consumed &&
+          horizontalOverlap(lineBox(o), lineBox(seed)) >= 0 &&
+          Math.min(o.bottom, seed.bottom) - Math.max(o.top, seed.top) > 0,
+      );
+      if (stacked.length === 0) continue;
+      const eqLines: Line[] = [seed, ...stacked];
+      let bbox = unionAll(eqLines.map(lineBox));
+      // Absorb any remaining non-prose line overlapping the combined stacked equation box.
+      for (const o of remaining) {
+        if (o.consumed || eqLines.includes(o)) continue;
+        if (intersects(bbox, lineBox(o), 2)) {
+          eqLines.push(o);
+          bbox = union(bbox, lineBox(o));
+        }
+      }
+      eqLines.sort((a, b) => a.top - b.top || a.x0 - b.x0);
+      for (const g of smallGraphics) {
+        if (intersects(bbox, g.bbox, 3)) bbox = union(bbox, g.bbox);
+      }
+      for (const l of eqLines) l.consumed = true;
+      equations.push({ kind: 'equation', lines: eqLines, bbox, column });
+    }
+  }
+
+  return equations;
+}
+
 function classify(drafts: DraftBlock[], page: PageData, layout: PageLayout): void {
-  const contentWidth = layout.contentRight - layout.contentLeft;
   for (const d of drafts) {
     if (d.kind !== 'paragraph') continue;
     const text = d.lines.map((l) => l.text).join(' ');
     const size = d.lines[0]!.size;
+    const nonWs = text.replace(/\s+/g, '').length;
+    const bad = badGlyphCount(text);
+    const words = proseWordCount(text);
+    const corruptMath =
+      (bad >= 6 && nonWs > 0 && bad / nonWs >= 0.08) ||
+      (bad >= 3 && words < 6) ||
+      (bad >= 2 && nonWs <= 25 && words <= 2);
+
     if (d.lines.length <= 2 && (d.bbox[3] < 0.07 * page.height || d.bbox[1] > 0.9 * page.height) && text.length < 120) {
       d.kind = d.bbox[1] > page.height / 2 ? 'footer' : 'header';
+    } else if (corruptMath) {
+      // Preserve damaged symbol/formula extractions as original PDF regions instead of
+      // feeding U+FFFD/U+FFFF replacement glyphs into translation.
+      d.kind = 'equation';
     } else if (
       d.lines.length <= 4 &&
       EQUATION_NUMBER_RE.test(d.lines[d.lines.length - 1]!.text) &&
-      width(d.bbox) < 0.9 * (d.column === 'full' ? contentWidth : contentWidth / 2)
+      !d.lines.every((l) => isProseLine(l, layout))
     ) {
       d.kind = 'equation';
     } else if (size < layout.bodySize * 0.9 && d.bbox[1] > 0.7 * page.height) {
@@ -664,7 +1070,7 @@ function classify(drafts: DraftBlock[], page: PageData, layout: PageLayout): voi
 
   if (page.index !== 0) return;
   // Front matter: the largest text near the top is the title; what sits
-  // between it and the first heading is the author block.
+  // between it and the abstract/first heading is the author block.
   const candidates = drafts.filter((d) => d.kind === 'paragraph' && d.bbox[1] < 0.4 * page.height);
   const title = candidates.reduce<DraftBlock | null>(
     (best, d) => (!best || d.lines[0]!.size > best.lines[0]!.size ? d : best),
@@ -672,8 +1078,19 @@ function classify(drafts: DraftBlock[], page: PageData, layout: PageLayout): voi
   );
   if (!title || title.lines[0]!.size < layout.bodySize * 1.3) return;
   title.kind = 'title';
+  // A wrapped title can be split by the paragraph short-line heuristic. Join
+  // adjacent lines of the same title font before labelling the author region.
+  const titleSize = title.lines[0]!.size;
+  const continuation = drafts.filter(d => d !== title && d.kind === 'paragraph' && d.bbox[1] >= title.bbox[3] - 1)
+    .sort((a, b) => a.bbox[1] - b.bbox[1]);
+  for (const d of continuation) {
+    if (d.bbox[1] - title.bbox[3] > titleSize * .8 || Math.abs(d.lines[0]!.size - titleSize) > .8 || d.lines[0]!.font !== title.lines[0]!.font) break;
+    title.lines.push(...d.lines); title.bbox = union(title.bbox, d.bbox);
+    drafts.splice(drafts.indexOf(d), 1);
+  }
   const firstHeading = drafts
-    .filter((d) => d.kind === 'heading' && d.bbox[1] > title.bbox[1])
+    .filter((d) => d.bbox[1] > title.bbox[1] && (d.kind === 'heading' ||
+      /^(?:abstract|key\s*words|摘要|关键词)(?:\b|[：:。])/i.test(d.lines.map(line => line.text).join(' ').trim())))
     .reduce((top, d) => Math.min(top, d.bbox[1]), page.height);
   for (const d of drafts) {
     if (d.kind === 'paragraph' && d.bbox[1] > title.bbox[3] - 1 && d.bbox[3] <= firstHeading + 1) d.kind = 'authors';
@@ -741,15 +1158,50 @@ function toSourceLines(lines: Line[]): { text: string; sourceLines: SourceLine[]
   return { text, sourceLines };
 }
 
+/**
+ * A short last line of a full-width caption or abstract ends before the column
+ * gutter, so `columnOf` initially marks it `left`. Keep it `full` when it hugs
+ * the full-width line above it with no right-column sibling on the same row.
+ */
+function promoteFullWidthContinuations(lines: Line[], layout: PageLayout): void {
+  if (!layout.twoColumn) return;
+  const sorted = [...lines].sort((a, b) => a.top - b.top || a.x0 - b.x0);
+  for (let i = 1; i < sorted.length; i++) {
+    const line = sorted[i]!;
+    if (line.column !== 'left') continue;
+    const prev = sorted
+      .slice(0, i)
+      .filter(
+        (p) =>
+          p.column === 'full' &&
+          p.bottom <= line.top + 1 &&
+          line.top - p.bottom < 0.6 * p.size &&
+          Math.abs(line.size - p.size) < 0.8 &&
+          (Math.abs(line.x0 - p.x0) < 1.5 * p.size ||
+            Math.abs((line.x0 + line.x1) / 2 - (p.x0 + p.x1) / 2) < p.size),
+      )
+      .sort((a, b) => b.bottom - a.bottom)[0];
+    if (!prev) continue;
+    const hasRightSibling = sorted.some(
+      (r) => r.column === 'right' && Math.min(r.bottom, line.bottom) - Math.max(r.top, line.top) > 0,
+    );
+    if (!hasRightSibling) line.column = 'full';
+  }
+}
+
 export function analyzePage(page: PageData, state: AnalysisState): Block[] {
   const lines = buildLines(page.runs);
   if (lines.length === 0 && page.graphics.length === 0) return [];
   const layout = detectLayout(lines);
   for (const line of lines) line.column = columnOf(lineBox(line), layout);
+  promoteFullWidthContinuations(lines, layout);
   markCaptions(lines, layout);
 
-  const visuals = lines.length > 0 ? detectVisuals(lines, page.graphics, page, layout) : [];
-  const drafts = mergeEquationNumbers(groupBlocks(mergeFragments(lines, layout), layout, state));
+  const { visuals, protectedCaptions } =
+    lines.length > 0 ? detectVisuals(lines, page.graphics, page, layout) : { visuals: [] as Visual[], protectedCaptions: new Set<Line>() };
+  const merged = mergeFragments(lines, layout);
+  const equations = detectEquations(merged, page.graphics, page, layout, protectedCaptions, state.inReferences);
+  const drafts = [...equations, ...mergeEquationNumbers(groupBlocks(merged, layout, state))];
   classify(drafts, page, layout);
 
   // Captions recognised during visual detection point at their visual.

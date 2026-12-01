@@ -10,7 +10,39 @@ const api: BabelApi = {
   getApiKeyStatus: (provider) => ipcRenderer.invoke('apiKey:status', provider),
   setApiKey: (provider, key) => ipcRenderer.invoke('apiKey:set', provider, key),
   clearApiKey: (provider) => ipcRenderer.invoke('apiKey:clear', provider),
+  getUpdateStatus: () => ipcRenderer.invoke('update:get'),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  onUpdateStatus: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: import('../shared/ipc').UpdateStatus) => listener(status);
+    ipcRenderer.on('update:status', handler);
+    return () => ipcRenderer.removeListener('update:status', handler);
+  },
   getPathForFile: (file) => webUtils.getPathForFile(file),
+  connectEngine: () => ipcRenderer.send('engine:connect'),
+  getEngineApi: () => ipcRenderer.invoke('engine:api'),
+  onEngineRestart: (listener) => {
+    ipcRenderer.on('engine:restarted', () => listener());
+  },
 };
 
+/** The page's window as the preload sees it (this project is type-checked without DOM types). */
+const page = globalThis as unknown as {
+  location: { origin: string };
+  postMessage(message: unknown, targetOrigin: string, transfer: unknown[]): void;
+};
+
+// Forward engine ports to the page; MessagePorts are transferable through window.postMessage.
+ipcRenderer.on('engine:port', (event, info: { simulated: boolean }) => {
+  // Packaged builds load from file://, whose origin serialises as 'null'.
+  const origin = page.location.origin === 'null' ? '*' : page.location.origin;
+  page.postMessage({ type: 'engine:port', simulated: info.simulated }, origin, event.ports);
+});
+
 contextBridge.exposeInMainWorld('babel', api);
+contextBridge.exposeInMainWorld('babelEvidence', {
+  input: () => ipcRenderer.invoke('evidence:input'),
+  ready: (result: unknown) => ipcRenderer.send('evidence:ready', result),
+  failed: (message: string) => ipcRenderer.send('evidence:failed', message),
+});

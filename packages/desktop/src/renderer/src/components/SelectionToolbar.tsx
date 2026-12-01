@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AnnotationColor, AnnotationKind } from '@babelpaper/core';
 import { useAnnotationStore } from '../store/annotationStore';
+import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore, useEngine } from '../store/documentStore';
 import { useUiStore } from '../store/uiStore';
-import { IconCopy, IconHighlight, IconNote, IconRefresh, IconUnderline } from './icons';
+import { IconCopy, IconHighlight, IconNote, IconRefresh, IconSparkle, IconUnderline } from './icons';
 
 const COLORS: AnnotationColor[] = ['yellow', 'green', 'blue', 'pink'];
 
@@ -18,6 +19,7 @@ export function annotateSelection(kind: AnnotationKind, color: AnnotationColor =
     nodeId: selection.nodeId,
     span: selection.span,
     quote: selection.text,
+    revisionId: useDocumentStore.getState().translations[selection.nodeId]?.revisionId,
   });
   window.getSelection()?.removeAllRanges();
   set({ selection: null });
@@ -62,6 +64,23 @@ export function SelectionToolbar() {
       style={pos ? { left: pos.left, top: pos.top } : { visibility: 'hidden' }}
       onMouseDown={(e) => e.preventDefault()}
     >
+      <button
+        type="button"
+        className="btn-ask-agent"
+        title="向 Document Agent 提问或精讲这段内容"
+        onClick={() => {
+          const block = useDocumentStore.getState().blocks[selection.nodeId];
+          useAgentStore.getState().askAboutSelection(
+            { text: selection.text, pageIndex: block?.pageIndex, nodeId: selection.nodeId },
+            '',
+          );
+          window.getSelection()?.removeAllRanges();
+          useUiStore.getState().set({ selection: null });
+        }}
+      >
+        <IconSparkle size={13} /> 问 Agent
+      </button>
+      <span className="sep" />
       <div className="swatches">
         {COLORS.map((c) => (
           <button

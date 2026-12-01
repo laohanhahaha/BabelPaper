@@ -25,6 +25,11 @@ export interface Annotation {
   /** Text covered at creation time, for lists and exports. */
   quote: string;
   createdAt: string;
+  /** Stable source-sentence anchor for annotations created on a translation. */
+  sourceSpan?: Span | null;
+  /** Translation at creation/reanchoring, never a screen coordinate. */
+  revisionId?: string;
+  reanchored?: boolean;
 }
 
 /** How precisely a span could be carried over to the other side. */
@@ -92,7 +97,10 @@ export function annotationSpanOn(
   segments: readonly Segment[],
 ): MappedSpan {
   if (annotation.side === side) {
-    return { span: annotation.span, precision: annotation.span ? 'exact' : 'block' };
+    return { span: annotation.span, precision: annotation.span ? (annotation.reanchored ? 'sentence' : 'exact') : 'block' };
+  }
+  if (side === 'source' && annotation.sourceSpan !== undefined) {
+    return { span: annotation.sourceSpan, precision: annotation.sourceSpan ? 'sentence' : 'block' };
   }
   return mapSpan(annotation.span, annotation.side, segments);
 }

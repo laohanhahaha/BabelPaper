@@ -15,12 +15,16 @@ export type Keypoints = Array<readonly [number, number]>;
 export const PAGE_GAP = 16;
 export const PANE_PADDING = 24;
 
+const keypointCache = new WeakMap<PageLayout, { blocks: readonly Block[]; sourceHeight: number; points: Keypoints }>();
+
 /** Monotone source→target keypoints for one page. */
 export function pageKeypoints(
   sourceHeight: number,
   blocks: readonly Block[],
   layout: PageLayout,
 ): Keypoints {
+  const cached = keypointCache.get(layout);
+  if (cached?.blocks === blocks && cached.sourceHeight === sourceHeight) return cached.points;
   const raw: Array<[number, number]> = [[0, 0]];
   for (const block of blocks) {
     const placed = layout.byId.get(block.id);
@@ -40,6 +44,7 @@ export function pageKeypoints(
     if (last && Math.abs(last[0] - s) < 1e-6) last[1] = Math.max(last[1], maxTarget);
     else points.push([s, maxTarget]);
   }
+  keypointCache.set(layout, { blocks, sourceHeight, points });
   return points;
 }
 
@@ -79,16 +84,15 @@ export function locate(
   heights: readonly number[],
   zoom: number,
 ): { page: number; y: number } {
-  for (let i = offsets.length - 1; i >= 0; i--) {
-    if (y >= offsets[i]!) {
-      const pageY = (y - offsets[i]!) / zoom;
-      const h = heights[i]!;
-      if (pageY <= h) return { page: i, y: pageY };
-      // In the gap below page i: express as a fraction past the bottom.
-      return { page: i, y: h + (pageY - h) };
-    }
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid]! <= y) low = mid + 1;
+    else high = mid;
   }
-  return { page: 0, y: (y - (offsets[0] ?? 0)) / zoom };
+  const page = Math.max(0, low - 1);
+  return { page, y: (y - (offsets[page] ?? 0)) / zoom };
 }
 
 export interface PaneGeometry {

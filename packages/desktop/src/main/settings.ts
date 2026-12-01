@@ -1,6 +1,7 @@
 import { app, safeStorage } from 'electron';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { normalizeModelExecutionLimits, normalizeContextWindowTokens } from '@babelpaper/core';
 import {
   DEFAULT_SETTINGS,
   type ApiKeyStatus,
@@ -24,20 +25,32 @@ function writeJson(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value, null, 2), 'utf8');
 }
 
+/** Retire the legacy monetary budget when reading or saving an older profile. */
+function withoutBudget(model: AppSettings['model']): AppSettings['model'] {
+  const clean = { ...model } as AppSettings['model'] & { budget?: unknown };
+  delete clean.budget;
+  clean.executionLimits = normalizeModelExecutionLimits(model.executionLimits);
+  clean.contextWindowTokens = normalizeContextWindowTokens(model.contextWindowTokens);
+  return clean;
+}
+
 export function loadSettings(): AppSettings {
   const stored = readJson<Partial<AppSettings>>(settingsPath(), {});
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
-    model: { ...DEFAULT_SETTINGS.model, ...stored.model },
+    model: withoutBudget({ ...DEFAULT_SETTINGS.model, ...stored.model }),
   };
 }
 
 export function saveSettings(settings: AppSettings): void {
-  writeJson(settingsPath(), settings);
+  writeJson(settingsPath(), { ...settings, model: withoutBudget(settings.model) });
 }
 
-/** Encrypted (base64) API keys per provider. Plaintext never leaves the main process. */
+/**
+ * Encrypted (base64) API keys per provider. Plaintext is never sent back to
+ * the renderer; main passes it only to the engine process for requests.
+ */
 type SecretFile = Partial<Record<ProviderId, string>>;
 
 export function getApiKey(provider: ProviderId): string | null {

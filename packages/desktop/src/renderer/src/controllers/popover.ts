@@ -2,6 +2,7 @@
 
 import { create } from 'zustand';
 import type { NodeId } from '@babelpaper/core';
+import { scrollQuietIn } from './interaction';
 
 export type PopoverContent =
   | { kind: 'citation'; keys: string[] }
@@ -18,16 +19,23 @@ export interface PopoverState {
 }
 
 let hideTimer = 0;
+let showTimer = 0;
 
 export const usePopoverStore = create<PopoverState>((set) => ({
   content: null,
   rect: null,
   show(content, element) {
     window.clearTimeout(hideTimer);
-    const r = element.getBoundingClientRect();
-    set({ content, rect: { left: r.left, top: r.top, bottom: r.bottom, width: r.width } });
+    window.clearTimeout(showTimer);
+    if (scrollQuietIn() > 0) return;
+    showTimer = window.setTimeout(() => {
+      if (!element.isConnected || scrollQuietIn() > 0) return;
+      const r = element.getBoundingClientRect();
+      set({ content, rect: { left: r.left, top: r.top, bottom: r.bottom, width: r.width } });
+    }, 250);
   },
   hideSoon() {
+    window.clearTimeout(showTimer);
     window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout(() => set({ content: null, rect: null }), 180);
   },
@@ -35,6 +43,7 @@ export const usePopoverStore = create<PopoverState>((set) => ({
     window.clearTimeout(hideTimer);
   },
   hide() {
+    window.clearTimeout(showTimer);
     window.clearTimeout(hideTimer);
     set({ content: null, rect: null });
   },

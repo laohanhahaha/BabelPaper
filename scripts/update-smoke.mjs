@@ -1,0 +1,10 @@
+import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const require = createRequire(resolve(root, 'packages/desktop/package.json'));
+const electron = require('electron');
+const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
+const child = spawn(electron, [resolve(root, 'scripts/update-smoke.cjs')], { env, stdio: 'inherit', windowsHide: true });
+child.on('exit', (code) => { process.exitCode = code ?? 1; });

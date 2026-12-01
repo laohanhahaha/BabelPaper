@@ -6,4 +6,13 @@ release/
 .DS_Store
 samples/
 scratch/
+参考论文/
+*.babel
+*.babel-wal
+*.babel-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+dev-secrets.json
+secrets.json
 packages/desktop/src/renderer/public/pdfjs/

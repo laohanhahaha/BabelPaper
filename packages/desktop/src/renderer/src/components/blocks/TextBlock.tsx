@@ -11,7 +11,7 @@ import { BlockChrome } from './BlockChrome';
 const EMPTY: never[] = [];
 
 /** A translated block placed at its original position (faithful layout). */
-export const TextBlock = memo(function TextBlock({ block, layout }: { block: Block; layout: BlockLayout }) {
+export const TextBlock = memo(function TextBlock({ block, layout, zoom = 1 }: { block: Block; layout: BlockLayout; zoom?: number }) {
   const translation = useDocumentStore((s) => s.translations[block.id]);
   const hover = useUiStore((s) => (s.hover?.nodeId === block.id ? s.hover : null));
   const active = useUiStore((s) => (s.active?.nodeId === block.id ? s.active.segment : null));
@@ -26,14 +26,13 @@ export const TextBlock = memo(function TextBlock({ block, layout }: { block: Blo
       className={`tblock k-${block.kind} s-${state}${hover ? ' hovered' : ''}`}
       data-node={block.id}
       style={{
-        left: layout.x,
-        top: layout.y,
-        width: layout.width,
-        height: layout.height,
-        fontSize: layout.fontSize,
+        left: layout.x * zoom,
+        top: layout.y * zoom,
+        width: layout.width * zoom,
+        height: layout.height * zoom,
+        fontSize: layout.fontSize * zoom,
         lineHeight: layout.lineHeight,
         ['--lh' as string]: layout.lineHeight,
-        transition: layout.provisional ? undefined : 'font-size 150ms ease',
       }}
       {...targetTextHandlers(block, segments)}
     >
@@ -43,10 +42,11 @@ export const TextBlock = memo(function TextBlock({ block, layout }: { block: Blo
         data-text-root={block.id}
         data-hover-seg={hover?.segment ?? undefined}
         data-active-seg={active ?? undefined}
+        style={layout.provisional ? { maxHeight: layout.height * zoom, overflow: 'hidden' } : undefined}
       >
-        <Segments segments={segments} />
+        {segments.length ? <Segments segments={segments} /> : <span className="translation-placeholder" aria-hidden="true">{state === 'translating' ? '正在翻译…' : '等待翻译'}</span>}
       </div>
-      {state !== 'committed' && <Skeleton state={state} block={block} />}
+      {(state === 'failed' || (state !== 'committed' && !translation?.activeRevisionId)) && <Skeleton state={state} block={block} />}
       <BlockChrome nodeId={block.id} />
     </div>
   );

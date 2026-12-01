@@ -1,118 +1,196 @@
 import { useEffect, useState } from 'react';
 import { useDocumentStore, translatableIds, useEngine } from '../store/documentStore';
-import { useUiStore } from '../store/uiStore';
-import { isMac } from '../platform';
-import { openPdf } from '../actions';
+import { useAgentStore } from '../store/agentStore';
+import { useUiStore, type WorkspaceMode } from '../store/uiStore';
+import { hasEngineApi, isMac, isWeb, isWebDevServer, translateDocPages } from '../platform';
 import {
+  IconBook,
+  IconChat,
   IconColumns,
-  IconFile,
-  IconRows,
-  IconSettings,
+  IconPause,
   IconSidebarLeft,
   IconSidebarRight,
   IconSparkle,
-  IconPause,
   IconZoomIn,
   IconZoomOut,
 } from './icons';
-import { TranslateAllDialog } from './TranslateAllDialog';
 
 export function TitleBar() {
   const doc = useDocumentStore((s) => s.doc);
   const ui = useUiStore();
-  const [confirmAll, setConfirmAll] = useState(false);
   const engine = useEngine();
   const progress = useTranslationProgress();
+  const activity = useDocumentStore((s) => s.activity);
+  const activeSession = useAgentStore((s) => s.sessions.find((x) => x.id === s.activeSessionId) ?? null);
+  const [busy, setBusy] = useState(false);
+
+  const showReader = !!doc && ui.workspaceMode !== 'agent';
+  const currentPageNum = ui.currentPage + 1;
+
+  const translateCurrentPage = async () => {
+    if (!doc) return;
+    setBusy(true);
+    try {
+      if (hasEngineApi) {
+        await translateDocPages(doc.docId, [ui.currentPage]);
+      } else {
+        const blocks = useDocumentStore.getState().pageBlocks[ui.currentPage] ?? [];
+        const ids = blocks.map((b) => b.id);
+        if (ids.length > 0) await engine.requestTranslation(doc.docId, ids, 'visible');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changePlayback = async (resume: boolean) => {
+    if (!doc) return;
+    setBusy(true);
+    try {
+      if (resume) await engine.resume?.(doc.docId);
+      else await engine.cancel(doc.docId);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modes: Array<[WorkspaceMode, string]> = [
+    ['reader', '阅读'],
+    ['split', '边读边问'],
+    ['agent', '纯对话'],
+  ];
 
   return (
-    <header className={`titlebar${isMac ? ' mac' : ''}`}>
+    <header className={`titlebar${isMac ? ' mac' : ''}${isWeb ? ' web' : ''}`}>
       <div className="tb-left">
-        <span className="brand">
-          <span className="brand-mark">B</span>
-          BabelPaper
-        </span>
-        <button className="icon-btn" title="打开 PDF (Ctrl+O)" onClick={() => void openPdf()}>
-          <IconFile />
-        </button>
         <button
+          type="button"
           className={`icon-btn${ui.leftOpen ? ' active' : ''}`}
-          title="目录与缩略图"
+          title="切换左侧工作区栏"
           onClick={() => ui.set({ leftOpen: !ui.leftOpen })}
-          disabled={!doc}
         >
-          <IconSidebarLeft />
+          <IconSidebarLeft size={15} />
         </button>
+        <div className="tb-breadcrumb">
+          <button
+            type="button"
+            className="tb-brand-btn"
+            title={doc ? '返回初始首页' : 'BabelPaper Agent'}
+            onClick={async () => {
+              if (!doc) return;
+              if (isWebDevServer) {
+                const url = new URL(location.href);
+                url.searchParams.delete('paper');
+                url.searchParams.delete('page');
+                history.replaceState(null, '', url.toString());
+              }
+              await useDocumentStore.getState().closeFile();
+              await useAgentStore.getState().loadForDocument(null);
+            }}
+          >
+            <span className="tb-brand-dot">B</span>
+          </button>
+          {doc ? (
+            <>
+              <span className="tb-crumb-doc" title={doc.title}>{doc.title}</span>
+              {activeSession && ui.workspaceMode !== 'reader' && (
+                <>
+                  <span className="tb-crumb-sep">/</span>
+                  <span className="tb-crumb-session" title={activeSession.title}>{activeSession.title}</span>
+                </>
+              )}
+            </>
+          ) : (
+            <span className="tb-crumb-doc">BabelPaper Agent</span>
+          )}
+        </div>
       </div>
 
       <div className="tb-center">
-        {doc ? <span className="doc-title" title={doc.title}>{doc.title}</span> : <span className="muted">未打开文档</span>}
+        {doc && (
+          <div className="mode-pill" role="tablist" aria-label="工作模式">
+            {modes.map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                role="tab"
+                aria-selected={ui.workspaceMode === mode}
+                className={ui.workspaceMode === mode ? 'on' : ''}
+                onClick={() => ui.set({ workspaceMode: mode })}
+              >
+                {mode === 'reader' && <IconBook size={13} />}
+                {mode === 'split' && <IconColumns size={13} />}
+                {mode === 'agent' && <IconChat size={13} />}
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="tb-right">
-        {doc && (
+        {showReader && (
           <>
-            <div className="segmented" title="版式 (Ctrl+M)">
-              <button className={ui.layoutMode === 'faithful' ? 'on' : ''} onClick={() => ui.set({ layoutMode: 'faithful' })}>
-                <IconColumns size={14} /> 原版
+            <div className="segmented compact" title="视图 (Ctrl+1/2/3)">
+              <button type="button" className={ui.viewMode === 'split' ? 'on' : ''} onClick={() => ui.set({ viewMode: 'split' })}>
+                双栏
               </button>
-              <button className={ui.layoutMode === 'reading' ? 'on' : ''} onClick={() => ui.set({ layoutMode: 'reading' })}>
-                <IconRows size={14} /> 对照阅读
+              <button type="button" className={ui.viewMode === 'target' ? 'on' : ''} onClick={() => ui.set({ viewMode: 'target' })}>
+                译文
+              </button>
+              <button type="button" className={ui.viewMode === 'source' ? 'on' : ''} onClick={() => ui.set({ viewMode: 'source' })}>
+                原文
               </button>
             </div>
-            {ui.layoutMode === 'faithful' && (
-              <div className="segmented" title="视图 (Ctrl+1/2/3)">
-                <button className={ui.viewMode === 'split' ? 'on' : ''} onClick={() => ui.set({ viewMode: 'split' })}>
-                  双栏
-                </button>
-                <button className={ui.viewMode === 'target' ? 'on' : ''} onClick={() => ui.set({ viewMode: 'target' })}>
-                  译文
-                </button>
-                <button className={ui.viewMode === 'source' ? 'on' : ''} onClick={() => ui.set({ viewMode: 'source' })}>
-                  原文
-                </button>
-              </div>
-            )}
-            <div className="zoom">
-              <button className="icon-btn" title="缩小 (Ctrl+-)" onClick={() => ui.zoomBy(-1)}>
-                <IconZoomOut />
+            <div className="zoom tb-hide-narrow">
+              <button type="button" className="icon-btn" title="缩小 (Ctrl+-)" onClick={() => ui.zoomBy(-1)}>
+                <IconZoomOut size={14} />
               </button>
               <button
+                type="button"
                 className={`zoom-value${ui.fitWidth ? ' fit' : ''}`}
-                title={ui.fitWidth ? '适应宽度（点击切换为 100%）' : '点击适应宽度'}
+                title={ui.fitWidth ? '适应宽度（点击切换 100%）' : '点击适应宽度'}
                 onClick={() => (ui.fitWidth ? ui.setZoom(1) : ui.set({ fitWidth: true }))}
               >
                 {Math.round(ui.zoom * 100)}%
               </button>
-              <button className="icon-btn" title="放大 (Ctrl+=)" onClick={() => ui.zoomBy(1)}>
-                <IconZoomIn />
+              <button type="button" className="icon-btn" title="放大 (Ctrl+=)" onClick={() => ui.zoomBy(1)}>
+                <IconZoomIn size={14} />
               </button>
             </div>
-            {progress.remaining > 0 ? (
-              progress.active ? (
-                <button className="btn" title="暂停排队中的翻译" onClick={() => void engine.cancel(doc.docId)}>
-                  <IconPause size={14} /> 暂停
-                </button>
-              ) : (
-                <button className="btn primary" onClick={() => setConfirmAll(true)}>
-                  <IconSparkle size={14} /> 翻译全文
-                </button>
-              )
-            ) : null}
+            {!activity?.paused && (progress.active || (activity?.queued ?? 0) > 0) ? (
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                title="暂停后续翻译请求"
+                onClick={() => void changePlayback(false)}
+              >
+                <IconPause size={13} /> 暂停
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy}
+                title={`仅按需翻译第 ${currentPageNum} 页，不自动消耗整本额度`}
+                onClick={() => void translateCurrentPage()}
+              >
+                <IconSparkle size={13} /> 译第 {currentPageNum} 页
+              </button>
+            )}
           </>
         )}
-        <button className="icon-btn" title="设置" onClick={() => ui.set({ settingsOpen: true })}>
-          <IconSettings />
-        </button>
         <button
+          type="button"
           className={`icon-btn${ui.rightOpen ? ' active' : ''}`}
-          title="批注与详情"
+          title="切换右侧概览、任务与产物栏"
           onClick={() => ui.set({ rightOpen: !ui.rightOpen })}
           disabled={!doc}
         >
-          <IconSidebarRight />
+          <IconSidebarRight size={15} />
         </button>
       </div>
-      {confirmAll && <TranslateAllDialog onClose={() => setConfirmAll(false)} />}
     </header>
   );
 }

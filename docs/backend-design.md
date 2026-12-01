@@ -1,6 +1,14 @@
 # BabelPaper 后端设计
 
-设计日期：2026-10-10。状态：待实现的工程设计；本文不代表后端已实现。
+设计日期：2026-10-10。本文保留架构目标和后续扩展设计；当前实现与验收情况以 [开发与验收记录](./development-status.md) 为准，不能将设计中的全部接口视为已交付。
+
+2026-10-16 解析方案约束（用户决定，尚未接入）：以轻量桌面应用为前提，只考虑 PyMuPDF 的原生 PDF 文字与几何提取，不增加 PaddleOCR、独立 OCR 模型、Tesseract、语言包或常驻解析服务。PyMuPDF 内置 OCR 需要额外的 Tesseract 依赖，本方案不启用；没有可用文字层的扫描页继续明确标记无法文字翻译。
+
+PyMuPDF 的接入目标是接替现有后端提取职责，统一进入当前文档结构，不让两套完整提取流程在生产中重复运行；PDF.js 继续承担已有的阅读显示。若采用独立工作进程，应按需启动、复用批量任务并在空闲后退出，不引入 FastAPI/HTTP 服务。优先缓存按需提取的结果，字符级明细只在需要时读取。最小 Python 运行时与 PyMuPDF 的安装包增量、冷启动、峰值内存及坐标兼容性均须实测；此决定不代表已证明包体或性能有所改善，也不代表解析器已替换。
+
+2026-10-11 实现更新：全文完成后的截图复核工具循环已接入 DocumentSession；冻结快照上的候选经过最新截图和后续模型回合，再按文档修订栅栏事务提交。DeepSeek / StepFun 原生工具调用适配和隔离截图桥接已完成，visual_reviews 持久化报告。见 [实现与验收记录](visual-review-implementation-2026-10-11.md)。第二阶段完整聊天 Agent 仍为下述提案。
+
+第二阶段架构提案见 [以聊天驱动工作的文献 Agent](phase-2-literature-agent-design.md)：在现有内嵌引擎中形成统一 AgentHarness，管理会话与工具循环；翻译、批注、排版成为可调用的领域能力，再扩展文献研究。尚未实现；下文文档内核设计保留为第一阶段基础。
 
 ## 1. 结论与范围
 
@@ -16,16 +24,16 @@ pi 接入细节见 [pi-harness-design.md](./pi-harness-design.md)。本设计中
 
 ## 2. 当前代码与需要补齐的部分
 
-| 当前内容 | 可复用的基础 | 后端需要补齐 |
+| 当前内容 | 已实现基础 | 仍需扩展或验证 |
 |---|---|---|
-| `packages/core/src/ast.ts` | Block、BBox、Inline、Segment | 稳定身份、修订、原文内联、坐标转换、来源映射 |
-| `packages/core/src/protocol.ts` | EngineClient、逐页事件、翻译事件 | 请求幂等、事件序号、快照、取消语义、批注/术语命令 |
-| `packages/core/src/annotation.ts` | UTF-16 长度下的句子映射 | 修订绑定、多范围映射、重译后的重新锚定 |
-| `desktop/.../engine/mock/extract.ts` | pdf.js 文本/绘制操作抽取 | Worker 隔离、旋转/裁切、复杂图形、资源上限 |
-| `desktop/.../engine/mock/analyze.ts` | 栏检测、图注、块分组 | 质量门禁、稳定 ID、页间语义、VLM 修复 |
-| `desktop/src/main/settings.ts` | safeStorage 密钥存储 | 向 Engine 的私有凭据通道、设置运行时校验 |
+| `packages/core/src/ast.ts` | Block、BBox、Inline、Segment、稳定 UUID | 重分块时的身份迁移、更精确的字符坐标与来源映射 |
+| `packages/core/src/wire.ts` | v2 命令信封、序号、快照、批注/术语/排版命令 | 云端 transport 与跨版本互通 |
+| `packages/core/src/annotation.ts` | UTF-16、修订绑定、原文锚点、句级重定位 | 词级对齐、多范围精细映射 |
+| `packages/engine/src/analysis/` | pdf.js 抽取、两栏检测、图注、稳定 ID | 旋转/裁切/跨页等复杂文档人工 gold set |
+| `packages/engine/src/layout/` | 质量门禁、有限 VLM 元数据修复、目标排版计划 | 任意重分块与完整复杂页面重构 |
+| `desktop/src/main/settings.ts` | safeStorage、私有凭据通道、配置校验 | 发布平台的密钥恢复与安装包验收 |
 
-当前未发现 `packages/engine`。规则解析器位于 mock 路径，不应直接认定为生产解析能力。现有 `p{page}-b{index}` ID 依赖排序；重新分块会改变 ID。`charX` 含线性估计，不能当作精确字符边界。
+引擎现位于 `packages/engine`，规则解析器已从 mock 路径迁入独立包。节点 ID 通过工程存储稳定保存；VLM 目前只修复类型、顺序和图注关联，不进行重分块。`charX` 仍含线性估计，不能当作精确字符边界。
 
 ## 3. 架构与职责
 
@@ -55,7 +63,7 @@ flowchart TD
 
 - **Main**：文件选择、窗口、凭据管理、Engine 生命周期；不运行 PDF 分析或翻译。
 - **Engine**：承载 DocumentHarness，提供进程与协议边界。
-- **DocumentHarness**：统一拥有文档 session、操作/步骤生命周期、内部调度器、上下文、能力调用、预算/取消策略和事务提交。
+- **DocumentHarness**：统一拥有文档 session、操作/步骤生命周期、内部调度器、上下文、能力调用、取消与重试策略和事务提交。
 - **PDF Worker**：CPU 密集解析和页面栅格化；通过队列和内存上限隔离。Engine 进程隔离不是权限沙箱。
 - **Renderer**：显示 PDF、执行译文布局计划、测量、滚动和选区；精确换行、字号装箱与像素坐标计算在本地完成。
 - **排版规划步骤**：模型参与译文的结构与排版策略选择，输出可校验的 LayoutPlan；由 Harness 调度、版本化保存并交给本地 LayoutEngine 执行。
@@ -217,9 +225,11 @@ all pages committed → link references / outline
 
 ### 7.2 调度规则
 
-- 先满足依赖，再按 `visible > nearby > context > background`；基础元数据可不等待模型上下文。
-- 可见块变化只调优先级，视口更新合并，不反复取消在途请求。
-- aging 防止后台长期饿死，多文档间轮转；相同 inputHash 的活跃任务去重。
+2026-10-11 实现补充：桌面默认块并发为 4，可设 1–16。请求按顺序启动，独立提交并立即补位。解析完成且所有可翻译块提交后，DocumentSession 自动排入全页两种阅读模式的排版计划；有效缓存跳过，单页失败后继续。该调度不依赖 Renderer 或当前阅读页。
+
+- 翻译任务按 `(pageIndex, order)` 取最早未完成段落；基础元数据可不等待模型上下文。旧优先级标签仅为兼容保留，不参与排序。
+- 全文翻译意图持久化，包含尚未解析的页；翻页不改变队列或在途请求。用户暂停、重启恢复和句子级续译保持。
+- 同一段落最多一个排队任务；重复全文请求不会重复翻译已完成或在途段落。
 - 模型请求并发和 PDF Worker 并发分开；所有模型请求共用按 provider profile 的 semaphore，包括 VLM、修复和 Agent 的每一轮。
 - 同一 Node 的活跃译文发布串行；重译增加 `generation`，旧请求即使迟到也不能发布。
 
@@ -231,9 +241,9 @@ all pages committed → link references / outline
 
 进程退出时尝试结算并关闭；崩溃重启后扫描旧 lease。解析可重跑；已有完整句子不重发；未完成的句子/chunk重新创建 attempt。Agent 短任务从已提交的领域 checkpoint 重启，不声称恢复未落盘的推理/半截 token。
 
-网络已发送但未收到结果的请求存在费用不确定性。记录 `unknown_outcome` 与尚未释放的费用预留；按有限恢复策略处理，不能承诺服务商只收费一次。能查询服务商 request ID 时优先查询，否则暂停该项或在预算允许的预设重试额度内重试并记账。
+网络已发送但未收到结果的请求记录为 `unknown_outcome`，保留 request ID 和错误原因，按有界重试与恢复策略继续未完成的句子。应用不估算或结算金额。
 
-429/临时网络错误/可重试 5xx：指数退避加抖动，尊重 Retry-After；auth/quota 暂停对应 provider；Schema 错误最多一次结构修复；内容限制标记块失败。**只有一个重试所有者**，adapter 关闭底层自动重试或将其明确纳入总次数与费用，防止嵌套重试放大。
+429/临时网络错误/可重试 5xx：指数退避加抖动，尊重 Retry-After；auth/quota 暂停对应 provider；Schema 错误最多一次结构修复；内容限制标记块失败。**只有一个重试所有者**，adapter 关闭底层自动重试或将其明确纳入总次数，防止嵌套重试放大。
 
 ## 8. 存储与事务
 
@@ -256,11 +266,11 @@ MVP：一个 `.babel` SQLite 工程，保存原 PDF BLOB、IR、译文、批注�
 | `glossary_entries`, `glossary_dependencies` | 文档术语及命中节点 |
 | `jobs`, `job_attempts` | 依赖、lease、generation、模型 request ID |
 | `request_receipts` | UNIQUE(docId, requestId)，命令幂等结果 |
-| `usage_ledger`, `budget_reservations` | 每次模型调用的实际/估计费用、原子预留 |
+| `usage_ledger`, `job_attempts` | 每次模型调用的 token 用量、请求结果与恢复状态 |
 | `event_outbox` | UNIQUE(docId, seq)，已提交业务事件 |
 | `operations`, `step_effects` | Harness 操作、能力调用意图/结果、领域 checkpoint；关联 jobs/job_attempts，复用同一生命周期 |
 
-单次发布事务：检查源修订/generation/人工编辑保护 → 写译文版本与 segments → 更新 active head/任务状态 → 追加事件并增加 seq → 提交。发送事件在事务之后。费用结算不能因内容被判 stale 而丢失；每次实际请求都单独进入 ledger。
+单次发布事务：检查源修订/generation/人工编辑保护 → 写译文版本与 segments → 更新 active head/任务状态 → 追加事件并增加 seq → 提交。发送事件在事务之后。请求记录不能因内容被判 stale 而丢失；每次实际请求都单独进入 ledger。
 
 事件投递采用至少一次，消费者按 seq 去重；业务写入以唯一键/CAS 幂等，不承诺网络层 exactly-once。崩溃发生在事务后、发送前，恢复从 outbox 补发。
 
@@ -319,13 +329,13 @@ interface TextAnchor {
 
 工程中已提交的旧译文修订只要仍被批注引用就保留；不能为了缓存清理删掉锚点依据。
 
-## 11. 术语、预算与访问边界
+## 11. 术语、调用限制与访问边界
 
 术语包含 source/target、作用域、定义来源 node/span、状态、版本。用户确认词条优先；模型提取先写候选，多义词按节/领域区分，冲突不能后到者覆盖。任务冻结术语快照，发布时校验依赖版本；旧结果可保存为候选但不覆盖最新 head。
 
-预算判定为 `已结算 + 未结算预留 + 本请求上界 <= 预算`，必须在事务中原子执行，Agent 每一轮和 VLM 同样受限。实际使用包含缓存、推理和修复调用；有服务商数据就按数据结算，缺失时保留估计/unknown，不显示为零。
+2026-10-11 产品决定：移除费用、余额与金额预算，不维护单价、汇率、请求金额预留或结算。并发、输出 token 上限、超时、重试次数和用户暂停继续约束所有模型调用；服务商返回的 auth/quota 错误仍暂停请求。
 
-内部金额使用固定精度整数（例如 micro-USD），记录币种、价格表版本、汇率快照；界面再换算人民币。没有可靠计价上界的自定义模型不能承诺硬预算，要求配置价格或明确显示估算模式。预算停止新调用，不保证供应商账单绝不超出估算。
+仅保留请求恢复和诊断所需的 token 用量。旧 SQLite 金额列留作兼容，不读取、汇总或展示；新记录填入停用占位值。旧设置里的预算字段被移除，不阻止翻译或排版。
 
 密钥只在 Main 和受控 Engine adapter 内存中使用，不进入 IR、项目文件、提示词、事件或日志。设置界面首次输入密钥本身是例外，保存后立即清空输入；不得把已保存明文读回 Renderer。自定义 endpoint/profile 与凭据绑定，切换主机不自动转发另一服务商的 key。
 
@@ -345,7 +355,7 @@ packages/engine/src/
     scheduler/        # 依赖、优先级、lease、步骤恢复
     context/          # 按步骤组装文档上下文
     capabilities/     # 文档能力实现与模型可见工具包装
-    policies/         # 预算、取消、重试、调用边界
+    policies/         # 取消、重试、调用边界
     execution/        # 确定性步骤 / PiExecutionDriver / 自适应循环
     commit/           # 领域校验、事务与已提交事件
   application/       # 文档、翻译、批注、术语服务
@@ -367,16 +377,16 @@ packages/desktop/src/main/
 | B0 适配验证 | 固定 pi 版本、模型流/abort、PDF Worker/rasterizer、SQLite 打包 | Electron 实际运行时可加载，mock provider 可稳定复现 |
 | B1 内嵌 Harness | DocumentSession、操作/步骤、EngineClient v2、outbox、snapshot | 阅读器命令驱动统一内核，刷新/重启恢复已提交状态 |
 | B2 文档 IR | 抽取迁移、稳定 ID、规则质量门禁、复杂页诊断 | 两栏、图注、公式、旋转页有可检查结果 |
-| B3 翻译闭环 | pi-ai、保护对象、候选修订、预算、缓存/恢复 | 一篇真实论文逐块翻译；取消和重译无旧结果覆盖 |
-| B4 自适应与排版规划 | 源版面/翻译修复、模型 TargetLayoutPlan 与本地执行 | 复用预算/取消/提交路径，非法输出不能激活；计划应用不破坏阅读锚点 |
+| B3 翻译闭环 | pi-ai、保护对象、候选修订、暂停、缓存/恢复 | 一篇真实论文逐块翻译；取消和重译无旧结果覆盖 |
+| B4 自适应与排版规划 | 源版面/翻译修复、模型 TargetLayoutPlan 与本地执行 | 复用并发/取消/提交路径，非法输出不能激活；计划应用不破坏阅读锚点 |
 | B5 批注与术语 | 修订锚点、术语依赖、人工编辑保护 | 重译/改术语/重启后批注保持或明确标为待定位 |
 | 后续 | 论文问答、检索、云端 transport、可替换 durable runtime | 领域接口保持稳定，再增加服务端权限隔离 |
 
 关键验证样本：现有 `samples/attention.pdf` 和 `samples/resnet.pdf`，再补旋转/裁切/连字/跨页段落/无文本层的合成夹具。标注小型人工 gold set，测块类型、阅读顺序、图注关联、引用守恒，不能只断言“解析出了若干块”。
 
-故障验收：数据库提交前后分别终止进程；旧翻译晚于重译返回；两个并发请求争抢最后预算；删除/编辑批注的 revision 冲突；流中断后重启；outbox 重放；emoji UTF-16 偏移；连续 429；provider usage 缺失；VLM 返回不存在的 run ID。
+故障验收：数据库提交前后分别终止进程；旧翻译晚于重译返回；旧预算配置不再阻止请求；删除/编辑批注的 revision 冲突；流中断后重启；outbox 重放；emoji UTF-16 偏移；连续 429；provider usage 缺失；VLM 返回不存在的 run ID。
 
-性能先采集：首个原文页可用时间、首个译文 segment 延迟、每页解析耗时、峰值内存、缓存命中、每文档模型调用数/费用。不在未跑真实模型前承诺固定秒数或十倍成本下降。
+性能先采集：首个原文页可用时间、首个译文 segment 延迟、每页解析耗时、峰值内存、缓存命中、每文档模型调用数/token。不在未跑真实模型前承诺固定秒数或十倍成本下降。
 
 ### 12.1 办公笔记本性能验收
 
@@ -394,7 +404,7 @@ packages/desktop/src/main/
 
 测试先用可重放的模拟句子流，分别以 1/5/10 句每秒持续输入并注入突发事件，叠加滚动、划选、批注和缩放；再用真实模型验证端到端体验。覆盖现有论文、20 页/100 页合成文档和含大图的夹具，记录冷启动/热缓存、p50/p95/最大值、全部进程内存及事件积压。至少连续操作 5 分钟；两个阅读模式都测。100 页文档重点检查随文档增长的内存与恢复行为，原 PDF 体积另外记录。
 
-调度和渲染必须有上限：优先可见块；渲染端按帧消费有界事件批次；离屏结果只更新状态，挂载时直接读取最终内容；批注保存和滚动不等待翻译任务结束。跟不上时减小后台解析/翻译并发，不能无限积压句子事件或丢弃已提交结果。
+调度和渲染必须有上限：翻译按文档顺序，渲染只处理挂载内容；渲染端按帧消费有界事件批次；离屏结果只更新状态，挂载时直接读取最终内容；批注保存和滚动不等待翻译任务结束。跟不上时减小后台解析/翻译并发，不能无限积压句子事件或丢弃已提交结果。
 
 ## 13. 与前端文档需要对齐的决策
 
@@ -406,4 +416,4 @@ packages/desktop/src/main/
 6. Main 的密钥注释应说明允许受控 Engine 使用；输入 key 与回读已保存 key 分开处理。
 7. 包模型名视为可配置 ID，当前源码默认值不能当成服务商确实支持该模型的证据。
 
-这些是下一步实现变更清单。当前修改限于设计文档，尚未实现这些协议、运行逻辑或性能优化。
+以上决策已进入当前实现。设计中的通用 capability/tool loop、完整页重构、跨文档缓存和词级对齐等仍是后续扩展；性能预算是否达标必须查看 [开发与验收记录](./development-status.md)，不能依据本文架构推断。

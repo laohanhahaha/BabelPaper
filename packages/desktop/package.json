@@ -6,6 +6,8 @@
   "main": "out/main/index.js",
   "scripts": {
     "dev": "node scripts/electron-vite.mjs dev",
+    "preweb": "node scripts/copy-pdfjs-assets.mjs",
+    "web": "node scripts/web-dev.mjs",
     "build": "electron-vite build",
     "preview": "node scripts/electron-vite.mjs preview",
     "typecheck": "tsc -p tsconfig.node.json && tsc -p tsconfig.web.json && tsc -p tsconfig.test.json",
@@ -13,10 +15,18 @@
     "postinstall": "node scripts/copy-pdfjs-assets.mjs",
     "predev": "node scripts/copy-pdfjs-assets.mjs",
     "prebuild": "node scripts/copy-pdfjs-assets.mjs",
-    "start": "node scripts/electron-vite.mjs preview"
+    "start": "node scripts/electron-vite.mjs preview",
+    "package:dir": "electron-builder --config electron-builder.cjs --win --x64 --dir --publish never",
+    "package:win": "electron-builder --config electron-builder.cjs --win --x64 --publish never",
+    "prepackage:dir": "node scripts/create-icon.mjs",
+    "prepackage:win": "node scripts/create-icon.mjs"
   },
   "dependencies": {
     "@babelpaper/core": "workspace:*",
+    "@babelpaper/engine": "workspace:*",
+    "@earendil-works/pi-ai": "1.1.0",
+    "@napi-rs/canvas": "1.0.10",
+    "electron-updater": "6.8.9",
     "pdfjs-dist": "6.4.299",
     "react": "19.3.0",
     "react-dom": "19.3.0",
@@ -28,6 +38,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "5.2.0",
     "electron": "44.7.0",
+    "electron-builder": "26.17.0",
     "electron-vite": "5.0.0",
     "typescript": "6.0.3",
     "vite": "7.3.7",

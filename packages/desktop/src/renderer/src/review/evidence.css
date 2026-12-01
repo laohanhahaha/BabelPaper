@@ -1,0 +1,13 @@
+.evidence-body { overflow: auto; color: #222; background: #fff; }
+.evidence-sheet { width: max-content; padding: 16px; background: #fff; }
+.evidence-sheet header { height: 36px; font-size: 14px; }
+.evidence-content { display: flex; align-items: flex-start; gap: 18px; }
+.evidence-page { flex: none; position: relative; }
+.evidence-page .page { margin: 0; box-shadow: none; background: #fff; }
+.evidence-page .reading-page { margin: 0; background: #fff; }
+.evidence-notes { width: 280px; flex: none; font-size: 13px; user-select: text; }
+.evidence-notes article { margin: 12px 0; padding: 10px; border: 1px solid #bdbdbd; border-left: 4px solid #d8b03d; overflow-wrap: anywhere; white-space: pre-wrap; }
+.evidence-notes article div { margin-top: 6px; color: #555; }
+.evidence-notes p { margin: 6px 0 0; }
+.evidence-number { position: absolute; left: 0; top: 0; color: #264e7d; background: #eaf2fb; font: 10px Arial; padding: 1px 2px; z-index: 8; pointer-events: none; }
+.evidence-page .tblock.region img { width: 100%; height: 100%; }

@@ -5,6 +5,7 @@
  */
 
 import { memo, useCallback, useRef, useState, type MouseEvent, type ReactElement } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   annotationSpanOn,
   type BBox,
@@ -54,7 +55,12 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
     s.selection?.side === 'source' && blocks.some((b) => b.id === s.selection!.nodeId) ? s.selection : null,
   );
   const annotations = useAnnotationStore((s) => s.annotations);
-  const translations = useDocumentStore((s) => s.translations);
+  // Only mapped highlights need translation updates. Background sentences
+  // otherwise rerendered every mounted source overlay in the document.
+  const mappedIds = new Set([hover?.nodeId, active?.nodeId,
+    ...annotations.filter((a) => a.side === 'target' && blocks.some((b) => b.id === a.nodeId)).map((a) => a.nodeId)]);
+  useDocumentStore(useShallow((s) => Object.fromEntries(
+    [...mappedIds].filter((id): id is string => !!id).map((id) => [id, s.translations[id]]))));
 
   const toPage = useCallback(
     (event: MouseEvent): [number, number] => {
@@ -64,7 +70,7 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
     [zoom, origin],
   );
 
-  const segmentsOf = (block: Block) => translations[block.id]?.segments ?? EMPTY_SEGMENTS;
+  const segmentsOf = (block: Block) => useDocumentStore.getState().translations[block.id]?.segments ?? EMPTY_SEGMENTS;
 
   const onMouseMove = (event: MouseEvent) => {
     if (dragRef.current) return; // handled by the window listener while dragging

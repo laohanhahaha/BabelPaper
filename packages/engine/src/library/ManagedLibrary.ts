@@ -1,0 +1,309 @@
+/**
+ * ManagedLibrary: self-contained, commercialization-ready document library.
+ *
+ * Physical layout:
+ *   <rootDir>/
+ *   ├── library.sqlite                  (workspace documents, sessions, messages, artifact metadata)
+ *   └── docs/
+ *       └── <docId>/                    (1 paper / chip manual = 1 self-contained project folder)
+ *           ├── source.pdf              (content-deduplicated managed copy; never breaks on external moves)
+ *           ├── project.babel           (blocks, on-demand translations, annotations, glossary)
+ *           └── artifacts/*.md          (human-readable Markdown files synced with SQLite)
+ */
+
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { AgentStore } from '../agent/AgentStore';
+import type { LibraryDocumentStats, LibraryStats } from '../agent/types';
+import { sha256 } from '../util';
+
+export interface ManagedLibraryOptions {
+  /** Legacy flat projects directory (`<docId>.babel` + `agent.sqlite`) to migrate non-destructively once. */
+  legacyProjectsDir?: string;
+  /** Optional fallback directories used once during migration to backfill missing `source.pdf` copies. */
+  fallbackPdfDirs?: string[];
+}
+
+function safeFileSize(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+function dirSizeBytes(dir: string): number {
+  if (!existsSync(dir)) return 0;
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) total += dirSizeBytes(full);
+    else total += safeFileSize(full);
+  }
+  return total;
+}
+
+export class ManagedLibrary {
+  readonly rootDir: string;
+  readonly docsDir: string;
+  readonly dbPath: string;
+  readonly store: AgentStore;
+
+  private constructor(rootDir: string, store: AgentStore) {
+    this.rootDir = rootDir;
+    this.docsDir = join(rootDir, 'docs');
+    this.dbPath = join(rootDir, 'library.sqlite');
+    this.store = store;
+  }
+
+  static open(rootDir: string, options: ManagedLibraryOptions = {}): ManagedLibrary {
+    const absRoot = resolve(rootDir);
+    const docsDir = join(absRoot, 'docs');
+    const dbPath = join(absRoot, 'library.sqlite');
+    mkdirSync(docsDir, { recursive: true });
+
+    // Non-destructive one-time migration from legacy flat `projects-real/` layout.
+    if (options.legacyProjectsDir && existsSync(options.legacyProjectsDir)) {
+      const legacyAgentDb = join(options.legacyProjectsDir, 'agent.sqlite');
+      if (!existsSync(dbPath) && existsSync(legacyAgentDb)) {
+        copyFileSync(legacyAgentDb, dbPath);
+        for (const suffix of ['-wal', '-shm']) {
+          if (existsSync(`${legacyAgentDb}${suffix}`)) copyFileSync(`${legacyAgentDb}${suffix}`, `${dbPath}${suffix}`);
+        }
+      }
+      for (const entry of readdirSync(options.legacyProjectsDir)) {
+        if (!entry.endsWith('.babel')) continue;
+        const docId = entry.slice(0, -'.babel'.length);
+        const targetDir = join(docsDir, docId);
+        const targetDb = join(targetDir, 'project.babel');
+        if (!existsSync(targetDb)) {
+          mkdirSync(targetDir, { recursive: true });
+          const src = join(options.legacyProjectsDir, entry);
+          copyFileSync(src, targetDb);
+          for (const suffix of ['-wal', '-shm']) {
+            if (existsSync(`${src}${suffix}`)) copyFileSync(`${src}${suffix}`, `${targetDb}${suffix}`);
+          }
+        }
+      }
+    }
+
+    const store = AgentStore.open(dbPath, {
+      artifactsDirForDoc: (docId) => join(docsDir, docId, 'artifacts'),
+      docDirForDoc: (docId) => join(docsDir, docId),
+    });
+    const library = new ManagedLibrary(absRoot, store);
+
+    // Backfill `source.pdf` for migrated workspace documents if a copy can be found.
+    if (options.fallbackPdfDirs?.length) {
+      for (const doc of store.listWorkspaceTree()) {
+        if (library.hasSourcePdf(doc.docId)) continue;
+        const safeName = basename(doc.fileName);
+        for (const dir of options.fallbackPdfDirs) {
+          const candidate = join(dir, safeName);
+          if (existsSync(candidate)) {
+            library.ensureSourcePdf(doc.docId, readFileSync(candidate));
+            break;
+          }
+        }
+      }
+    }
+
+    // Ensure every persisted artifact in SQLite has a readable `.md` file on disk.
+    store.syncArtifactsToDisk();
+    return library;
+  }
+
+  close(): void {
+    this.store.close();
+  }
+
+  docDir(docId: string): string {
+    return join(this.docsDir, docId);
+  }
+
+  sourcePdfPath(docId: string): string {
+    return join(this.docDir(docId), 'source.pdf');
+  }
+
+  projectDbPath(docId: string): string {
+    const dir = this.docDir(docId);
+    mkdirSync(dir, { recursive: true });
+    return join(dir, 'project.babel');
+  }
+
+  searchIndexPath(docId: string): string {
+    const dir = this.docDir(docId);
+    mkdirSync(dir, { recursive: true });
+    return join(dir, 'search.sqlite');
+  }
+
+  artifactsDir(docId: string): string {
+    return join(this.docDir(docId), 'artifacts');
+  }
+
+  attachmentsDir(docId: string): string {
+    const dir = join(this.docDir(docId), 'attachments');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  /** Persists a conversation-uploaded attachment inside `docs/<docId>/attachments/` and returns its relative path. */
+  saveAttachmentFile(docId: string, attachmentId: string, fileName: string, bytes: Uint8Array): string {
+    const dir = this.attachmentsDir(docId);
+    const safeName = basename(fileName).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 80) || 'file';
+    const storedName = `${attachmentId}-${safeName}`;
+    writeFileSync(join(dir, storedName), bytes);
+    return `attachments/${storedName}`;
+  }
+
+  /** Reads an attachment's raw bytes from `docs/<docId>/<relativePath>` safely (guards against path traversal). */
+  readAttachmentFile(docId: string, relativePath: string): Uint8Array | null {
+    const baseDir = resolve(this.docDir(docId));
+    const full = resolve(baseDir, relativePath);
+    if (!full.startsWith(baseDir) || !existsSync(full)) return null;
+    return new Uint8Array(readFileSync(full));
+  }
+
+  attachmentSearchIndexPath(docId: string, attachmentId: string): string {
+    const dir = this.attachmentsDir(docId);
+    return join(dir, `${attachmentId}.search.sqlite`);
+  }
+
+  hasSourcePdf(docId: string): boolean {
+    return existsSync(this.sourcePdfPath(docId));
+  }
+
+  /** Computes content-addressed docId and stores `docs/<docId>/source.pdf` with SHA-256 deduplication. */
+  importPdfBytes(data: Uint8Array): { docId: string; pdfPath: string; deduplicated: boolean } {
+    const docId = `doc-${sha256(data).slice(0, 24)}`;
+    const deduplicated = this.ensureSourcePdf(docId, data);
+    return { docId, pdfPath: this.sourcePdfPath(docId), deduplicated };
+  }
+
+  /** Ensures `docs/<docId>/source.pdf` exists; returns true when already present (deduplicated). */
+  ensureSourcePdf(docId: string, data: Uint8Array): boolean {
+    const dir = this.docDir(docId);
+    mkdirSync(dir, { recursive: true });
+    const pdfPath = this.sourcePdfPath(docId);
+    if (existsSync(pdfPath) && safeFileSize(pdfPath) === data.byteLength) return true;
+    writeFileSync(pdfPath, data);
+    return false;
+  }
+
+  readSourcePdf(docId: string): Uint8Array | null {
+    const pdfPath = this.sourcePdfPath(docId);
+    if (!existsSync(pdfPath)) return null;
+    return new Uint8Array(readFileSync(pdfPath));
+  }
+
+  /** Removes a document from workspace or completely purges its managed folder + SQLite records. */
+  removeDocument(docId: string, purgeFiles = false): void {
+    if (!purgeFiles) {
+      this.store.removeDocument(docId);
+      return;
+    }
+    this.store.purgeDocumentRecords(docId);
+    const dir = this.docDir(docId);
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  }
+
+  /** Builds a portable Markdown knowledge bundle (metadata + glossary + annotations + all Artifacts). */
+  buildMarkdownBundle(
+    docId: string,
+    extras?: {
+      glossary?: Array<{ source: string; target: string }>;
+      annotations?: Array<{ quote: string; note?: string; pageIndex?: number }>;
+    },
+  ): { fileName: string; markdown: string } | null {
+    const doc = this.store.getDocument(docId);
+    if (!doc) return null;
+    const artifacts = this.store.listArtifacts(docId);
+    const lines: string[] = [
+      `# ${doc.title}`,
+      '',
+      `- **文档 ID**：\`${doc.docId}\``,
+      `- **原始文件名**：\`${doc.fileName}\``,
+      `- **页数**：${doc.pageCount} 页`,
+      `- **导出时间**：${new Date().toISOString()}`,
+      `- **托管目录**：\`docs/${doc.docId}/\``,
+      '',
+    ];
+
+    const glossary = extras?.glossary ?? [];
+    if (glossary.length > 0) {
+      lines.push('## 术语表', '', '| 原文术语 | 固定译法 |', '|---|---|');
+      for (const g of glossary) {
+        lines.push(`| ${g.source.replace(/\|/g, '\\|')} | ${g.target.replace(/\|/g, '\\|')} |`);
+      }
+      lines.push('');
+    }
+
+    const annotations = extras?.annotations ?? [];
+    if (annotations.length > 0) {
+      lines.push('## 批注与高亮', '');
+      for (const a of annotations) {
+        const pageTag = a.pageIndex !== undefined ? ` [p.${a.pageIndex + 1}]` : '';
+        lines.push(`> ${a.quote.replace(/\s+/g, ' ').trim()}${pageTag}`);
+        if (a.note) lines.push('', a.note.trim());
+        lines.push('');
+      }
+    }
+
+    if (artifacts.length > 0) {
+      lines.push(`## Agent 产物（共 ${artifacts.length} 份）`, '');
+      for (const art of artifacts) {
+        const cites = art.citations.length > 0 ? ` · 引用页码：${art.citations.map((p) => `p.${p + 1}`).join(', ')}` : '';
+        lines.push(`### ${art.title}`, '', `*类型：${art.kind}${cites}*`, '', art.markdown.trim(), '', '---', '');
+      }
+    } else {
+      lines.push('## Agent 产物', '', '_尚未生成产物。_', '');
+    }
+
+    const safeSlug = doc.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').replace(/\s+/g, '-').slice(0, 48) || doc.docId;
+    return {
+      fileName: `${safeSlug}-knowledge-pack.md`,
+      markdown: lines.join('\n'),
+    };
+  }
+
+  /** Summarizes managed library path, document count, and real disk usage breakdown. */
+  getStats(): LibraryStats {
+    const docsList = this.store.listWorkspaceTree();
+    let pdfBytes = 0;
+    let dbBytes = safeFileSize(this.dbPath) + safeFileSize(`${this.dbPath}-wal`);
+    let totalBytes = dbBytes;
+    let artifactCount = 0;
+    const docs: LibraryDocumentStats[] = [];
+
+    for (const d of docsList) {
+      const dirPath = this.docDir(d.docId);
+      const pdf = safeFileSize(this.sourcePdfPath(d.docId));
+      const babelDb = safeFileSize(join(dirPath, 'project.babel')) + safeFileSize(join(dirPath, 'project.babel-wal'));
+      const arts = this.store.listArtifacts(d.docId).length;
+      const folderBytes = dirSizeBytes(dirPath);
+      pdfBytes += pdf;
+      dbBytes += babelDb;
+      artifactCount += arts;
+      totalBytes += folderBytes;
+      docs.push({
+        docId: d.docId,
+        dirPath,
+        hasSourcePdf: pdf > 0,
+        pdfBytes: pdf,
+        dbBytes: babelDb,
+        artifactCount: arts,
+        totalBytes: folderBytes,
+      });
+    }
+
+    return {
+      rootDir: this.rootDir,
+      documentCount: docsList.length,
+      artifactCount,
+      pdfBytes,
+      dbBytes,
+      totalBytes,
+      docs,
+    };
+  }
+}

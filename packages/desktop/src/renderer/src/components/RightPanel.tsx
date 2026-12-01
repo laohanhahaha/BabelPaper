@@ -1,43 +1,340 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   annotationSpanOn,
+  isTranslatable,
   segmentText,
   segmentsText,
   type Annotation,
   type AnnotationColor,
 } from '@babelpaper/core';
 import { annotationsToMarkdown, useAnnotationStore } from '../store/annotationStore';
+import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore, useEngine } from '../store/documentStore';
 import { useUiStore, type RightTab } from '../store/uiStore';
+import { useSettingsStore } from '../store/settingsStore';
+import { fetchDocStats, hasEngineApi, isWebDevServer, resetWebEngineCache, translateDocPages, type WebDocStats } from '../platform';
 import { goto } from '../controllers/navigation';
-import { IconCopy, IconDownload, IconRefresh, IconTrash } from './icons';
+import { useTranslationProgress } from './TitleBar';
+import { TranslateAllDialog } from './TranslateAllDialog';
+import { IconArtifact, IconCopy, IconDownload, IconPause, IconRefresh, IconSparkle, IconTrash } from './icons';
 
 const COLORS: AnnotationColor[] = ['yellow', 'green', 'blue', 'pink'];
 
 export function RightPanel() {
   const tab = useUiStore((s) => s.rightTab);
   const set = useUiStore((s) => s.set);
-  const count = useAnnotationStore((s) => s.annotations.length);
+  const annoCount = useAnnotationStore((s) => s.annotations.length);
+  const artifactCount = useAgentStore((s) => s.artifacts.length);
   const tabs: Array<[RightTab, string]> = [
-    ['annotations', `批注${count ? ` ${count}` : ''}`],
-    ['details', '翻译详情'],
-    ['references', '参考文献'],
+    ['overview', `概览${artifactCount ? ` · ${artifactCount}` : ''}`],
+    ['annotations', `批注${annoCount ? ` ${annoCount}` : ''}`],
+    ['glossary', '术语'],
+    ['details', '详情'],
   ];
   return (
     <aside className="right-panel">
       <div className="panel-tabs">
         {tabs.map(([key, label]) => (
-          <button key={key} className={tab === key ? 'on' : ''} onClick={() => set({ rightTab: key })}>
+          <button key={key} type="button" className={tab === key ? 'on' : ''} onClick={() => set({ rightTab: key })}>
             {label}
           </button>
         ))}
       </div>
       <div className="panel-body">
+        {tab === 'overview' && <InspectorOverview />}
         {tab === 'annotations' && <AnnotationList />}
-        {tab === 'details' && <Details />}
+        {tab === 'glossary' && <Glossary />}
+        {tab === 'details' && <><VisualReviewDetails /><Details /><References /></>}
         {tab === 'references' && <References />}
       </div>
     </aside>
+  );
+}
+
+// ------------------------------------------------ Antigravity-style Overview
+
+const ARTIFACT_KIND_TAG: Record<string, string> = {
+  summary: '摘要',
+  table: '表格',
+  glossary: '术语',
+  notes: '笔记',
+  analysis: '解析',
+};
+
+function InspectorOverview() {
+  const doc = useDocumentStore((s) => s.doc);
+  const pages = useDocumentStore((s) => s.pages);
+  const pageBlocks = useDocumentStore((s) => s.pageBlocks);
+  const outline = useDocumentStore((s) => s.outline);
+  const activity = useDocumentStore((s) => s.activity);
+  const usage = useDocumentStore((s) => s.usage);
+  const currentPage = useUiStore((s) => s.currentPage);
+  const settings = useSettingsStore((s) => s.settings);
+  const engine = useEngine();
+  const progress = useTranslationProgress();
+  const streaming = useAgentStore((s) => s.streaming);
+  const artifacts = useAgentStore((s) => s.artifacts);
+  const openArtifact = useAgentStore((s) => s.openArtifact);
+  const cancelAgent = useAgentStore((s) => s.cancelRun);
+  const [confirmAll, setConfirmAll] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionNote, setActionNote] = useState<string | null>(null);
+  const [docStats, setDocStats] = useState<WebDocStats | null>(null);
+
+  const docId = doc?.docId ?? null;
+  useEffect(() => {
+    if (!docId || !hasEngineApi) {
+      setDocStats(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      const next = await fetchDocStats(docId).catch(() => null);
+      if (cancelled) return;
+      if (next) {
+        setDocStats(next);
+        if (next.indexedPages < next.pageCount) {
+          timer = setTimeout(() => void poll(), 1200);
+        }
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [docId]);
+
+  if (!doc) return <p className="panel-empty">打开文档后可查看概览、后台任务与产物。</p>;
+
+  const analyzedPages = pageBlocks.filter((b) => b !== undefined).length;
+  const pct = progress.total > 0 ? Math.round((progress.committed / progress.total) * 100) : 0;
+
+  // Derive current chapter page range from TOC (capped to 10 pages per on-demand click).
+  const chapterRange = (() => {
+    if (outline.length === 0) return { label: `第 ${currentPage + 1} 页`, pages: [currentPage] };
+    let idx = 0;
+    for (let i = 0; i < outline.length; i++) {
+      if (outline[i]!.pageIndex <= currentPage) idx = i;
+      else break;
+    }
+    const start = outline[idx]!.pageIndex;
+    const nextEntry = outline.slice(idx + 1).find((e) => e.pageIndex > start);
+    const rawEnd = nextEntry ? nextEntry.pageIndex - 1 : pages.length - 1;
+    const end = Math.min(rawEnd, start + 9);
+    const list: number[] = [];
+    for (let p = start; p <= end; p++) list.push(p);
+    return {
+      label: start === end ? `第 ${start + 1} 页` : `第 ${start + 1}–${end + 1} 页`,
+      title: outline[idx]!.title,
+      pages: list,
+    };
+  })();
+
+  const triggerPages = async (targetPages: number[], label: string) => {
+    setBusy(true);
+    setActionNote(null);
+    try {
+      if (hasEngineApi) {
+        const res = await translateDocPages(doc.docId, targetPages);
+        setActionNote(
+          res.queued > 0
+            ? `已提交 ${label}（${res.queued} 段流式翻译中）`
+            : `${label} 已全部翻译完成`,
+        );
+      } else {
+        const ids = targetPages.flatMap((p) => (useDocumentStore.getState().pageBlocks[p] ?? []).map((b) => b.id));
+        if (ids.length > 0) await engine.requestTranslation(doc.docId, ids, 'visible');
+        setActionNote(`已提交 ${label}`);
+      }
+    } catch (err) {
+      setActionNote(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const togglePause = async (resume: boolean) => {
+    setBusy(true);
+    try {
+      if (resume) await engine.resume?.(doc.docId);
+      else await engine.cancel(doc.docId);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeRequests = activity?.requests.length ?? 0;
+  const queuedJobs = activity?.queued ?? 0;
+
+  return (
+    <div className="inspector-overview">
+      <section className="ov-section">
+        <div className="ov-title">Overview</div>
+        <div className="ov-card">
+          <div className="ov-metric-row">
+            <span>页数与解析</span>
+            <strong>{analyzedPages} / {pages.length} 页</strong>
+          </div>
+          {docStats && (
+            <div className="ov-metric-row">
+              <span>全文索引 (FTS5)</span>
+              <strong className={docStats.indexedPages >= docStats.pageCount ? 'ov-indexed-ok' : ''}>
+                {docStats.indexedPages >= docStats.pageCount
+                  ? `${docStats.indexedPages} / ${docStats.pageCount} 页`
+                  : `索引中 ${docStats.indexedPages} / ${docStats.pageCount}`}
+              </strong>
+            </div>
+          )}
+          <div className="ov-metric-row">
+            <span>已译段落</span>
+            <strong>{progress.committed} / {progress.total} ({pct}%)</strong>
+          </div>
+          <div className="ov-bar">
+            <span style={{ width: `${pct}%` }} />
+          </div>
+          <div className="ov-metric-row subtle">
+            <span>模型</span>
+            <span>{settings.model.translationModel}</span>
+          </div>
+          {(usage.inputTokens > 0 || usage.outputTokens > 0) && (
+            <div className="ov-metric-row subtle">
+              <span>累计用量</span>
+              <span>{Math.round((usage.inputTokens + usage.outputTokens) / 1000)}k tok</span>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="ov-section">
+        <div className="ov-title">按需翻译</div>
+        <div className="ov-actions">
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={() => void triggerPages([currentPage], `第 ${currentPage + 1} 页`)}
+          >
+            <IconSparkle size={13} /> 翻译当前页（p.{currentPage + 1}）
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            title={chapterRange.title ? `翻译章节：${chapterRange.title}` : '翻译当前章节'}
+            onClick={() => void triggerPages(chapterRange.pages, chapterRange.label)}
+          >
+            翻译本章（{chapterRange.label}）
+          </button>
+          <div className="ov-actions-row">
+            {activity?.paused && engine.resume ? (
+              <button type="button" className="btn" disabled={busy} onClick={() => void togglePause(true)}>
+                继续
+              </button>
+            ) : activeRequests > 0 || queuedJobs > 0 ? (
+              <button type="button" className="btn" disabled={busy} onClick={() => void togglePause(false)}>
+                <IconPause size={12} /> 暂停
+              </button>
+            ) : null}
+            <button type="button" className="btn" disabled={busy} onClick={() => setConfirmAll(true)}>
+              翻译全文
+            </button>
+            {isWebDevServer && (
+              <button
+                type="button"
+                className="btn ghost"
+                title="清空开发缓存并用最新解析代码重解析"
+                onClick={() => void resetWebEngineCache().then(() => location.reload())}
+              >
+                重解析
+              </button>
+            )}
+          </div>
+          {actionNote && <p className="ov-note">{actionNote}</p>}
+        </div>
+      </section>
+
+      <section className="ov-section">
+        <div className="ov-title">
+          <span>Background Tasks</span>
+          <span className="ov-badge">{(streaming ? 1 : 0) + activeRequests + (activity?.layout ? 1 : 0)}</span>
+        </div>
+        <div className="ov-tasks">
+          {streaming && (
+            <div className="ov-task running">
+              <span className="tool-dot running" />
+              <div className="ov-task-body">
+                <strong>Document Agent 运行中</strong>
+                <span>
+                  {streaming.toolTraces[streaming.toolTraces.length - 1]?.summary ?? '正在推理与检索…'}
+                </span>
+              </div>
+              <button type="button" className="link-btn" onClick={() => void cancelAgent()}>停止</button>
+            </div>
+          )}
+          {(activeRequests > 0 || (!activity?.paused && queuedJobs > 0)) && (
+            <div className="ov-task running">
+              <span className="tool-dot running" />
+              <div className="ov-task-body">
+                <strong>流式翻译队列</strong>
+                <span>{activeRequests} 个请求进行中 · 队列剩余 {queuedJobs}</span>
+              </div>
+            </div>
+          )}
+          {activity?.paused && activeRequests === 0 && queuedJobs > 0 && (
+            <div className="ov-task">
+              <span className="tool-dot" />
+              <div className="ov-task-body">
+                <strong>翻译队列已暂停</strong>
+                <span>剩余 {queuedJobs} 段等待继续</span>
+              </div>
+            </div>
+          )}
+          {activity?.layout && (
+            <div className="ov-task running">
+              <span className="tool-dot running" />
+              <div className="ov-task-body">
+                <strong>AI 版面优化</strong>
+                <span>第 {activity.layout.pageIndex + 1} 页</span>
+              </div>
+            </div>
+          )}
+          {!streaming && activeRequests === 0 && queuedJobs === 0 && !activity?.layout && (
+            <p className="ov-empty">空闲 · 打开文档不会自动消耗额度</p>
+          )}
+        </div>
+      </section>
+
+      <section className="ov-section">
+        <div className="ov-title">
+          <span>Artifacts</span>
+          <span className="ov-badge">{artifacts.length}</span>
+        </div>
+        {artifacts.length === 0 ? (
+          <p className="ov-empty">让 Agent 整理摘要、寄存器表或术语表时，产物会自动沉淀在这里。</p>
+        ) : (
+          <ul className="ov-artifacts">
+            {artifacts.map((art) => (
+              <li key={art.id}>
+                <button type="button" className="ov-artifact-btn" onClick={() => openArtifact(art.id)}>
+                  <IconArtifact size={14} className="ov-artifact-icon" />
+                  <div className="ov-artifact-info">
+                    <span className="ov-artifact-name">{art.title}</span>
+                    <span className="ov-artifact-meta">
+                      {ARTIFACT_KIND_TAG[art.kind] ?? art.kind}
+                      {art.citations.length > 0 ? ` · ${art.citations.length} 页引用` : ''}
+                    </span>
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {confirmAll && <TranslateAllDialog onClose={() => setConfirmAll(false)} />}
+    </div>
   );
 }
 
@@ -48,6 +345,7 @@ function AnnotationList() {
   const blocks = useDocumentStore((s) => s.blocks);
   const doc = useDocumentStore((s) => s.doc);
   const [query, setQuery] = useState('');
+  const saveError = useAnnotationStore((s) => s.saveError);
   const sorted = [...annotations]
     .filter((a) => !query || a.quote.includes(query) || a.note?.includes(query))
     .sort((a, b) => (blocks[a.nodeId]?.order ?? 0) - (blocks[b.nodeId]?.order ?? 0) || (a.span?.[0] ?? 0) - (b.span?.[0] ?? 0));
@@ -60,6 +358,7 @@ function AnnotationList() {
   if (annotations.length === 0) {
     return (
       <div className="panel-empty">
+        {saveError && <p role="alert" className="memory-error">{saveError}<button className="link-btn" onClick={() => useAnnotationStore.getState().retrySave()}>重试保存</button></p>}
         <p>还没有批注</p>
         <p className="muted small">在原文或译文中选中文字，用浮出的工具栏高亮、划线或写批注。两侧会同步显示。</p>
       </div>
@@ -67,6 +366,7 @@ function AnnotationList() {
   }
   return (
     <>
+      {saveError && <p role="alert" className="memory-error">{saveError}<button className="link-btn" onClick={() => useAnnotationStore.getState().retrySave()}>重试保存</button></p>}
       <div className="panel-toolbar">
         <input className="search" placeholder="搜索批注" value={query} onChange={(e) => setQuery(e.target.value)} />
         <button className="icon-btn" title="复制为 Markdown" onClick={exportMarkdown}>
@@ -154,6 +454,7 @@ function AnnotationItem({ annotation }: { annotation: Annotation }) {
           {annotation.note ? <p className="anno-note">{annotation.note}</p> : null}
           <span className="muted small">
             {annotation.side === 'source' ? '原文' : '译文'} · 第 {(block?.pageIndex ?? 0) + 1} 页
+            {annotation.reanchored ? ' · 已按原文句子重新定位' : ''}
           </span>
           <button className="link-btn" onClick={() => setEditing(annotation.id)}>
             {annotation.note ? '编辑' : '添加批注'}
@@ -166,13 +467,83 @@ function AnnotationItem({ annotation }: { annotation: Annotation }) {
 
 // ---------------------------------------------------------------- details
 
+function VisualReviewDetails() {
+  const pageIndex = useUiStore((s) => s.currentPage);
+  const mode = useUiStore((s) => s.layoutMode);
+  const docId = useDocumentStore((s) => s.doc?.docId);
+  const report = useDocumentStore((s) => s.visualReviews.find((r) => r.pageIndex === pageIndex && r.mode === mode));
+  const plan = useDocumentStore((s) => s.targetLayouts[`${pageIndex}:${mode}`]);
+  const enabled = useSettingsStore((s) => s.settings.model.visualReview ?? true);
+  const layoutEnabled = useSettingsStore((s) => s.settings.model.modelLayout);
+  const activity = useDocumentStore((s) => s.activity);
+  const engine = useEngine();
+  const [error, setError] = useState('');
+  const fullReady = useDocumentStore((s) => s.analyzed && Object.values(s.blocks).filter((b) => isTranslatable(b.kind)).every((b) => !!s.translations[b.id]?.activeRevisionId));
+  return <section className="visual-review-details"><h3>页面截图检查</h3>
+    {report ? <><p>{report.summary}</p><p className="muted small">{report.evidence.length} 张截图 · {report.changedNodes.length} 个块已修改
+      {plan?.layoutInputHash !== report.inputHash ? ' · 内容已变化，需重新检查' : ''}</p>
+      {report.unresolved.length > 0 && <ul>{report.unresolved.map((issue, i) => <li key={i}>{issue}</li>)}</ul>}</>
+      : <p className="muted small">全文译完后自动检查。批注、相邻页和局部放大可提供给模型。</p>}
+    <button className="btn" disabled={!docId || !fullReady || !enabled || !layoutEnabled || !!activity?.layout || !!activity?.paused || !engine.requestTargetLayout}
+      onClick={async () => { if (!docId) return; setError(''); try { await engine.requestTargetLayout?.(docId, pageIndex, mode, true); }
+        catch (e) { setError(String(e)); } }}>重新检查本页</button>
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}
+
+function Glossary() {
+  const entries = useDocumentStore((s) => s.glossary);
+  const docId = useDocumentStore((s) => s.doc?.docId);
+  const engine = useEngine();
+  const [source, setSource] = useState('');
+  const [target, setTarget] = useState('');
+  const [editing, setEditing] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  return <div className="glossary-panel">
+    <p className="muted small">术语用于新启动的翻译。已有译文可点击“重新翻译”应用新译法。</p>
+    {!engine.saveGlossaryEntry ? <p>术语编辑需要桌面引擎。</p> : <form onSubmit={async (e) => {
+      e.preventDefault();
+      if (!docId) return;
+      setSaving(true);
+      try {
+        await engine.saveGlossaryEntry!(docId, { id: editing ?? crypto.randomUUID(), source, target });
+        setSource(''); setTarget(''); setEditing(null); setError('');
+      } catch (failure) { setError(String(failure)); }
+      finally { setSaving(false); }
+    }}>
+      <label>原文术语<input required maxLength={200} value={source} onChange={(e) => setSource(e.target.value)} /></label>
+      <label>固定译法<input required maxLength={200} value={target} onChange={(e) => setTarget(e.target.value)} /></label>
+      <button className="btn primary" disabled={saving}>{editing ? '保存修改' : '添加术语'}</button>
+      {editing && <button type="button" className="link-btn" onClick={() => { setEditing(null); setSource(''); setTarget(''); }}>取消</button>}
+    </form>}
+    {error && <p role="alert" className="memory-error">{error}</p>}
+    <ul className="glossary-list">{entries.map((entry) => <li key={entry.id}>
+      <button className="glossary-term" onClick={() => { setEditing(entry.id); setSource(entry.source); setTarget(entry.target); }}>
+        <strong>{entry.source}</strong><span>{entry.target}</span>
+      </button>
+      <button className="icon-btn" aria-label={`删除术语 ${entry.source}`} onClick={async () => {
+        if (!docId) return;
+        try { await engine.deleteGlossaryEntry?.(docId, entry.id); setError(''); }
+        catch (failure) { setError(String(failure)); }
+      }}><IconTrash /></button>
+    </li>)}</ul>
+  </div>;
+}
+
 function Details() {
   const active = useUiStore((s) => s.active);
   const block = useDocumentStore((s) => (active ? s.blocks[active.nodeId] : undefined));
   const translation = useDocumentStore((s) => (active ? s.translations[active.nodeId] : undefined));
   const docId = useDocumentStore((s) => s.doc?.docId);
   const simulated = useDocumentStore((s) => s.engine?.simulated);
+  const mode = useUiStore((s) => s.layoutMode);
+  const plan = useDocumentStore((s) => block ? s.targetLayouts[`${block.pageIndex}:${mode}`] : undefined);
+  const layoutEnabled = useSettingsStore((s) => s.settings.model.modelLayout);
+  const pageReady = useDocumentStore((s) => !!block && !!s.pageBlocks[block.pageIndex]?.every((b) => !isTranslatable(b.kind) || s.translations[b.id]?.state === 'committed'));
+  const [planError, setPlanError] = useState('');
   const engine = useEngine();
+  useEffect(() => setPlanError(''), [block?.pageIndex, mode]);
 
   if (!active || !block) {
     return (
@@ -196,6 +567,19 @@ function Details() {
         <h3>译文</h3>
         <p className="details-target">{segment ? segmentText(segment) : '尚未翻译'}</p>
         {simulated && <p className="muted small">当前为模拟引擎，译文是占位文本。</p>}
+      </section>
+      <section>
+        <h3>本页排版</h3>
+        <p className="muted small">{plan ? `模型建议已应用 · ${plan.model}` : '使用本地排版'}</p>
+        {!layoutEnabled && <p className="muted small">可在设置中开启模型排版。</p>}
+        {layoutEnabled && !pageReady && <p className="muted small">本页翻译完成后可规划排版。</p>}
+        {planError && <p role="alert" className="memory-error">{planError}</p>}
+        {docId && engine.requestTargetLayout && <button className="btn" disabled={!layoutEnabled || !pageReady} onClick={async () => {
+          try { await engine.requestTargetLayout!(docId, block.pageIndex, mode, true); setPlanError(''); }
+          catch (failure) { setPlanError(String(failure)); }
+        }}>
+          重新规划本页
+        </button>}
       </section>
       {terms.length > 0 && (
         <section>

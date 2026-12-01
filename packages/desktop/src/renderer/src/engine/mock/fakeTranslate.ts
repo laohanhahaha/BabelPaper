@@ -9,6 +9,7 @@
  */
 
 import type { Block, Inline, NodeId, Segment, Span } from '@babelpaper/core';
+import { splitSentences } from '@babelpaper/engine/analysis';
 
 const FILLER =
   '本文提出了一种基于深度残差学习的方法通过引入恒等映射使得网络能够更容易地优化并在显著增加深度的同时获得更高的准确率实验结果表明该框架在多个视觉识别任务上均取得了领先的性能我们进一步分析了模型的训练动态与表示能力并讨论了其局限性';
@@ -70,24 +71,6 @@ function filler(length: number, rand: () => number): string {
     if (out.length < length - 4 && rand() < 0.18) out += '，';
   }
   return out.slice(0, length);
-}
-
-/** Splits source text into sentence ranges, ignoring dots in "Fig. 3", "e.g.", "et al." and decimals. */
-export function splitSentences(text: string): Span[] {
-  const spans: Span[] = [];
-  const boundary = /([.!?])(\s+)(?=[A-Z(\[“"])/g;
-  let start = 0;
-  let match: RegExpExecArray | null;
-  while ((match = boundary.exec(text))) {
-    const before = text.slice(Math.max(0, match.index - 6), match.index + 1);
-    if (/(Fig|Figs|Eq|Eqn|Sec|Tab|al|e\.g|i\.e|vs|cf|resp|approx|No)\.$/i.test(before)) continue;
-    if (/\b[A-Z]\.$/.test(before)) continue; // initials
-    const end = match.index + 1;
-    spans.push([start, end]);
-    start = end + match[2]!.length;
-  }
-  if (start < text.length) spans.push([start, text.length]);
-  return spans.filter(([s, e]) => text.slice(s, e).trim().length > 0);
 }
 
 const CITATION_RE = /\[(\d+(?:\s*[-–,]\s*\d+)*)\]/g;

@@ -15,6 +15,16 @@ export interface TextStyle {
 let probe: HTMLDivElement | null = null;
 const cache = new Map<string, number>();
 let fontEpoch = 0;
+let warmedEpoch = -1;
+
+/** Prepare both target font families before the first model job. The original
+ * page remains readable while the browser initializes its CJK font fallback. */
+export function warmTargetFonts(): void {
+  if (warmedEpoch === fontEpoch) return;
+  measureTextHeight('中文论文', { width: 100, fontSize: 12, lineHeight: 1.3, serif: true });
+  measureTextHeight('中文论文', { width: 100, fontSize: 16, lineHeight: 1.3, serif: false, bold: true });
+  warmedEpoch = fontEpoch;
+}
 
 /** Bumped when web fonts finish loading; layouts keyed on it recompute. */
 export function getFontEpoch(): number {
@@ -46,8 +56,12 @@ function getProbe(): HTMLDivElement {
 }
 
 /** Height in CSS px (= points at zoom 1) of `text` laid out with `style`. */
+function measurementKey(text: string, style: TextStyle): string {
+  return `${style.width.toFixed(1)}|${style.fontSize.toFixed(2)}|${style.lineHeight.toFixed(2)}|${style.bold ? 1 : 0}|${style.serif === false ? 0 : 1}|${text}`;
+}
+
 export function measureTextHeight(text: string, style: TextStyle): number {
-  const key = `${style.width.toFixed(1)}|${style.fontSize.toFixed(2)}|${style.lineHeight.toFixed(2)}|${style.bold ? 1 : 0}|${style.serif === false ? 0 : 1}|${text}`;
+  const key = measurementKey(text, style);
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
   const el = getProbe();

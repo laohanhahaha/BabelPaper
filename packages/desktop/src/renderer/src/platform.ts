@@ -8,8 +8,265 @@ import {
   type ApiKeyStatus,
   type AppSettings,
   type BabelApi,
+  type EngineApiInfo,
   type OpenedFile,
+  type ProviderId,
 } from '../../shared/ipc';
+import type { AgentAttachment, LibraryStats } from '@babelpaper/engine';
+
+/** True when running inside the local Vite web dev server (`pnpm web`) without Electron. */
+export const isWebDevServer =
+  typeof window !== 'undefined' && !window.babel && import.meta.env.VITE_WEB_MODE === '1';
+
+/** True whenever the local Node/SQLite Engine API is available (both Electron desktop and `pnpm web`). */
+export const hasEngineApi =
+  isWebDevServer || (typeof window !== 'undefined' && typeof window.babel?.getEngineApi === 'function');
+
+let cachedEngineApi: EngineApiInfo | null = null;
+let engineApiPromise: Promise<EngineApiInfo | null> | null = null;
+let restartBound = false;
+
+/** Initializes the localhost-only token-authenticated Engine API endpoint in Electron desktop mode. */
+export async function initEngineApi(): Promise<EngineApiInfo | null> {
+  if (isWebDevServer) return null;
+  if (typeof window === 'undefined' || !window.babel?.getEngineApi) return null;
+  if (!restartBound && window.babel.onEngineRestart) {
+    restartBound = true;
+    window.babel.onEngineRestart(() => {
+      cachedEngineApi = null;
+      engineApiPromise = null;
+      void initEngineApi();
+    });
+  }
+  if (cachedEngineApi) return cachedEngineApi;
+  engineApiPromise ??= window.babel
+    .getEngineApi()
+    .then((info) => {
+      cachedEngineApi = info;
+      if (!info) engineApiPromise = null;
+      return info;
+    })
+    .catch(() => {
+      engineApiPromise = null;
+      return null;
+    });
+  return engineApiPromise;
+}
+
+/** Resolves an Engine API URL (with `?token=...` when used by `<img src>`, `<a href>`, or pdf.js Range requests). */
+export function engineApiUrl(path: string, includeTokenInQuery = false): string {
+  if (isWebDevServer || !cachedEngineApi) return path;
+  const full = `${cachedEngineApi.baseUrl}${path}`;
+  if (!includeTokenInQuery) return full;
+  const sep = full.includes('?') ? '&' : '?';
+  return `${full}${sep}token=${encodeURIComponent(cachedEngineApi.token)}`;
+}
+
+/** Authenticated fetch against the local Engine API (works identically in Electron desktop and `pnpm web`). */
+export async function engineApiFetch(path: string, init?: RequestInit): Promise<Response> {
+  if (isWebDevServer) return fetch(path, init);
+  const info = cachedEngineApi ?? (await initEngineApi());
+  if (!info) throw new Error('本地文档引擎 API 尚未就绪');
+  const headers = new Headers(init?.headers);
+  headers.set('X-Babel-Token', info.token);
+  return fetch(`${info.baseUrl}${path}`, { ...init, headers });
+}
+
+export interface WebPaperEntry {
+  name: string;
+  size: number;
+  source?: 'upload' | 'sample';
+}
+
+export type WebSearchMode = 'auto' | 'exact' | 'symbol';
+
+export interface WebSearchMatch {
+  pageIndex: number;
+  heading?: string;
+  snippet: string;
+  matchCount: number;
+  score?: number;
+}
+
+export interface WebSearchResult {
+  query: string;
+  mode?: WebSearchMode;
+  scannedPages: number;
+  totalPages: number;
+  truncated: boolean;
+  ftsIndexed?: number;
+  matches: WebSearchMatch[];
+}
+
+export interface WebDocStats {
+  pageCount: number;
+  analyzedPages: number;
+  indexedPages: number;
+  cachedTextPages: number;
+  translatableBlocks: number;
+  translatedBlocks: number;
+  translatingBlocks: number;
+  queuedJobs: number;
+  paused: boolean;
+}
+
+export async function listWebPapers(): Promise<WebPaperEntry[]> {
+  if (!isWebDevServer) return [];
+  const res = await fetch('/api/web/papers');
+  if (!res.ok) return [];
+  const payload = (await res.json()) as { papers?: WebPaperEntry[] };
+  return payload.papers ?? [];
+}
+
+export async function uploadWebPaper(name: string, data: Uint8Array): Promise<void> {
+  if (!isWebDevServer) return;
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  await fetch(`/api/web/papers/upload?name=${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/pdf' },
+    body: copy.buffer,
+  }).catch(() => undefined);
+}
+
+export async function fetchWebPaper(name: string): Promise<OpenedFile> {
+  const url = `/api/web/papers/${encodeURIComponent(name)}`;
+  if (isWebDevServer) {
+    // Stream via HTTP 206 Range requests in pdf.js & open directly from disk in the Node engine (zero full-PDF RAM copy).
+    const head = await fetch(url, { method: 'HEAD' });
+    if (!head.ok) throw new Error(`无法加载文档：${name}`);
+    return { path: name, name, data: new Uint8Array(0), url };
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`无法加载文档：${name}`);
+  const buffer = await res.arrayBuffer();
+  return { path: name, name, data: new Uint8Array(buffer) };
+}
+
+/** Opens a managed document using HTTP 206 byte-range streaming for pdf.js and zero-upload disk open in Node. */
+export async function fetchManagedDocPdf(docId: string, fileName: string): Promise<OpenedFile> {
+  if (hasEngineApi) {
+    if (!isWebDevServer) await initEngineApi();
+    const apiPath = `/api/web/workspace/${encodeURIComponent(docId)}/pdf`;
+    const head = await engineApiFetch(apiPath, { method: 'HEAD' });
+    if (head.ok) {
+      return {
+        path: fileName,
+        name: fileName,
+        data: new Uint8Array(0),
+        url: engineApiUrl(apiPath, true),
+        managedDocId: docId,
+      };
+    }
+  }
+  return fetchWebPaper(fileName);
+}
+
+export async function fetchDocStats(docId: string): Promise<WebDocStats | null> {
+  if (!hasEngineApi) return null;
+  const res = await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/stats`);
+  if (!res.ok) return null;
+  return (await res.json()) as WebDocStats;
+}
+
+export async function fetchLibraryStats(): Promise<LibraryStats | null> {
+  if (!hasEngineApi) return null;
+  const res = await engineApiFetch('/api/web/library/stats');
+  if (!res.ok) return null;
+  return (await res.json()) as LibraryStats;
+}
+
+export function exportManagedDocUrl(docId: string): string {
+  return engineApiUrl(`/api/web/workspace/${encodeURIComponent(docId)}/export`, true);
+}
+
+export function attachmentFileUrl(attachmentId: string): string {
+  return engineApiUrl(`/api/web/agent/attachments/${encodeURIComponent(attachmentId)}/file`, true);
+}
+
+export async function listAgentAttachments(docId: string, sessionId?: string | null): Promise<AgentAttachment[]> {
+  if (!hasEngineApi || !docId) return [];
+  const params = new URLSearchParams({ docId });
+  if (sessionId) params.set('sessionId', sessionId);
+  const res = await engineApiFetch(`/api/web/agent/attachments?${params.toString()}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { attachments?: AgentAttachment[] };
+  return data.attachments ?? [];
+}
+
+export async function uploadAgentAttachment(
+  docId: string,
+  sessionId: string | null,
+  file: File,
+): Promise<AgentAttachment> {
+  const params = new URLSearchParams({ docId, name: file.name });
+  if (sessionId) params.set('sessionId', sessionId);
+  const bytes = await file.arrayBuffer();
+  const res = await engineApiFetch(`/api/web/agent/attachments?${params.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    body: bytes,
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(err || `上传附件失败（HTTP ${res.status}）`);
+  }
+  const data = (await res.json()) as { attachment: AgentAttachment };
+  return data.attachment;
+}
+
+export async function deleteAgentAttachment(attachmentId: string): Promise<void> {
+  if (!hasEngineApi) return;
+  await engineApiFetch(`/api/web/agent/attachments/${encodeURIComponent(attachmentId)}`, { method: 'DELETE' }).catch(() => undefined);
+}
+
+export async function resetWebEngineCache(): Promise<void> {
+  if (!isWebDevServer) return;
+  const res = await fetch('/api/web/reset-cache', { method: 'POST' });
+  if (!res.ok) throw new Error('清空开发缓存失败');
+}
+
+export async function prioritizeDocPage(docId: string, pageIndex: number): Promise<void> {
+  if (!hasEngineApi) return;
+  await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/prioritize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pageIndex }),
+  }).catch(() => undefined);
+}
+
+export async function translateDocPages(
+  docId: string,
+  pages: number[],
+): Promise<{ queued: number; alreadyTranslated: number; pageIndices: number[] }> {
+  if (!hasEngineApi) return { queued: 0, alreadyTranslated: 0, pageIndices: [] };
+  const res = await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/translate-pages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pages }),
+  });
+  if (!res.ok) throw new Error('触发页面翻译失败');
+  return (await res.json()) as { queued: number; alreadyTranslated: number; pageIndices: number[] };
+}
+
+export async function searchDocText(
+  docId: string,
+  query: string,
+  options: number | { mode?: WebSearchMode; limit?: number; startPage?: number; endPage?: number } = 25,
+): Promise<WebSearchResult> {
+  const opts = typeof options === 'number' ? { limit: options } : options;
+  if (!hasEngineApi) return { query, mode: opts.mode ?? 'auto', scannedPages: 0, totalPages: 0, truncated: false, matches: [] };
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(opts.limit ?? 30),
+    mode: opts.mode ?? 'auto',
+  });
+  if (opts.startPage !== undefined) params.set('startPage', String(opts.startPage));
+  if (opts.endPage !== undefined) params.set('endPage', String(opts.endPage));
+  const res = await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/search?${params.toString()}`);
+  if (!res.ok) throw new Error('全文搜索失败');
+  return (await res.json()) as WebSearchResult;
+}
 
 function pickFileInBrowser(): Promise<OpenedFile | null> {
   return new Promise((resolve) => {
@@ -26,6 +283,85 @@ function pickFileInBrowser(): Promise<OpenedFile | null> {
 }
 
 const noKey: ApiKeyStatus = { configured: false, hint: '', encryptionAvailable: false };
+
+const PAPER_ALIASES: Record<string, RegExp> = {
+  safmn: /Spatially-Adaptive_Feature_Modulation/i,
+  starnet: /Rewrite_the_Stars/i,
+  hdnet: /HDNet/i,
+};
+
+async function initialWebFile(): Promise<OpenedFile | null> {
+  if (!isWebDevServer || typeof location === 'undefined') return null;
+  const query = new URLSearchParams(location.search).get('paper')?.trim();
+  if (!query) return null;
+  const q = query.toLowerCase();
+  const aliasRe = PAPER_ALIASES[q];
+
+  // Prefer opening directly from the Managed Library (zero upload + HTTP 206 streaming).
+  const ws = await fetch('/api/web/workspace')
+    .then((r) => (r.ok ? (r.json() as Promise<{ projects?: Array<{ docId: string; fileName: string; title: string }> }>) : null))
+    .catch(() => null);
+  const managedList = ws?.projects ?? [];
+  const managedHit =
+    managedList.find((p) => p.fileName.toLowerCase() === q || p.docId === query) ??
+    managedList.find((p) => p.fileName.toLowerCase().includes(q) || p.title.toLowerCase().includes(q)) ??
+    (aliasRe ? managedList.find((p) => aliasRe.test(p.fileName) || aliasRe.test(p.title)) : undefined);
+  if (managedHit) {
+    return fetchManagedDocPdf(managedHit.docId, managedHit.fileName);
+  }
+
+  const papers = await listWebPapers();
+  const hit =
+    papers.find((p) => p.name.toLowerCase() === q) ??
+    papers.find((p) => p.name.toLowerCase().includes(q)) ??
+    (aliasRe ? papers.find((p) => aliasRe.test(p.name)) : undefined);
+  if (!hit) return null;
+  return fetchWebPaper(hit.name);
+}
+
+const webDevApi: BabelApi = {
+  platform: 'web',
+  openPdfDialog: pickFileInBrowser,
+  getInitialFile: initialWebFile,
+  getSettings: async () => {
+    const res = await fetch('/api/web/settings');
+    if (!res.ok) return DEFAULT_SETTINGS;
+    return (await res.json()) as AppSettings;
+  },
+  saveSettings: async (settings) => {
+    const res = await fetch('/api/web/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    });
+    if (!res.ok) throw new Error('保存浏览器开发设置失败');
+  },
+  getApiKeyStatus: async (provider: ProviderId) => {
+    const res = await fetch(`/api/web/apikey/${encodeURIComponent(provider)}`);
+    if (!res.ok) return noKey;
+    return (await res.json()) as ApiKeyStatus;
+  },
+  setApiKey: async (provider: ProviderId, key: string) => {
+    const res = await fetch(`/api/web/apikey/${encodeURIComponent(provider)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+    if (!res.ok) throw new Error('保存开发 API Key 失败');
+    return (await res.json()) as ApiKeyStatus;
+  },
+  clearApiKey: async (provider: ProviderId) => {
+    const res = await fetch(`/api/web/apikey/${encodeURIComponent(provider)}`, { method: 'DELETE' });
+    if (!res.ok) return noKey;
+    return (await res.json()) as ApiKeyStatus;
+  },
+  getUpdateStatus: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
+  checkForUpdates: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
+  downloadUpdate: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
+  installUpdate: async () => {},
+  onUpdateStatus: () => () => {},
+  getPathForFile: (file) => file.name,
+};
 
 const browserFallback: BabelApi = {
   platform: 'web',
@@ -45,12 +381,23 @@ const browserFallback: BabelApi = {
     throw new Error('浏览器预览模式无法安全保存 API Key，请使用桌面应用');
   },
   clearApiKey: async () => noKey,
+  getUpdateStatus: async () => ({ phase: 'disabled', currentVersion: '预览' }),
+  checkForUpdates: async () => ({ phase: 'disabled', currentVersion: '预览' }),
+  downloadUpdate: async () => ({ phase: 'disabled', currentVersion: '预览' }),
+  installUpdate: async () => {},
+  onUpdateStatus: () => () => {},
   getPathForFile: (file) => file.name,
 };
 
-export const babel: BabelApi = typeof window !== 'undefined' && window.babel ? window.babel : browserFallback;
+export const babel: BabelApi =
+  typeof window !== 'undefined' && window.babel
+    ? window.babel
+    : isWebDevServer
+      ? webDevApi
+      : browserFallback;
 
 export const isMac = babel.platform === 'darwin';
+export const isWeb = babel.platform === 'web';
 
 /** Reads a dropped file into the same shape the open dialog returns. */
 export async function readDroppedFile(file: File): Promise<OpenedFile> {

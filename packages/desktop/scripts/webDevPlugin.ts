@@ -1,0 +1,956 @@
+/**
+ * Vite dev-server middleware that runs the real `@babelpaper/engine`
+ * (`DocumentHarness` + SQLite + PDF v4 parser) inside Node for the browser
+ * development version (`pnpm web`).
+ *
+ * Localhost-only development aid: keeps dev settings and optional dev API keys
+ * under `scratch/web-dev-data/` (gitignored) and never sends plaintext keys to
+ * the browser.
+ */
+
+import { randomBytes } from 'node:crypto';
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { basename, join, resolve } from 'node:path';
+import type { Plugin, ViteDevServer } from 'vite';
+import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  PROTOCOL_VERSION,
+  normalizeContextWindowTokens,
+  normalizeModelExecutionLimits,
+  type CommandEnvelope,
+  type EngineMessage,
+} from '@babelpaper/core';
+import {
+  DocumentAgent,
+  DocumentHarness,
+  FakeModelDriver,
+  ManagedLibrary,
+  PiModelDriver,
+  ProjectStore,
+  pdfLoader,
+  summarizeAttachmentBytes,
+  type AgentRunRequest,
+  type EngineConfig,
+  type HarnessClient,
+  type ModelProfile,
+} from '@babelpaper/engine';
+import { DEFAULT_SETTINGS, type ApiKeyStatus, type AppSettings, type ProviderId } from '../src/shared/ipc';
+
+const PROVIDERS = new Set<ProviderId>(['anthropic', 'openai', 'gemini', 'openai-compatible', 'deepseek', 'stepfun']);
+
+function readJson<T>(path: string, fallback: T): T {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value, null, 2), 'utf8');
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolveBody, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
+    req.on('end', () => resolveBody(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+/** Serves a PDF file with true HTTP 206 Partial Content byte-range streaming (so 150MB+ manuals stream in 64KB chunks). */
+function servePdfWithRange(req: IncomingMessage, res: ServerResponse, filePath: string): void {
+  const size = statSync(filePath).size;
+  const rangeHeader = req.headers.range;
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': 'application/pdf',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  };
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { ...baseHeaders, 'Content-Length': String(size) });
+    res.end();
+    return;
+  }
+  if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+    const spec = rangeHeader.slice(6).split(',')[0]?.trim() ?? '';
+    const [rawStart, rawEnd] = spec.split('-');
+    let start = rawStart ? Number(rawStart) : NaN;
+    let end = rawEnd ? Number(rawEnd) : size - 1;
+    if (Number.isNaN(start) && rawEnd) {
+      const suffix = Number(rawEnd);
+      start = Math.max(0, size - suffix);
+      end = size - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) {
+      res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    end = Math.min(end, size - 1);
+    const chunkLen = end - start + 1;
+    const buf = Buffer.allocUnsafe(chunkLen);
+    const fd = openSync(filePath, 'r');
+    try {
+      let offset = 0;
+      while (offset < chunkLen) {
+        const read = readSync(fd, buf, offset, chunkLen - offset, start + offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      const slice = offset === chunkLen ? buf : buf.subarray(0, offset);
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${start + slice.byteLength - 1}/${size}`,
+        'Content-Length': String(slice.byteLength),
+      });
+      res.end(slice);
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+  res.writeHead(200, { ...baseHeaders, 'Content-Length': String(size) });
+  const stream = createReadStream(filePath);
+  req.on('close', () => stream.destroy());
+  stream.on('error', () => {
+    if (!res.writableEnded) res.end();
+  });
+  stream.pipe(res);
+}
+
+export function webDevPlugin(repoRoot: string): Plugin {
+  const dataDir = resolve(repoRoot, 'scratch/web-dev-data');
+  const uploadsDir = join(dataDir, 'uploads');
+  const papersDir = resolve(repoRoot, '参考论文');
+  const settingsPath = join(dataDir, 'settings.json');
+  const secretsPath = join(dataDir, 'dev-secrets.json');
+  const forceFake = process.env.BABEL_FAKE_MODEL === '1';
+
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(uploadsDir, { recursive: true });
+
+  const loadSettings = (): AppSettings => {
+    const stored = readJson<Partial<AppSettings>>(settingsPath, {});
+    const mergedModel = { ...DEFAULT_SETTINGS.model, ...stored.model };
+    mergedModel.executionLimits = normalizeModelExecutionLimits(mergedModel.executionLimits);
+    mergedModel.contextWindowTokens = normalizeContextWindowTokens(mergedModel.contextWindowTokens);
+    return { ...DEFAULT_SETTINGS, ...stored, model: mergedModel };
+  };
+
+  const loadSecrets = (): Partial<Record<ProviderId, string>> => readJson(secretsPath, {});
+
+  const apiKeyStatus = (provider: ProviderId): ApiKeyStatus => {
+    const key = loadSecrets()[provider];
+    return { configured: !!key, hint: key ? key.slice(-4) : '', encryptionAvailable: true };
+  };
+
+  const isSimulated = (): boolean => {
+    if (forceFake) return true;
+    const settings = loadSettings();
+    return !loadSecrets()[settings.model.provider];
+  };
+
+  const buildEngineConfig = (): EngineConfig => {
+    const { model } = loadSettings();
+    const apiKey = forceFake ? undefined : loadSecrets()[model.provider];
+    const profile: ModelProfile | null = apiKey
+      ? {
+          provider: model.provider,
+          model: model.translationModel.trim(),
+          baseUrl: model.baseUrl.trim(),
+          apiKey,
+          contextWindowTokens: model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+          executionLimits: model.executionLimits,
+        }
+      : null;
+    const layoutProfile: ModelProfile | null = apiKey
+      ? {
+          provider: model.provider,
+          model: model.layoutModel.trim(),
+          baseUrl: model.baseUrl.trim(),
+          apiKey,
+          contextWindowTokens: model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+          executionLimits: model.executionLimits,
+        }
+      : null;
+    return {
+      profile,
+      layoutProfile,
+      layoutEnabled: model.modelLayout ?? true,
+      sourceRepairEnabled: !!model.sourceLayoutRepair,
+      visualReviewEnabled: false,
+      concurrency: model.concurrency,
+    };
+  };
+
+  const fakeDriver = new FakeModelDriver({
+    charsPerSecond: Number(process.env.BABEL_FAKE_SPEED ?? 600),
+    latencyMs: Number(process.env.BABEL_FAKE_LATENCY_MS ?? 40),
+  });
+
+  let currentSimulated = isSimulated();
+  let harness: DocumentHarness | null = null;
+  let library: ManagedLibrary | null = null;
+  let agent: DocumentAgent | null = null;
+  const clients = new Map<string, { res: ServerResponse; client: HarnessClient; heartbeat: ReturnType<typeof setInterval> }>();
+
+  const legacyProjectsDirFor = (simulated: boolean) => join(dataDir, simulated ? 'projects-fake' : 'projects-real');
+  const libraryDirFor = (simulated: boolean) => join(dataDir, simulated ? 'library-fake' : 'library');
+
+  const ensureHarness = (): DocumentHarness => {
+    if (!harness) {
+      currentSimulated = isSimulated();
+      const libDir = libraryDirFor(currentSimulated);
+      library?.close();
+      library = ManagedLibrary.open(libDir, {
+        legacyProjectsDir: legacyProjectsDirFor(currentSimulated),
+        fallbackPdfDirs: [uploadsDir, papersDir],
+      });
+      const activeLib = library;
+      harness = new DocumentHarness({
+        projectsDir: activeLib.docsDir,
+        resolveProjectPath: (docId) => activeLib.projectDbPath(docId),
+        resolveSearchIndexPath: (docId) => activeLib.searchIndexPath(docId),
+        driverFactory: async (profile) => {
+          if (currentSimulated || !profile) return fakeDriver;
+          return PiModelDriver.create(profile);
+        },
+      });
+      harness.configure(buildEngineConfig());
+      agent = new DocumentAgent(harness, activeLib.store, { library: activeLib });
+    }
+    return harness;
+  };
+
+  const ensureAgent = (): { harness: DocumentHarness; library: ManagedLibrary; store: ManagedLibrary['store']; agent: DocumentAgent } => {
+    const h = ensureHarness();
+    return { harness: h, library: library!, store: library!.store, agent: agent! };
+  };
+
+  const notifyRestart = () => {
+    for (const entry of clients.values()) {
+      try {
+        entry.res.write(`event: restart\ndata: ${JSON.stringify({ simulated: currentSimulated })}\n\n`);
+      } catch {
+        // Closed client will be removed by its close listener.
+      }
+    }
+  };
+
+  const reconfigure = async () => {
+    const nextSimulated = isSimulated();
+    if (harness && nextSimulated !== currentSimulated) {
+      const old = harness;
+      harness = null;
+      agent = null;
+      await old.close().catch(() => undefined);
+      library?.close();
+      library = null;
+      ensureHarness();
+      notifyRestart();
+      return;
+    }
+    ensureHarness().configure(buildEngineConfig());
+  };
+
+  const listPapers = (): Array<{ name: string; size: number; source: 'upload' | 'sample' }> => {
+    const collect = (dir: string, source: 'upload' | 'sample') => {
+      if (!existsSync(dir)) return [];
+      return readdirSync(dir)
+        .filter((name) => name.toLowerCase().endsWith('.pdf'))
+        .map((name) => {
+          try {
+            return { name, size: statSync(join(dir, name)).size, source };
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is { name: string; size: number; source: 'upload' | 'sample' } => x !== null);
+    };
+    const uploads = collect(uploadsDir, 'upload').sort((a, b) => a.name.localeCompare(b.name));
+    const uploadNames = new Set(uploads.map((u) => u.name.toLowerCase()));
+    const samples = collect(papersDir, 'sample').filter((s) => !uploadNames.has(s.name.toLowerCase()));
+    const priority = (name: string) =>
+      /SAFMN|Spatially-Adaptive_Feature_Modulation/i.test(name) ? 0
+      : /HDNet/i.test(name) ? 1
+      : /Rewrite_the_Stars|StarNet/i.test(name) ? 2
+      : 3;
+    samples.sort((a, b) => priority(a.name) - priority(b.name) || a.name.localeCompare(b.name));
+    return [...uploads, ...samples];
+  };
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const path = url.pathname;
+    if (!path.startsWith('/api/web/')) return false;
+
+    try {
+      if (req.method === 'GET' && path === '/api/web/info') {
+        ensureHarness();
+        sendJson(res, 200, { simulated: currentSimulated, forceFake, papersDir, papersCount: listPapers().length });
+        return true;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/library/stats') {
+        const { library: lib } = ensureAgent();
+        sendJson(res, 200, lib.getStats());
+        return true;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/workspace') {
+        const { store } = ensureAgent();
+        sendJson(res, 200, { projects: store.listWorkspaceTree() });
+        return true;
+      }
+
+      if (path.startsWith('/api/web/workspace/')) {
+        const parts = path.slice('/api/web/workspace/'.length).split('/');
+        const docId = decodeURIComponent(parts[0] ?? '');
+        const sub = parts[1] ?? '';
+        const { harness: h, library: lib, store } = ensureAgent();
+
+        if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'pdf') {
+          let pdfPath = lib.sourcePdfPath(docId);
+          if (!existsSync(pdfPath)) {
+            const doc = store.getDocument(docId);
+            if (doc) {
+              const safeName = basename(doc.fileName);
+              for (const dir of [uploadsDir, papersDir]) {
+                const candidate = join(dir, safeName);
+                if (existsSync(candidate)) {
+                  lib.ensureSourcePdf(docId, readFileSync(candidate));
+                  break;
+                }
+              }
+            }
+          }
+          if (!existsSync(pdfPath)) {
+            sendJson(res, 404, { error: 'Managed PDF not found' });
+            return true;
+          }
+          servePdfWithRange(req, res, pdfPath);
+          return true;
+        }
+
+        if (req.method === 'GET' && sub === 'export') {
+          let glossary: Array<{ source: string; target: string }> = [];
+          let annotations: Array<{ quote: string; note?: string; pageIndex?: number }> = [];
+          const activeSession = h.getSession(docId);
+          if (activeSession) {
+            const snap = activeSession.snapshot();
+            glossary = snap.glossary.map((g) => ({ source: g.source, target: g.target }));
+            annotations = snap.annotations.map((a) => ({
+              quote: a.quote,
+              note: a.note,
+              pageIndex: activeSession.getBlock(a.nodeId)?.pageIndex,
+            }));
+          } else {
+            const dbFile = join(lib.docDir(docId), 'project.babel');
+            if (existsSync(dbFile)) {
+              try {
+                const ps = ProjectStore.open(dbFile);
+                try {
+                  glossary = ps.getGlossary().map((g) => ({ source: g.source, target: g.target }));
+                  const blocksById = new Map(ps.getBlocks().map((b) => [b.id, b]));
+                  annotations = ps.getAnnotations().map((a) => ({
+                    quote: a.quote,
+                    note: a.note,
+                    pageIndex: blocksById.get(a.nodeId)?.pageIndex,
+                  }));
+                } finally {
+                  ps.close();
+                }
+              } catch {
+                // Ignore if busy; still export artifacts cleanly.
+              }
+            }
+          }
+          const bundle = lib.buildMarkdownBundle(docId, { glossary, annotations });
+          if (!bundle) {
+            sendJson(res, 404, { error: 'Document not found in managed library' });
+            return true;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(bundle.fileName)}`,
+            'Cache-Control': 'no-store',
+          });
+          res.end(bundle.markdown);
+          return true;
+        }
+
+        if (req.method === 'PATCH' && !sub) {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { title?: string };
+          if (body.title?.trim()) store.renameDocument(docId, body.title.trim());
+          sendJson(res, 200, { projects: store.listWorkspaceTree() });
+          return true;
+        }
+
+        if (req.method === 'DELETE' && !sub) {
+          const purge = url.searchParams.get('purge') === '1';
+          if (purge && h.getSession(docId)) {
+            await h.dispatch(
+              { protocolVersion: PROTOCOL_VERSION, requestId: `purge-${Date.now()}`, command: { type: 'closeDocument', docId } },
+              { send() {} },
+            );
+          }
+          lib.removeDocument(docId, purge);
+          sendJson(res, 200, { projects: store.listWorkspaceTree(), purged: purge });
+          return true;
+        }
+      }
+
+      if (req.method === 'GET' && path === '/api/web/papers') {
+        sendJson(res, 200, { papers: listPapers() });
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/papers/upload') {
+        const rawName = url.searchParams.get('name') ?? `document-${Date.now()}.pdf`;
+        const safeName = basename(rawName).replace(/[<>:"/\\|?*]/g, '_');
+        const finalName = safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`;
+        const bytes = await readBody(req);
+        if (bytes.byteLength === 0) {
+          sendJson(res, 400, { error: 'Empty PDF upload' });
+          return true;
+        }
+        writeFileSync(join(uploadsDir, finalName), bytes);
+        sendJson(res, 200, { ok: true, name: finalName, size: bytes.byteLength });
+        return true;
+      }
+
+      if ((req.method === 'GET' || req.method === 'HEAD') && path.startsWith('/api/web/papers/')) {
+        const rawName = decodeURIComponent(path.slice('/api/web/papers/'.length));
+        const safeName = basename(rawName);
+        const uploadPath = resolve(uploadsDir, safeName);
+        const samplePath = resolve(papersDir, safeName);
+        const full =
+          uploadPath.startsWith(uploadsDir) && existsSync(uploadPath)
+            ? uploadPath
+            : samplePath.startsWith(papersDir) && existsSync(samplePath)
+              ? samplePath
+              : null;
+        if (!full) {
+          sendJson(res, 404, { error: 'PDF not found' });
+          return true;
+        }
+        servePdfWithRange(req, res, full);
+        return true;
+      }
+
+      // -------------------------------------------- long-doc on-demand APIs
+
+      if (path.startsWith('/api/web/doc/')) {
+        const rest = path.slice('/api/web/doc/'.length).split('/');
+        const docId = decodeURIComponent(rest[0] ?? '');
+        const action = rest[1] ?? '';
+        const session = ensureHarness().getSession(docId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Document session not open' });
+          return true;
+        }
+        if (req.method === 'POST' && action === 'prioritize') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { pageIndex?: number };
+          const pageIndex = Math.trunc(Number(body.pageIndex ?? 0));
+          session.prioritizePage(pageIndex);
+          sendJson(res, 200, { ok: true, pageIndex });
+          return true;
+        }
+        if (req.method === 'POST' && action === 'translate-pages') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { pages?: number[] };
+          const pages = Array.isArray(body.pages) ? body.pages.map((n) => Math.trunc(Number(n))) : [];
+          const result = await session.translatePages(pages, 'visible');
+          sendJson(res, 200, result);
+          return true;
+        }
+        if (req.method === 'GET' && action === 'search') {
+          const q = url.searchParams.get('q') ?? '';
+          const modeParam = url.searchParams.get('mode');
+          const mode = modeParam === 'exact' || modeParam === 'symbol' ? modeParam : 'auto';
+          const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') ?? 25)));
+          const startPage = url.searchParams.has('startPage') ? Math.max(0, Number(url.searchParams.get('startPage'))) : undefined;
+          const endPage = url.searchParams.has('endPage') ? Math.max(0, Number(url.searchParams.get('endPage'))) : undefined;
+          const result = await session.searchDocument(q, { mode, maxResults: limit, startPage, endPage });
+          sendJson(res, 200, result);
+          return true;
+        }
+        if (req.method === 'GET' && action === 'stats') {
+          sendJson(res, 200, session.getStats());
+          return true;
+        }
+      }
+
+      // ------------------------------------------------ Document Agent APIs
+
+      if (path === '/api/web/agent/sessions') {
+        const { store } = ensureAgent();
+        if (req.method === 'GET') {
+          const docId = url.searchParams.get('docId') ?? '';
+          sendJson(res, 200, { sessions: docId ? store.listSessions(docId) : [] });
+          return true;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { docId?: string; title?: string };
+          if (!body.docId) {
+            sendJson(res, 400, { error: 'docId required' });
+            return true;
+          }
+          const session = store.createSession(body.docId, body.title?.trim() || '新对话');
+          sendJson(res, 200, { session });
+          return true;
+        }
+      }
+
+      if (path.startsWith('/api/web/agent/sessions/')) {
+        const { store, agent: docAgent } = ensureAgent();
+        const parts = path.slice('/api/web/agent/sessions/'.length).split('/');
+        const sessionId = decodeURIComponent(parts[0] ?? '');
+        const sub = parts[1] ?? '';
+
+        if (req.method === 'DELETE' && !sub) {
+          store.deleteSession(sessionId);
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+        if (req.method === 'GET' && sub === 'messages') {
+          sendJson(res, 200, { messages: store.listMessages(sessionId) });
+          return true;
+        }
+        if (req.method === 'POST' && sub === 'run') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as Omit<AgentRunRequest, 'sessionId'>;
+          if (!body.docId || !body.prompt?.trim()) {
+            sendJson(res, 400, { error: 'docId and prompt required' });
+            return true;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+          });
+          let activeRunId: string | null = null;
+          req.on('close', () => {
+            if (activeRunId && !res.writableEnded) docAgent.cancelRun(activeRunId);
+          });
+          try {
+            await docAgent.run(
+              {
+                sessionId,
+                docId: body.docId,
+                prompt: body.prompt.trim(),
+                currentPage: body.currentPage,
+                selection: body.selection,
+                attachmentIds: body.attachmentIds,
+                reasoningEffort: body.reasoningEffort,
+              },
+              (event) => {
+                if (event.type === 'run_start') activeRunId = event.runId;
+                if (!res.writableEnded) res.write(`data: ${JSON.stringify(event)}\n\n`);
+              },
+            );
+          } catch {
+            // `run_error` was already emitted to the SSE stream by DocumentAgent.
+          } finally {
+            if (!res.writableEnded) res.end();
+          }
+          return true;
+        }
+      }
+
+      if (req.method === 'POST' && path.startsWith('/api/web/agent/runs/') && path.endsWith('/cancel')) {
+        const runId = decodeURIComponent(path.slice('/api/web/agent/runs/'.length, -'/cancel'.length));
+        const { agent: docAgent } = ensureAgent();
+        sendJson(res, 200, { cancelled: docAgent.cancelRun(runId) });
+        return true;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/agent/artifacts') {
+        const docId = url.searchParams.get('docId') ?? '';
+        const { store } = ensureAgent();
+        sendJson(res, 200, { artifacts: docId ? store.listArtifacts(docId) : [] });
+        return true;
+      }
+
+      if (req.method === 'DELETE' && path.startsWith('/api/web/agent/artifacts/')) {
+        const artifactId = decodeURIComponent(path.slice('/api/web/agent/artifacts/'.length));
+        const { store } = ensureAgent();
+        store.deleteArtifact(artifactId);
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      if (path === '/api/web/agent/attachments') {
+        const { library: lib, store } = ensureAgent();
+        if (req.method === 'GET') {
+          const docId = url.searchParams.get('docId') ?? '';
+          const sessionId = url.searchParams.get('sessionId') ?? undefined;
+          sendJson(res, 200, { attachments: docId ? store.listAttachments(docId, sessionId) : [] });
+          return true;
+        }
+        if (req.method === 'POST') {
+          const docId = url.searchParams.get('docId') ?? '';
+          const sessionId = url.searchParams.get('sessionId') || null;
+          const fileName = basename(url.searchParams.get('name') ?? `upload-${Date.now()}.bin`);
+          const mimeType = String(req.headers['content-type'] ?? 'application/octet-stream');
+          if (!docId) {
+            sendJson(res, 400, { error: 'docId required' });
+            return true;
+          }
+          const raw = await readBody(req);
+          if (raw.byteLength === 0) {
+            sendJson(res, 400, { error: '上传文件为空' });
+            return true;
+          }
+          const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+          let pdfPageCount: number | undefined;
+          if (fileName.toLowerCase().endsWith('.pdf') || mimeType.includes('application/pdf')) {
+            try {
+              const opened = await pdfLoader.load(bytes, fileName);
+              pdfPageCount = opened.pages.length;
+              await opened.close();
+            } catch {
+              // Keep upload resilient even if PDF metadata fails to probe.
+            }
+          }
+          const analyzed = summarizeAttachmentBytes(fileName, mimeType, bytes, { pdfPageCount });
+          const attId = `att-${randomBytes(8).toString('hex')}`;
+          const filePath = lib.saveAttachmentFile(docId, attId, fileName, bytes);
+          const attachment = store.saveAttachment({
+            id: attId,
+            docId,
+            sessionId,
+            fileName,
+            mimeType: analyzed.mimeType,
+            kind: analyzed.kind,
+            sizeBytes: bytes.byteLength,
+            filePath,
+            summary: analyzed.summary,
+          });
+          sendJson(res, 200, { attachment });
+          return true;
+        }
+      }
+
+      if (path.startsWith('/api/web/agent/attachments/')) {
+        const rest = path.slice('/api/web/agent/attachments/'.length).split('/');
+        const attachmentId = decodeURIComponent(rest[0] ?? '');
+        const sub = rest[1] ?? '';
+        const { library: lib, store } = ensureAgent();
+        if (req.method === 'GET' && sub === 'file') {
+          const att = store.getAttachment(attachmentId);
+          if (!att) {
+            sendJson(res, 404, { error: 'Attachment not found' });
+            return true;
+          }
+          const bytes = lib.readAttachmentFile(att.docId, att.filePath);
+          if (!bytes) {
+            sendJson(res, 404, { error: 'Attachment file missing on disk' });
+            return true;
+          }
+          res.writeHead(200, {
+            'Content-Type': att.mimeType || 'application/octet-stream',
+            'Content-Length': String(bytes.byteLength),
+            'Cache-Control': 'private, max-age=300',
+          });
+          res.end(Buffer.from(bytes));
+          return true;
+        }
+        if (req.method === 'DELETE' && !sub) {
+          store.deleteAttachment(attachmentId);
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+      }
+
+      if (req.method === 'GET' && path === '/api/web/settings') {
+        sendJson(res, 200, loadSettings());
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/settings') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as AppSettings;
+        writeJson(settingsPath, body);
+        await reconfigure();
+        sendJson(res, 200, { ok: true, simulated: currentSimulated });
+        return true;
+      }
+
+      if (path.startsWith('/api/web/apikey/')) {
+        const provider = decodeURIComponent(path.slice('/api/web/apikey/'.length)) as ProviderId;
+        if (!PROVIDERS.has(provider)) {
+          sendJson(res, 400, { error: 'Unknown provider' });
+          return true;
+        }
+        if (req.method === 'GET') {
+          sendJson(res, 200, apiKeyStatus(provider));
+          return true;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { key?: string };
+          const key = body.key?.trim();
+          if (!key) {
+            sendJson(res, 400, { error: 'Empty key' });
+            return true;
+          }
+          const secrets = loadSecrets();
+          secrets[provider] = key;
+          writeJson(secretsPath, secrets);
+          await reconfigure();
+          sendJson(res, 200, apiKeyStatus(provider));
+          return true;
+        }
+        if (req.method === 'DELETE') {
+          const secrets = loadSecrets();
+          delete secrets[provider];
+          writeJson(secretsPath, secrets);
+          await reconfigure();
+          sendJson(res, 200, apiKeyStatus(provider));
+          return true;
+        }
+      }
+
+      if (req.method === 'POST' && path === '/api/web/reset-cache') {
+        if (harness) {
+          const old = harness;
+          harness = null;
+          agent = null;
+          await old.close().catch(() => undefined);
+          library?.close();
+          library = null;
+        }
+        // Only reset parsed `.babel` caches inside the managed library; keep managed PDFs, sessions, and Artifacts intact!
+        const docsRoot = join(libraryDirFor(currentSimulated), 'docs');
+        if (existsSync(docsRoot)) {
+          for (const d of readdirSync(docsRoot)) {
+            for (const suffix of ['', '-wal', '-shm']) {
+              rmSync(join(docsRoot, d, `project.babel${suffix}`), { force: true });
+            }
+          }
+        }
+        ensureHarness();
+        notifyRestart();
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/engine/events') {
+        const clientId = url.searchParams.get('clientId');
+        if (!clientId) {
+          sendJson(res, 400, { error: 'clientId required' });
+          return true;
+        }
+        const h = ensureHarness();
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        });
+        const client: HarnessClient = {
+          send: (message: EngineMessage) => {
+            if (res.writableEnded) return;
+            res.write(`data: ${JSON.stringify(message)}\n\n`);
+          },
+        };
+        const heartbeat = setInterval(() => {
+          if (!res.writableEnded) res.write(': ping\n\n');
+        }, 25_000);
+        const existing = clients.get(clientId);
+        if (existing) {
+          clearInterval(existing.heartbeat);
+          h.disconnect(existing.client);
+          existing.res.end();
+        }
+        clients.set(clientId, { res, client, heartbeat });
+        res.write(`event: ready\ndata: ${JSON.stringify({ simulated: currentSimulated })}\n\n`);
+        req.on('close', () => {
+          clearInterval(heartbeat);
+          const current = clients.get(clientId);
+          if (current?.res === res) {
+            clients.delete(clientId);
+            harness?.disconnect(client);
+          }
+        });
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/engine/open-managed') {
+        const clientId = url.searchParams.get('clientId') ?? '';
+        const requestId = url.searchParams.get('requestId') ?? 'open-managed';
+        const docId = url.searchParams.get('docId') ?? '';
+        const entry = clients.get(clientId);
+        if (!entry) {
+          sendJson(res, 409, { error: 'Engine event stream not connected' });
+          return true;
+        }
+        const { library: lib, store } = ensureAgent();
+        const doc = store.getDocument(docId);
+        let bytes = lib.readSourcePdf(docId);
+        if (doc && !bytes) {
+          const safeName = basename(doc.fileName);
+          for (const dir of [uploadsDir, papersDir]) {
+            const candidate = join(dir, safeName);
+            if (existsSync(candidate)) {
+              const diskBytes = readFileSync(candidate);
+              lib.ensureSourcePdf(docId, diskBytes);
+              bytes = diskBytes;
+              break;
+            }
+          }
+        }
+        if (!doc || !bytes) {
+          sendJson(res, 404, { error: 'Managed document not found on disk' });
+          return true;
+        }
+        const envelope: CommandEnvelope = {
+          protocolVersion: PROTOCOL_VERSION,
+          requestId,
+          command: { type: 'openDocument', name: doc.fileName, data: bytes },
+        };
+        const result = await ensureHarness().dispatch(envelope, entry.client);
+        if (result.ok && result.value?.type === 'opened') {
+          store.upsertDocument({
+            docId: result.value.doc.docId,
+            fileName: doc.fileName,
+            title: doc.title,
+            source: doc.source,
+            pageCount: result.value.doc.pageCount,
+            sizeBytes: bytes.byteLength,
+          });
+        }
+        sendJson(res, 200, { kind: 'result', result } satisfies EngineMessage);
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/engine/open-paper') {
+        const clientId = url.searchParams.get('clientId') ?? '';
+        const requestId = url.searchParams.get('requestId') ?? 'open-paper';
+        const rawName = url.searchParams.get('name') ?? '';
+        const entry = clients.get(clientId);
+        if (!entry) {
+          sendJson(res, 409, { error: 'Engine event stream not connected' });
+          return true;
+        }
+        const safeName = basename(rawName);
+        const uploadPath = resolve(uploadsDir, safeName);
+        const samplePath = resolve(papersDir, safeName);
+        const full =
+          uploadPath.startsWith(uploadsDir) && existsSync(uploadPath)
+            ? uploadPath
+            : samplePath.startsWith(papersDir) && existsSync(samplePath)
+              ? samplePath
+              : null;
+        if (!full) {
+          sendJson(res, 404, { error: `PDF not found: ${safeName}` });
+          return true;
+        }
+        const bytes = readFileSync(full);
+        const envelope: CommandEnvelope = {
+          protocolVersion: PROTOCOL_VERSION,
+          requestId,
+          command: { type: 'openDocument', name: safeName, data: bytes },
+        };
+        const result = await ensureHarness().dispatch(envelope, entry.client);
+        if (result.ok && result.value?.type === 'opened') {
+          const { library: lib, store } = ensureAgent();
+          lib.ensureSourcePdf(result.value.doc.docId, bytes);
+          const source = uploadPath === full ? 'upload' : 'sample';
+          store.upsertDocument({
+            docId: result.value.doc.docId,
+            fileName: safeName,
+            title: result.value.doc.title || safeName.replace(/\.pdf$/i, ''),
+            source,
+            pageCount: result.value.doc.pageCount,
+            sizeBytes: bytes.byteLength,
+          });
+        }
+        sendJson(res, 200, { kind: 'result', result } satisfies EngineMessage);
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/engine/open') {
+        const clientId = url.searchParams.get('clientId') ?? '';
+        const requestId = url.searchParams.get('requestId') ?? 'open';
+        const name = url.searchParams.get('name') ?? 'document.pdf';
+        const entry = clients.get(clientId);
+        if (!entry) {
+          sendJson(res, 409, { error: 'Engine event stream not connected' });
+          return true;
+        }
+        const bytes = await readBody(req);
+        const envelope: CommandEnvelope = {
+          protocolVersion: PROTOCOL_VERSION,
+          requestId,
+          command: { type: 'openDocument', name, data: new Uint8Array(bytes) },
+        };
+        const result = await ensureHarness().dispatch(envelope, entry.client);
+        if (result.ok && result.value?.type === 'opened') {
+          const opened = result.value.doc;
+          const safeName = basename(name);
+          const { library: lib, store } = ensureAgent();
+          lib.ensureSourcePdf(opened.docId, new Uint8Array(bytes));
+          const isSample = existsSync(join(papersDir, safeName)) && !existsSync(join(uploadsDir, safeName));
+          store.upsertDocument({
+            docId: opened.docId,
+            fileName: safeName,
+            title: opened.title,
+            source: isSample ? 'sample' : 'upload',
+            pageCount: opened.pageCount,
+            sizeBytes: bytes.byteLength,
+          });
+        }
+        sendJson(res, 200, { kind: 'result', result } satisfies EngineMessage);
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/engine/command') {
+        const clientId = url.searchParams.get('clientId') ?? '';
+        const entry = clients.get(clientId);
+        if (!entry) {
+          sendJson(res, 409, { error: 'Engine event stream not connected' });
+          return true;
+        }
+        const envelope = JSON.parse((await readBody(req)).toString('utf8')) as CommandEnvelope;
+        const result = await ensureHarness().dispatch(envelope, entry.client);
+        sendJson(res, 200, { kind: 'result', result } satisfies EngineMessage);
+        return true;
+      }
+
+      sendJson(res, 404, { error: 'Unknown web API endpoint' });
+      return true;
+    } catch (error) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+      return true;
+    }
+  };
+
+  return {
+    name: 'babelpaper-web-dev-engine',
+    configureServer(server: ViteDevServer) {
+      server.middlewares.use((req, res, next) => {
+        void handleRequest(req, res).then((handled) => {
+          if (!handled) next();
+        });
+      });
+      server.httpServer?.once('close', () => {
+        for (const entry of clients.values()) {
+          clearInterval(entry.heartbeat);
+          entry.res.end();
+        }
+        clients.clear();
+        agent = null;
+        void harness?.close().catch(() => undefined).finally(() => {
+          library?.close();
+          library = null;
+        });
+      });
+    },
+  };
+}

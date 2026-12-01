@@ -1,78 +1,687 @@
-import { memo, useState } from 'react';
-import { useDocumentStore } from '../store/documentStore';
-import { useUiStore } from '../store/uiStore';
-import { goto } from '../controllers/navigation';
-import { PdfRegion } from './PdfRegion';
-import { IconGrid, IconList } from './icons';
+/**
+ * Antigravity-style Left Workspace Rail:
+ * - "Documents" tab mirrors Antigravity's Projects -> Conversations tree:
+ *   each paper or chip manual is a Project folder containing its own sessions
+ *   with relative timestamps (6m, 5h, 2d), hover [···] / [+] actions, and
+ *   seamless cross-document session switching.
+ * - Full-document instant search (works across 1000+ page chip manuals)
+ * - Outline tab: Native PDF bookmark tree + analyzed headings
+ * - Pages tab: Virtualized thumbnail list
+ * - Pinned bottom Settings + Light/Dark theme switcher
+ */
 
-const THUMB_WIDTH = 150;
+import { memo, useEffect, useRef, useState } from 'react';
+import type { WorkspaceDocument } from '@babelpaper/engine';
+import { useDocumentStore } from '../store/documentStore';
+import { useAgentStore } from '../store/agentStore';
+import { useSettingsStore } from '../store/settingsStore';
+import { useUiStore, type LeftTab } from '../store/uiStore';
+import { openFile, openPdf } from '../actions';
+import { exportManagedDocUrl, fetchManagedDocPdf, fetchWebPaper, hasEngineApi, isWebDevServer } from '../platform';
+import { goto, gotoPage } from '../controllers/navigation';
+import { PdfRegion } from './PdfRegion';
+import {
+  IconFile,
+  IconFilter,
+  IconFolder,
+  IconFolderPlus,
+  IconGrid,
+  IconList,
+  IconMoon,
+  IconMore,
+  IconPlus,
+  IconSearch,
+  IconSettings,
+  IconSun,
+  IconTrash,
+  IconUpload,
+} from './icons';
+
+const THUMB_WIDTH = 148;
+const THUMB_ROW_GAP = 12;
+
+function prettyDocName(name: string): string {
+  if (/Spatially-Adaptive_Feature_Modulation/i.test(name)) return 'SAFMN (ICCV 2023)';
+  if (/Rewrite_the_Stars/i.test(name)) return 'StarNet (CVPR 2024)';
+  if (/HDNet/i.test(name)) return 'HDNet (CVPR 2022)';
+  return name.replace(/\.pdf$/i, '');
+}
+
+function relativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  const days = Math.floor(hr / 24);
+  return `${days}d`;
+}
 
 export function Sidebar() {
-  const [tab, setTab] = useState<'outline' | 'pages'>('outline');
+  const tab = useUiStore((s) => s.leftTab);
+  const setUi = useUiStore((s) => s.set);
+  const doc = useDocumentStore((s) => s.doc);
+  const settings = useSettingsStore((s) => s.settings);
+  const saveSettings = useSettingsStore((s) => s.save);
+
+  const isDark =
+    settings.theme === 'dark' ||
+    (settings.theme === 'system' && typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+
+  const toggleTheme = () => {
+    void saveSettings({ ...settings, theme: isDark ? 'light' : 'dark' });
+  };
+
+  const handleNewChat = async () => {
+    if (!doc) return;
+    await useAgentStore.getState().createSession(doc.docId, '新对话');
+    if (useUiStore.getState().workspaceMode === 'reader') {
+      setUi({ workspaceMode: 'split' });
+    }
+  };
+
+  const tabs: Array<[LeftTab, string]> = [
+    ['workspace', '文档'],
+    ['outline', '目录'],
+    ['pages', '页面'],
+  ];
+
   return (
     <aside className="sidebar">
-      <div className="panel-tabs">
-        <button className={tab === 'outline' ? 'on' : ''} onClick={() => setTab('outline')}>
-          <IconList size={14} /> 目录
+      <div className="rail-nav">
+        <button type="button" className="rail-new-chat" disabled={!doc} onClick={() => void handleNewChat()}>
+          <IconPlus size={14} />
+          <span>新建对话</span>
         </button>
-        <button className={tab === 'pages' ? 'on' : ''} onClick={() => setTab('pages')}>
-          <IconGrid size={14} /> 页面
+        {hasEngineApi && (
+          <button
+            type="button"
+            className="rail-nav-item"
+            disabled={!doc}
+            title="全书检索寄存器/关键词 (Ctrl+F)"
+            onClick={() => setUi({ searchOpen: true })}
+          >
+            <IconSearch size={14} />
+            <span>全文搜索</span>
+            <span className="rail-nav-kbd">Ctrl+F</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="rail-nav-item"
+          title="导入论文或芯片手册 PDF (Ctrl+O)"
+          onClick={() => void openPdf()}
+        >
+          <IconUpload size={14} />
+          <span>导入 PDF</span>
+          <span className="rail-nav-kbd">Ctrl+O</span>
         </button>
       </div>
-      <div className="panel-body">{tab === 'outline' ? <Outline /> : <Thumbnails />}</div>
+
+      <div className="panel-tabs">
+        {tabs.map(([id, label]) => (
+          <button key={id} type="button" className={tab === id ? 'on' : ''} onClick={() => setUi({ leftTab: id })}>
+            {id === 'workspace' && <IconFolder size={13} />}
+            {id === 'outline' && <IconList size={13} />}
+            {id === 'pages' && <IconGrid size={13} />}
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="panel-body">
+        {tab === 'workspace' && <DocumentProjectsTree />}
+        {tab === 'outline' && <Outline />}
+        {tab === 'pages' && <VirtualizedThumbnails />}
+      </div>
+
+      <div className="rail-footer">
+        <button type="button" className="rail-foot-btn" onClick={() => setUi({ settingsOpen: true })}>
+          <IconSettings size={14} />
+          <span>设置</span>
+          <span className="rail-model-tag">{settings.model.translationModel}</span>
+        </button>
+        <button type="button" className="icon-btn" title={isDark ? '切换为浅色主题' : '切换为深色主题'} onClick={toggleTheme}>
+          {isDark ? <IconSun size={14} /> : <IconMoon size={14} />}
+        </button>
+      </div>
     </aside>
+  );
+}
+
+/** Antigravity-style Projects -> Conversations tree where each document is a Project folder. */
+function DocumentProjectsTree() {
+  const currentDoc = useDocumentStore((s) => s.doc);
+  const loading = useDocumentStore((s) => s.loading);
+  const projects = useAgentStore((s) => s.projects);
+  const library = useAgentStore((s) => s.library);
+  const activeSessionId = useAgentStore((s) => s.activeSessionId);
+  const selectSession = useAgentStore((s) => s.selectSession);
+  const createSession = useAgentStore((s) => s.createSession);
+  const deleteSession = useAgentStore((s) => s.deleteSession);
+  const renameProject = useAgentStore((s) => s.renameProject);
+  const removeProject = useAgentStore((s) => s.removeProject);
+
+  const [showFilter, setShowFilter] = useState(false);
+  const [filter, setFilter] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
+  const [addSearch, setAddSearch] = useState('');
+  const [menuDocId, setMenuDocId] = useState<string | null>(null);
+  const [confirmPurgeDocId, setConfirmPurgeDocId] = useState<string | null>(null);
+  const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!addOpen && !menuDocId) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.proj-popover') || target?.closest('.proj-popover-trigger')) return;
+      setAddOpen(false);
+      setMenuDocId(null);
+      setConfirmPurgeDocId(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [addOpen, menuDocId]);
+
+  const openDocumentByName = async (fileName: string, preferredSessionId?: string, docId?: string) => {
+    setAddOpen(false);
+    try {
+      if (isWebDevServer) {
+        const url = new URL(location.href);
+        url.searchParams.set('paper', fileName);
+        url.searchParams.delete('page');
+        history.replaceState(null, '', url.toString());
+      }
+      const opened = docId ? await fetchManagedDocPdf(docId, fileName) : await fetchWebPaper(fileName);
+      await openFile(opened, false, preferredSessionId);
+    } catch (error) {
+      useDocumentStore.setState({ loadError: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  const handleSelectSession = async (project: WorkspaceDocument, sessionId: string) => {
+    if (useUiStore.getState().workspaceMode === 'reader') {
+      useUiStore.getState().set({ workspaceMode: 'split' });
+    }
+    if (currentDoc?.docId === project.docId) {
+      await selectSession(sessionId);
+      return;
+    }
+    await openDocumentByName(project.fileName, sessionId, project.docId);
+  };
+
+  const handleNewSessionForProject = async (project: WorkspaceDocument) => {
+    if (useUiStore.getState().workspaceMode === 'reader') {
+      useUiStore.getState().set({ workspaceMode: 'split' });
+    }
+    setCollapsed((prev) => ({ ...prev, [project.docId]: false }));
+    const created = await createSession(project.docId, '新对话');
+    if (currentDoc?.docId !== project.docId) {
+      await openDocumentByName(project.fileName, created?.id, project.docId);
+    }
+  };
+
+  const q = filter.trim().toLowerCase();
+  const visibleProjects = q
+    ? projects
+        .map((p) => {
+          const docMatches = p.title.toLowerCase().includes(q) || p.fileName.toLowerCase().includes(q);
+          const matchedSessions = p.sessions.filter((s) => s.title.toLowerCase().includes(q));
+          if (!docMatches && matchedSessions.length === 0) return null;
+          return docMatches ? p : { ...p, sessions: matchedSessions };
+        })
+        .filter((p): p is WorkspaceDocument => p !== null)
+    : projects;
+
+  const existingFileNames = new Set(projects.map((p) => p.fileName.toLowerCase()));
+  const sampleCandidates = library.filter(
+    (item) =>
+      !existingFileNames.has(item.name.toLowerCase()) &&
+      (!addSearch.trim() || item.name.toLowerCase().includes(addSearch.trim().toLowerCase())),
+  );
+
+  return (
+    <div className="proj-tree">
+      <div className="proj-head">
+        <span className="proj-head-label">文档项目</span>
+        <div className="proj-head-actions">
+          <button
+            type="button"
+            className={`icon-btn tiny${showFilter ? ' active' : ''}`}
+            title="筛选文档与会话"
+            onClick={() => {
+              setShowFilter((v) => !v);
+              if (showFilter) setFilter('');
+            }}
+          >
+            <IconFilter size={13} />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn tiny proj-popover-trigger${addOpen ? ' active' : ''}`}
+            title="添加 PDF 文档到工作区"
+            onClick={() => {
+              if (!isWebDevServer) {
+                void openPdf();
+                return;
+              }
+              setAddOpen((v) => !v);
+              setMenuDocId(null);
+            }}
+          >
+            <IconFolderPlus size={14} />
+          </button>
+        </div>
+
+        {addOpen && (
+          <div className="proj-popover add-doc-popover">
+            <button
+              type="button"
+              className="proj-popover-item primary"
+              onClick={() => {
+                setAddOpen(false);
+                void openPdf();
+              }}
+            >
+              <IconUpload size={13} /> 导入本地 PDF / 芯片手册…
+            </button>
+            {library.length > 0 && (
+              <>
+                <div className="proj-popover-sep" />
+                <div className="proj-popover-sub">从参考论文库加入</div>
+                <input
+                  className="rail-filter"
+                  placeholder="搜索参考论文…"
+                  value={addSearch}
+                  onChange={(e) => setAddSearch(e.target.value)}
+                  autoFocus
+                />
+                <div className="proj-popover-list">
+                  {sampleCandidates.length === 0 ? (
+                    <span className="proj-empty-small">没有更多可加入的示例文档</span>
+                  ) : (
+                    sampleCandidates.slice(0, 15).map((item) => (
+                      <button
+                        key={item.name}
+                        type="button"
+                        className="proj-popover-item"
+                        title={item.name}
+                        onClick={() => void openDocumentByName(item.name)}
+                      >
+                        <IconFile size={12} />
+                        <span>{prettyDocName(item.name)}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {showFilter && (
+        <input
+          className="rail-filter proj-filter-input"
+          placeholder="筛选文档名或会话标题…"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          autoFocus
+        />
+      )}
+
+      {visibleProjects.length === 0 ? (
+        <div className="proj-zero">
+          <p>{q ? '没有匹配的文档或会话' : '还没有打开过的文档项目'}</p>
+          {!q && (
+            <div className="proj-zero-actions">
+              <button type="button" className="btn primary" onClick={() => void openPdf()}>
+                <IconUpload size={13} /> 导入 PDF
+              </button>
+              {isWebDevServer && library.slice(0, 3).map((item) => (
+                <button
+                  key={item.name}
+                  type="button"
+                  className="btn"
+                  disabled={loading}
+                  onClick={() => void openDocumentByName(item.name)}
+                >
+                  {prettyDocName(item.name)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="proj-groups">
+          {visibleProjects.map((project) => {
+            const isDocActive = currentDoc?.docId === project.docId;
+            const isCollapsed = !!collapsed[project.docId] && !q;
+            const isRenaming = renamingDocId === project.docId;
+            const menuOpen = menuDocId === project.docId;
+            const displayTitle = project.title || prettyDocName(project.fileName);
+
+            return (
+              <section key={project.docId} className={`proj-group${isDocActive ? ' current-doc' : ''}`}>
+                <div className={`proj-row${menuOpen ? ' menu-open' : ''}`}>
+                  <button
+                    type="button"
+                    className="proj-folder-btn"
+                    title={isCollapsed ? '展开会话' : '收起会话'}
+                    onClick={() => setCollapsed((prev) => ({ ...prev, [project.docId]: !prev[project.docId] }))}
+                  >
+                    <IconFolder size={14} />
+                  </button>
+
+                  {isRenaming ? (
+                    <form
+                      className="proj-rename-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (renameDraft.trim()) void renameProject(project.docId, renameDraft.trim());
+                        setRenamingDocId(null);
+                      }}
+                    >
+                      <input
+                        className="proj-rename-input"
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onBlur={() => setRenamingDocId(null)}
+                        onKeyDown={(e) => e.key === 'Escape' && setRenamingDocId(null)}
+                        autoFocus
+                      />
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="proj-title-btn"
+                      disabled={loading}
+                      title={`${displayTitle}（${project.pageCount} 页）`}
+                      onClick={() => {
+                        if (isDocActive) {
+                          setCollapsed((prev) => ({ ...prev, [project.docId]: !prev[project.docId] }));
+                        } else {
+                          void openDocumentByName(project.fileName, project.sessions[0]?.id, project.docId);
+                        }
+                      }}
+                    >
+                      <span>{displayTitle}</span>
+                    </button>
+                  )}
+
+                  <div className="proj-row-actions">
+                    <button
+                      type="button"
+                      className="icon-btn tiny proj-popover-trigger"
+                      title="文档选项"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuDocId(menuOpen ? null : project.docId);
+                        setAddOpen(false);
+                      }}
+                    >
+                      <IconMore size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title={`在《${displayTitle}》下新建会话`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleNewSessionForProject(project);
+                      }}
+                    >
+                      <IconPlus size={13} />
+                    </button>
+                  </div>
+
+                  {menuOpen && (
+                    <div className="proj-popover doc-menu-popover">
+                      <button
+                        type="button"
+                        className="proj-popover-item"
+                        onClick={() => {
+                          setMenuDocId(null);
+                          setConfirmPurgeDocId(null);
+                          setRenamingDocId(project.docId);
+                          setRenameDraft(displayTitle);
+                        }}
+                      >
+                        重命名显示名
+                      </button>
+                      <button
+                        type="button"
+                        className="proj-popover-item"
+                        onClick={() => {
+                          setMenuDocId(null);
+                          setConfirmPurgeDocId(null);
+                          void handleNewSessionForProject(project);
+                        }}
+                      >
+                        新建会话
+                      </button>
+                      {hasEngineApi && (
+                        <button
+                          type="button"
+                          className="proj-popover-item"
+                          onClick={() => {
+                            setMenuDocId(null);
+                            setConfirmPurgeDocId(null);
+                            const a = document.createElement('a');
+                            a.href = exportManagedDocUrl(project.docId);
+                            a.download = '';
+                            a.click();
+                          }}
+                        >
+                          导出知识包 (.md)
+                        </button>
+                      )}
+                      <div className="proj-popover-sep" />
+                      <button
+                        type="button"
+                        className="proj-popover-item"
+                        onClick={() => {
+                          setMenuDocId(null);
+                          setConfirmPurgeDocId(null);
+                          void removeProject(project.docId, false);
+                        }}
+                      >
+                        仅移出列表
+                      </button>
+                      {confirmPurgeDocId === project.docId ? (
+                        <button
+                          type="button"
+                          className="proj-popover-item danger"
+                          onClick={() => {
+                            setMenuDocId(null);
+                            setConfirmPurgeDocId(null);
+                            void removeProject(project.docId, true);
+                          }}
+                        >
+                          确认彻底删除文件夹？
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="proj-popover-item danger"
+                          onClick={() => setConfirmPurgeDocId(project.docId)}
+                        >
+                          彻底删除（释放空间）
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {!isCollapsed && (
+                  <div className="proj-sessions">
+                    {project.sessions.length === 0 ? (
+                      <div className="proj-no-sessions">暂无会话</div>
+                    ) : (
+                      project.sessions.map((s) => {
+                        const active = isDocActive && s.id === activeSessionId;
+                        return (
+                          <div key={s.id} className={`proj-session${active ? ' active' : ''}`}>
+                            <button
+                              type="button"
+                              className="proj-session-btn"
+                              title={s.title}
+                              onClick={() => void handleSelectSession(project, s.id)}
+                            >
+                              <span className="proj-session-title">{s.title}</span>
+                              <span className="proj-session-time">{relativeTime(s.updatedAt)}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="proj-session-del"
+                              title="删除会话"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void deleteSession(s.id);
+                              }}
+                            >
+                              <IconTrash size={11} />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 
 function Outline() {
   const outline = useDocumentStore((s) => s.outline);
   const analyzed = useDocumentStore((s) => s.analyzed);
+  const doc = useDocumentStore((s) => s.doc);
   const translations = useDocumentStore((s) => s.translations);
   const currentPage = useUiStore((s) => s.currentPage);
-  if (!analyzed) return <p className="panel-empty">正在分析章节结构…</p>;
-  if (outline.length === 0) return <p className="panel-empty">没有识别到章节标题</p>;
-  // The last heading at or above the current page is "current".
+  const [filter, setFilter] = useState('');
+
+  if (!doc) return <p className="panel-empty">请先打开文档</p>;
+  if (outline.length === 0) {
+    return <p className="panel-empty">{analyzed ? '未识别到章节书签' : '正在读取章节目录…'}</p>;
+  }
+
+  const q = filter.trim().toLowerCase();
+  const visible = q ? outline.filter((e) => e.title.toLowerCase().includes(q)) : outline;
   const current = outline.reduce((best, e, i) => (e.pageIndex <= currentPage ? i : best), 0);
+
   return (
-    <ul className="outline">
-      {outline.map((entry, i) => {
-        const translated = translations[entry.nodeId];
-        const zh = translated?.state === 'committed' ? translated.segments.map((s) => s.inlines.map((x) => ('text' in x ? x.text : x.display)).join('')).join('') : null;
-        return (
-          <li key={entry.nodeId} className={`lvl-${Math.min(entry.level, 3)}${i === current ? ' current' : ''}`}>
-            <button onClick={() => goto(entry.nodeId)} title={entry.title}>
-              <span className="ol-title">{zh ?? entry.title}</span>
-              {zh && <span className="ol-sub">{entry.title}</span>}
-              <span className="ol-page">{entry.pageIndex + 1}</span>
-            </button>
-          </li>
-        );
-      })}
-    </ul>
+    <div className="outline-wrap">
+      {outline.length > 12 && (
+        <input
+          className="rail-filter"
+          placeholder={`筛选 ${outline.length} 条目录…`}
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      )}
+      <ul className="outline">
+        {visible.map((entry, idx) => {
+          const translated = translations[entry.nodeId];
+          const zh =
+            translated?.state === 'committed'
+              ? translated.segments.map((s) => s.inlines.map((x) => ('text' in x ? x.text : x.display)).join('')).join('')
+              : null;
+          const isCurrent = !q && idx === current;
+          return (
+            <li key={`${entry.nodeId}-${idx}`} className={`lvl-${Math.min(entry.level, 3)}${isCurrent ? ' current' : ''}`}>
+              <button type="button" onClick={() => goto(entry.nodeId)} title={entry.title}>
+                <span className="ol-title">{zh ?? entry.title}</span>
+                {zh && <span className="ol-sub">{entry.title}</span>}
+                <span className="ol-page">{entry.pageIndex + 1}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
-const Thumb = memo(function Thumb({ index, width, height, current }: { index: number; width: number; height: number; current: boolean }) {
-  const scale = THUMB_WIDTH / width;
-  const firstBlock = useDocumentStore((s) => s.pageBlocks[index]?.[0]?.id);
+const Thumb = memo(function Thumb({
+  index,
+  width,
+  height,
+  current,
+  top,
+}: {
+  index: number;
+  width: number;
+  height: number;
+  current: boolean;
+  top: number;
+}) {
+  const scale = THUMB_WIDTH / Math.max(1, width);
   return (
-    <button className={`thumb${current ? ' current' : ''}`} onClick={() => firstBlock && goto(firstBlock)}>
-      <div className="thumb-page" style={{ width: THUMB_WIDTH, height: height * scale }}>
+    <button
+      type="button"
+      className={`thumb virtual${current ? ' current' : ''}`}
+      style={{ top }}
+      onClick={() => gotoPage(index)}
+    >
+      <div className="thumb-page" style={{ width: THUMB_WIDTH, height: Math.round(height * scale) }}>
         <PdfRegion pageIndex={index} cssScale={scale} pixelScale={scale} lazy />
       </div>
-      <span>{index + 1}</span>
+      <span>第 {index + 1} 页</span>
     </button>
   );
 });
 
-function Thumbnails() {
+/** Virtualized thumbnail list: handles 2,000-page chip datasheets with ~10 DOM nodes. */
+function VirtualizedThumbnails() {
   const pages = useDocumentStore((s) => s.pages);
   const currentPage = useUiStore((s) => s.currentPage);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [range, setRange] = useState<[number, number]>(() => [0, Math.min(pages.length, 12)]);
+
+  const rowHeight = pages[0] ? Math.round((pages[0].height * THUMB_WIDTH) / Math.max(1, pages[0].width)) + 34 + THUMB_ROW_GAP : 240;
+  const totalHeight = Math.max(0, pages.length * rowHeight + 24);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      const start = Math.max(0, Math.min(pages.length, Math.floor(el.scrollTop / rowHeight) - 3));
+      const visibleCount = Math.ceil((el.clientHeight || 600) / rowHeight) + 6;
+      const end = Math.min(pages.length, start + visibleCount);
+      setRange((prev) => (prev[0] === start && prev[1] === end ? prev : [start, end]));
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    return () => el.removeEventListener('scroll', update);
+  }, [pages.length, rowHeight]);
+
+  if (pages.length === 0) return <p className="panel-empty">暂无页面</p>;
+
+  const start = Math.max(0, Math.min(range[0], pages.length));
+  const end = Math.max(start, Math.min(range[1], pages.length));
+  const items = [];
+  for (let i = start; i < end; i++) {
+    const p = pages[i];
+    if (!p) continue;
+    items.push(
+      <Thumb key={p.index} index={p.index} width={p.width} height={p.height} current={p.index === currentPage} top={12 + i * rowHeight} />,
+    );
+  }
+
   return (
-    <div className="thumbs">
-      {pages.map((p) => (
-        <Thumb key={p.index} index={p.index} width={p.width} height={p.height} current={p.index === currentPage} />
-      ))}
+    <div className="thumbs-scroller" ref={scrollRef}>
+      <div className="thumbs-virtual" style={{ height: totalHeight }}>
+        {items}
+      </div>
     </div>
   );
 }

@@ -9,11 +9,11 @@ import { BlockChrome } from './BlockChrome';
 export const RegionBlock = memo(function RegionBlock({
   block,
   layout,
-  pixelScale,
+  zoom = 1,
 }: {
   block: Block;
   layout: BlockLayout;
-  pixelScale: number;
+  zoom?: number;
 }) {
   const hovered = useUiStore((s) => s.hover?.nodeId === block.id);
   const setHover = useUiStore((s) => s.setHover);
@@ -24,11 +24,16 @@ export const RegionBlock = memo(function RegionBlock({
     <div
       className={`tblock region k-${block.kind}${hovered ? ' hovered' : ''}`}
       data-node={block.id}
-      style={{ left: layout.x - pad, top: layout.y - pad, width: layout.width + 2 * pad, height: layout.boxHeight + 2 * pad }}
+      style={{
+        left: (layout.x - pad) * zoom,
+        top: (layout.y - pad) * zoom,
+        width: (layout.width + 2 * pad) * zoom,
+        height: (layout.boxHeight + 2 * pad) * zoom,
+      }}
       onMouseEnter={() => setHover({ nodeId: block.id, segment: null, side: 'target' })}
       onMouseLeave={() => setHover(null)}
     >
-      <PdfRegion pageIndex={block.pageIndex} region={region} pixelScale={pixelScale} lazy />
+      <PdfRegion pageIndex={block.pageIndex} region={region} cssScale={zoom} pixelScale={zoom} lazy />
       <BlockChrome nodeId={block.id} />
     </div>
   );

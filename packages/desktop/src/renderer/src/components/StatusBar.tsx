@@ -1,3 +1,4 @@
+import { isTranslatable } from '@babelpaper/core';
 import { useDocumentStore } from '../store/documentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore } from '../store/uiStore';
@@ -9,6 +10,8 @@ const PROVIDER_LABEL: Record<string, string> = {
   openai: 'OpenAI',
   gemini: 'Gemini',
   'openai-compatible': 'OpenAI 兼容',
+  deepseek: 'DeepSeek',
+  stepfun: 'StepFun',
 };
 
 export function StatusBar() {
@@ -16,17 +19,19 @@ export function StatusBar() {
   const doc = useDocumentStore((s) => s.doc);
   const pages = useDocumentStore((s) => s.pages.length);
   const analyzedPages = useDocumentStore((s) => s.pageBlocks.filter(Boolean).length);
-  const usage = useDocumentStore((s) => s.usage);
+  const pageBlocks = useDocumentStore((s) => s.pageBlocks);
+  const translations = useDocumentStore((s) => s.translations);
+  const activity = useDocumentStore((s) => s.activity);
   const settings = useSettingsStore((s) => s.settings.model);
-  const budget = settings.budget;
   const keyConfigured = useSettingsStore((s) => s.keyStatus.configured);
   const annotations = useAnnotationStore((s) => s.annotations.length);
   const currentPage = useUiStore((s) => s.currentPage);
   const syncScroll = useUiStore((s) => s.syncScroll);
-  const layoutMode = useUiStore((s) => s.layoutMode);
   const set = useUiStore((s) => s.set);
   const progress = useTranslationProgress();
   const ratio = progress.total ? progress.committed / progress.total : 0;
+  const currentBlocks = (pageBlocks[currentPage] ?? []).filter((b) => isTranslatable(b.kind));
+  const currentDone = currentBlocks.filter((b) => translations[b.id]?.state === 'committed').length;
 
   return (
     <footer className="statusbar">
@@ -38,6 +43,7 @@ export function StatusBar() {
         <>
           <span className="sb-item">
             第 {currentPage + 1} / {pages} 页
+            {currentBlocks.length > 0 ? ` · 本页 ${currentDone}/${currentBlocks.length} 段` : ''}
           </span>
           {analyzedPages < pages && (
             <span className="sb-item">
@@ -49,17 +55,14 @@ export function StatusBar() {
               <span style={{ width: `${ratio * 100}%` }} />
             </span>
             翻译 {progress.committed}/{progress.total}
+            {activity?.paused && (activity.queued > 0 || progress.active) ? ' · 已暂停' : ''}
             {progress.failed > 0 && <span className="sb-failed"> · {progress.failed} 失败</span>}
-          </span>
-          <span className={`sb-item${budget > 0 && usage.cost > budget ? ' over' : ''}`} title={`输入 ${usage.inputTokens.toLocaleString()} · 输出 ${usage.outputTokens.toLocaleString()} tokens`}>
-            ≈ ¥{usage.cost.toFixed(2)}
-            {budget > 0 && <span className="muted"> / {budget.toFixed(0)}</span>}
           </span>
           <span className="sb-item">批注 {annotations}</span>
         </>
       )}
       <span className="sb-spacer" />
-      {doc && layoutMode === 'faithful' && (
+      {doc && (
         <button className={`sb-toggle${syncScroll ? ' on' : ''}`} onClick={() => set({ syncScroll: !syncScroll })} title="Ctrl+L">
           ⟳ 同步滚动{syncScroll ? '' : '（关）'}
         </button>

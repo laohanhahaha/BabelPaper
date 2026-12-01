@@ -4,12 +4,12 @@
  * engine will, so the whole UI can be built and exercised without an LLM.
  */
 
-import { getDocument, type PDFDocumentProxy } from 'pdfjs-dist';
+import * as pdfjs from 'pdfjs-dist';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   isTranslatable,
   segmentText,
   type Block,
-  type CostEstimate,
   type DocumentInfo,
   type EngineClient,
   type EngineEvent,
@@ -17,25 +17,15 @@ import {
   type OpenDocumentRequest,
   type PageInfo,
   type Segment,
+  type SessionActivity,
   type TranslationPriority,
 } from '@babelpaper/core';
-import { analyzePage, createAnalysisState } from './analyze';
-import { extractPage } from './extract';
+import { analyzePage, createAnalysisState, extractPage } from '@babelpaper/engine/analysis';
 import { mockTranslate } from './fakeTranslate';
 import { pdfAssetOptions } from '../../pdf/pdfAssets';
 
-/** Rough price used for the cost display, in CNY per million tokens. */
-const PRICE_INPUT = 21;
-const PRICE_OUTPUT = 105;
 /** Fixed prompt overhead per block (instructions, glossary, context). */
 const PROMPT_OVERHEAD_TOKENS = 350;
-
-const PRIORITY_RANK: Record<TranslationPriority, number> = {
-  visible: 0,
-  nearby: 1,
-  context: 2,
-  background: 3,
-};
 
 export interface MockEngineOptions {
   /** Simulated LLM output speed in CJK characters per second. */
@@ -52,14 +42,15 @@ interface DocState {
   pdf: PDFDocumentProxy;
   blocks: Map<NodeId, Block>;
   figures: Map<string, NodeId>;
-  /** Queued block -> best priority requested so far. */
+  /** Queued blocks; legacy labels do not affect reading order. */
   queue: Map<NodeId, TranslationPriority>;
   inFlight: Set<NodeId>;
+  requests: Map<NodeId, SessionActivity['requests'][number]>;
   done: Set<NodeId>;
   failedOnce: Set<NodeId>;
-  usage: { inputTokens: number; outputTokens: number; cost: number };
-  /** Bumped by cancel(); in-flight jobs from an older generation stop. */
-  generation: number;
+  usage: { inputTokens: number; outputTokens: number };
+  translateAll: boolean;
+  paused: boolean;
   closed: boolean;
 }
 
@@ -68,10 +59,6 @@ function estimateTokens(block: Block): { input: number; output: number } {
   const input = Math.ceil(block.sourceText.length / 4) + PROMPT_OVERHEAD_TOKENS;
   const output = Math.ceil((block.sourceText.length * 0.55) / 1.4) + 20;
   return { input, output };
-}
-
-function costOf(input: number, output: number): number {
-  return (input * PRICE_INPUT + output * PRICE_OUTPUT) / 1e6;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -106,7 +93,7 @@ export class MockEngineClient implements EngineClient {
   async openDocument(req: OpenDocumentRequest): Promise<DocumentInfo> {
     if (!req.data) throw new Error('MockEngineClient needs the file bytes');
     // pdf.js transfers the buffer to its worker; keep the caller's copy intact.
-    const pdf = await getDocument({ data: req.data.slice(), ...pdfAssetOptions() }).promise;
+    const pdf = await pdfjs.getDocument({ data: req.data.slice(), ...pdfAssetOptions() }).promise;
     const docId = `doc-${this.nextDocId++}`;
     const meta = await pdf.getMetadata().catch(() => null);
     const metaTitle = (meta?.info as { Title?: string } | undefined)?.Title?.trim();
@@ -132,10 +119,12 @@ export class MockEngineClient implements EngineClient {
       figures: new Map(),
       queue: new Map(),
       inFlight: new Set(),
+      requests: new Map(),
       done: new Set(),
       failedOnce: new Set(),
-      usage: { inputTokens: 0, outputTokens: 0, cost: 0 },
-      generation: 0,
+      usage: { inputTokens: 0, outputTokens: 0 },
+      translateAll: false,
+      paused: false,
       closed: false,
     };
     this.docs.set(docId, state);
@@ -150,7 +139,7 @@ export class MockEngineClient implements EngineClient {
     try {
       for (let i = 1; i <= state.pdf.numPages; i++) {
         if (state.closed) return;
-        const blocks = analyzePage(await extractPage(await state.pdf.getPage(i)), analysis);
+        const blocks = analyzePage(await extractPage(pdfjs, await state.pdf.getPage(i)), analysis);
         for (const block of blocks) {
           state.blocks.set(block.id, block);
           if ((block.kind === 'figure' || block.kind === 'table') && block.label && !state.figures.has(block.label)) {
@@ -158,6 +147,8 @@ export class MockEngineClient implements EngineClient {
           }
         }
         this.emit({ type: 'pageLayoutReady', docId, pageIndex: i - 1, blocks });
+        if (state.translateAll) for (const block of blocks) this.enqueue(state, block.id, 'background');
+        this.pump(state);
         // Let the UI paint between pages, as a real engine streaming results would.
         await sleep(15);
       }
@@ -185,22 +176,15 @@ export class MockEngineClient implements EngineClient {
     await state.pdf.loadingTask.destroy();
   }
 
-  async requestTranslation(docId: string, nodeIds: NodeId[], priority: TranslationPriority): Promise<void> {
+  async requestTranslation(docId: string, nodeIds: NodeId[] | 'all', priority: TranslationPriority): Promise<void> {
     const state = this.docs.get(docId);
     if (!state) return;
-    for (const id of nodeIds) this.enqueue(state, id, priority);
+    if (nodeIds === 'all') state.translateAll = true;
+    for (const id of nodeIds === 'all' ? state.blocks.keys() : nodeIds) this.enqueue(state, id, priority);
     this.pump(state);
   }
 
-  async reprioritize(docId: string, visible: NodeId[], nearby: NodeId[]): Promise<void> {
-    const state = this.docs.get(docId);
-    if (!state) return;
-    // Previously visible blocks that scrolled away drop back to background.
-    for (const [id, p] of state.queue) if (p === 'visible' || p === 'nearby') state.queue.set(id, 'background');
-    for (const id of nearby) this.enqueue(state, id, 'nearby');
-    for (const id of visible) this.enqueue(state, id, 'visible');
-    this.pump(state);
-  }
+  async reprioritize(_docId: string, _visible: NodeId[], _nearby: NodeId[]): Promise<void> {}
 
   async retranslate(docId: string, nodeId: NodeId): Promise<void> {
     const state = this.docs.get(docId);
@@ -211,73 +195,65 @@ export class MockEngineClient implements EngineClient {
     this.pump(state);
   }
 
-  async estimateCost(docId: string, nodeIds: NodeId[] | 'all'): Promise<CostEstimate> {
-    const state = this.docs.get(docId);
-    if (!state) return { blocks: 0, inputTokens: 0, outputTokens: 0, cost: 0 };
-    const ids = nodeIds === 'all' ? [...state.blocks.keys()] : nodeIds;
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let blocks = 0;
-    for (const id of ids) {
-      const block = state.blocks.get(id);
-      if (!block || !isTranslatable(block.kind) || state.done.has(id)) continue;
-      const t = estimateTokens(block);
-      inputTokens += t.input;
-      outputTokens += t.output;
-      blocks += 1;
-    }
-    return { blocks, inputTokens, outputTokens, cost: costOf(inputTokens, outputTokens) };
-  }
-
   async cancel(docId: string): Promise<void> {
     const state = this.docs.get(docId);
     if (!state) return;
-    state.generation += 1;
-    for (const id of [...state.queue.keys(), ...state.inFlight]) {
-      this.emit({ type: 'blockState', docId, nodeId: id, state: 'pending' });
-    }
-    state.queue.clear();
+    state.paused = true;
+    this.publishActivity(state);
+  }
+
+  async resume(docId: string): Promise<void> {
+    const state = this.docs.get(docId);
+    if (!state) return;
+    state.paused = false;
+    this.pump(state);
   }
 
   private enqueue(state: DocState, id: NodeId, priority: TranslationPriority): void {
     const block = state.blocks.get(id);
     if (!block || !isTranslatable(block.kind) || state.done.has(id) || state.inFlight.has(id)) return;
     const current = state.queue.get(id);
-    if (current === undefined || PRIORITY_RANK[priority] < PRIORITY_RANK[current]) state.queue.set(id, priority);
+    if (current === undefined) state.queue.set(id, priority);
   }
 
   private nextJob(state: DocState): NodeId | null {
     let best: NodeId | null = null;
-    let bestKey = Infinity;
-    for (const [id, priority] of state.queue) {
-      const order = state.blocks.get(id)?.order ?? 0;
-      const key = PRIORITY_RANK[priority] * 1e6 + order;
-      if (key < bestKey) {
-        bestKey = key;
-        best = id;
-      }
+    for (const id of state.queue.keys()) {
+      const block = state.blocks.get(id)!;
+      const previous = best ? state.blocks.get(best)! : null;
+      if (!previous || block.pageIndex < previous.pageIndex || (block.pageIndex === previous.pageIndex && block.order < previous.order)) best = id;
     }
     return best;
   }
 
   private pump(state: DocState): void {
-    while (!state.closed && state.inFlight.size < this.options.concurrency) {
+    while (!state.closed && !state.paused && state.inFlight.size < this.options.concurrency) {
       const id = this.nextJob(state);
-      if (!id) return;
+      if (!id) break;
       state.queue.delete(id);
       state.inFlight.add(id);
+      state.requests.set(id, { nodeId: id, phase: 'waiting', since: Date.now() });
       void this.translateBlock(state, id).finally(() => {
         state.inFlight.delete(id);
+        state.requests.delete(id);
         this.pump(state);
       });
     }
+    this.publishActivity(state);
+  }
+
+  private publishActivity(state: DocState): void {
+    if (state.closed) return;
+    this.emit({ type: 'sessionActivity', docId: state.info.docId, activity: {
+      paused: state.paused ? 'user' : null, queued: state.queue.size,
+      requests: [...state.requests.values()], layout: null,
+    } });
   }
 
   private async translateBlock(state: DocState, id: NodeId): Promise<void> {
     const block = state.blocks.get(id)!;
     const { docId } = state.info;
-    const generation = state.generation;
-    const live = () => !state.closed && state.generation === generation;
+    const live = () => !state.closed;
 
     this.emit({ type: 'blockState', docId, nodeId: id, state: 'translating' });
     await sleep(this.options.latencyMs * (0.6 + Math.random() * 0.8));
@@ -303,6 +279,10 @@ export class MockEngineClient implements EngineClient {
         return;
       }
       committed.push(segment);
+      if (i === 0) {
+        state.requests.set(id, { nodeId: id, phase: 'streaming', since: Date.now() });
+        this.publishActivity(state);
+      }
       this.emit({ type: 'segmentCommitted', docId, nodeId: id, segment });
     }
 
@@ -313,7 +293,6 @@ export class MockEngineClient implements EngineClient {
     const tokens = estimateTokens(block);
     state.usage.inputTokens += tokens.input;
     state.usage.outputTokens += tokens.output;
-    state.usage.cost += costOf(tokens.input, tokens.output);
     this.emit({ type: 'usage', docId, ...state.usage });
   }
 }

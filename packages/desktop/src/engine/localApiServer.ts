@@ -1,0 +1,488 @@
+/**
+ * Localhost-only, token-authenticated HTTP/SSE bridge inside the Electron engine
+ * utilityProcess.
+ *
+ * Exposes the exact same `/api/web/...` endpoints as `webDevPlugin.ts` (Managed
+ * Library CRUD, HTTP 206 byte-range PDF streaming, persistent FTS5 + symbol
+ * search, Document Agent SSE runs, multimodal attachment uploads/downloads, and
+ * Markdown bundle export) so packaged desktop builds share 100% feature parity
+ * with the browser dev server while keeping API keys strictly inside the engine.
+ */
+
+import { randomBytes } from 'node:crypto';
+import { closeSync, createReadStream, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { basename, join } from 'node:path';
+import { PROTOCOL_VERSION } from '@babelpaper/core';
+import {
+  DocumentAgent,
+  DocumentHarness,
+  ManagedLibrary,
+  ProjectStore,
+  pdfLoader,
+  summarizeAttachmentBytes,
+  type AgentRunRequest,
+} from '@babelpaper/engine';
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolveBody, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
+    req.on('end', () => resolveBody(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Range, X-Babel-Token',
+  'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length, Content-Disposition',
+};
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    ...CORS_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+/** True HTTP 206 byte-range streaming for giant PDFs inside Electron pdf.js. */
+function servePdfWithRange(req: IncomingMessage, res: ServerResponse, filePath: string): void {
+  const size = statSync(filePath).size;
+  const rangeHeader = req.headers.range;
+  const baseHeaders: Record<string, string> = {
+    ...CORS_HEADERS,
+    'Content-Type': 'application/pdf',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  };
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { ...baseHeaders, 'Content-Length': String(size) });
+    res.end();
+    return;
+  }
+  if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+    const spec = rangeHeader.slice(6).split(',')[0]?.trim() ?? '';
+    const [rawStart, rawEnd] = spec.split('-');
+    let start = rawStart ? Number(rawStart) : NaN;
+    let end = rawEnd ? Number(rawEnd) : size - 1;
+    if (Number.isNaN(start) && rawEnd) {
+      const suffix = Number(rawEnd);
+      start = Math.max(0, size - suffix);
+      end = size - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) {
+      res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    end = Math.min(end, size - 1);
+    const chunkLen = end - start + 1;
+    const buf = Buffer.allocUnsafe(chunkLen);
+    const fd = openSync(filePath, 'r');
+    try {
+      let offset = 0;
+      while (offset < chunkLen) {
+        const read = readSync(fd, buf, offset, chunkLen - offset, start + offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      const slice = offset === chunkLen ? buf : buf.subarray(0, offset);
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${start + slice.byteLength - 1}/${size}`,
+        'Content-Length': String(slice.byteLength),
+      });
+      res.end(slice);
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+  res.writeHead(200, { ...baseHeaders, 'Content-Length': String(size) });
+  const stream = createReadStream(filePath);
+  req.on('close', () => stream.destroy());
+  stream.on('error', () => {
+    if (!res.writableEnded) res.end();
+  });
+  stream.pipe(res);
+}
+
+export interface LocalApiHandle {
+  baseUrl: string;
+  token: string;
+  close(): Promise<void>;
+}
+
+export async function startLocalApiServer(deps: {
+  harness: DocumentHarness;
+  library: ManagedLibrary;
+  agent: DocumentAgent;
+}): Promise<LocalApiHandle> {
+  const { harness, library, agent } = deps;
+  const store = library.store;
+  const token = randomBytes(32).toString('hex');
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const providedToken = String(req.headers['x-babel-token'] ?? url.searchParams.get('token') ?? '');
+    if (providedToken !== token) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return;
+    }
+
+    const path = url.pathname;
+    try {
+      // ------------------------------------------------ Managed Library APIs
+
+      if (req.method === 'GET' && path === '/api/web/library/stats') {
+        sendJson(res, 200, library.getStats());
+        return;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/workspace') {
+        sendJson(res, 200, { projects: store.listWorkspaceTree() });
+        return;
+      }
+
+      if (path.startsWith('/api/web/workspace/')) {
+        const parts = path.slice('/api/web/workspace/'.length).split('/');
+        const docId = decodeURIComponent(parts[0] ?? '');
+        const sub = parts[1] ?? '';
+
+        if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'pdf') {
+          const pdfPath = library.sourcePdfPath(docId);
+          if (!existsSync(pdfPath)) {
+            sendJson(res, 404, { error: 'Managed PDF not found' });
+            return;
+          }
+          servePdfWithRange(req, res, pdfPath);
+          return;
+        }
+
+        if (req.method === 'GET' && sub === 'export') {
+          let glossary: Array<{ source: string; target: string }> = [];
+          let annotations: Array<{ quote: string; note?: string; pageIndex?: number }> = [];
+          const activeSession = harness.getSession(docId);
+          if (activeSession) {
+            const snap = activeSession.snapshot();
+            glossary = snap.glossary.map((g) => ({ source: g.source, target: g.target }));
+            annotations = snap.annotations.map((a) => ({
+              quote: a.quote,
+              note: a.note,
+              pageIndex: activeSession.getBlock(a.nodeId)?.pageIndex,
+            }));
+          } else {
+            const dbFile = join(library.docDir(docId), 'project.babel');
+            if (existsSync(dbFile)) {
+              try {
+                const ps = ProjectStore.open(dbFile);
+                try {
+                  glossary = ps.getGlossary().map((g) => ({ source: g.source, target: g.target }));
+                  const blocksById = new Map(ps.getBlocks().map((b) => [b.id, b]));
+                  annotations = ps.getAnnotations().map((a) => ({
+                    quote: a.quote,
+                    note: a.note,
+                    pageIndex: blocksById.get(a.nodeId)?.pageIndex,
+                  }));
+                } finally {
+                  ps.close();
+                }
+              } catch {
+                // Ignore if busy; still export artifacts cleanly.
+              }
+            }
+          }
+          const bundle = library.buildMarkdownBundle(docId, { glossary, annotations });
+          if (!bundle) {
+            sendJson(res, 404, { error: 'Document not found in managed library' });
+            return;
+          }
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(bundle.fileName)}`,
+            'Cache-Control': 'no-store',
+          });
+          res.end(bundle.markdown);
+          return;
+        }
+
+        if (req.method === 'PATCH' && !sub) {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { title?: string };
+          if (body.title?.trim()) store.renameDocument(docId, body.title.trim());
+          sendJson(res, 200, { projects: store.listWorkspaceTree() });
+          return;
+        }
+
+        if (req.method === 'DELETE' && !sub) {
+          const purge = url.searchParams.get('purge') === '1';
+          if (purge && harness.getSession(docId)) {
+            await harness.dispatch(
+              { protocolVersion: PROTOCOL_VERSION, requestId: `purge-${Date.now()}`, command: { type: 'closeDocument', docId } },
+              { send() {} },
+            );
+          }
+          library.removeDocument(docId, purge);
+          sendJson(res, 200, { projects: store.listWorkspaceTree(), purged: purge });
+          return;
+        }
+      }
+
+      // -------------------------------------------- Long-doc on-demand APIs
+
+      if (path.startsWith('/api/web/doc/')) {
+        const rest = path.slice('/api/web/doc/'.length).split('/');
+        const docId = decodeURIComponent(rest[0] ?? '');
+        const action = rest[1] ?? '';
+        const session = harness.getSession(docId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Document session not open' });
+          return;
+        }
+        if (req.method === 'POST' && action === 'prioritize') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { pageIndex?: number };
+          const pageIndex = Math.trunc(Number(body.pageIndex ?? 0));
+          session.prioritizePage(pageIndex);
+          sendJson(res, 200, { ok: true, pageIndex });
+          return;
+        }
+        if (req.method === 'POST' && action === 'translate-pages') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { pages?: number[] };
+          const pages = Array.isArray(body.pages) ? body.pages.map((n) => Math.trunc(Number(n))) : [];
+          const result = await session.translatePages(pages, 'visible');
+          sendJson(res, 200, result);
+          return;
+        }
+        if (req.method === 'GET' && action === 'search') {
+          const q = url.searchParams.get('q') ?? '';
+          const modeParam = url.searchParams.get('mode');
+          const mode = modeParam === 'exact' || modeParam === 'symbol' ? modeParam : 'auto';
+          const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') ?? 25)));
+          const startPage = url.searchParams.has('startPage') ? Math.max(0, Number(url.searchParams.get('startPage'))) : undefined;
+          const endPage = url.searchParams.has('endPage') ? Math.max(0, Number(url.searchParams.get('endPage'))) : undefined;
+          const result = await session.searchDocument(q, { mode, maxResults: limit, startPage, endPage });
+          sendJson(res, 200, result);
+          return;
+        }
+        if (req.method === 'GET' && action === 'stats') {
+          sendJson(res, 200, session.getStats());
+          return;
+        }
+      }
+
+      // ------------------------------------------------ Document Agent APIs
+
+      if (path === '/api/web/agent/sessions') {
+        if (req.method === 'GET') {
+          const docId = url.searchParams.get('docId') ?? '';
+          sendJson(res, 200, { sessions: docId ? store.listSessions(docId) : [] });
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { docId?: string; title?: string };
+          if (!body.docId) {
+            sendJson(res, 400, { error: 'docId required' });
+            return;
+          }
+          const session = store.createSession(body.docId, body.title?.trim() || '新对话');
+          sendJson(res, 200, { session });
+          return;
+        }
+      }
+
+      if (path.startsWith('/api/web/agent/sessions/')) {
+        const parts = path.slice('/api/web/agent/sessions/'.length).split('/');
+        const sessionId = decodeURIComponent(parts[0] ?? '');
+        const sub = parts[1] ?? '';
+
+        if (req.method === 'DELETE' && !sub) {
+          store.deleteSession(sessionId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (req.method === 'GET' && sub === 'messages') {
+          sendJson(res, 200, { messages: store.listMessages(sessionId) });
+          return;
+        }
+        if (req.method === 'POST' && sub === 'run') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as Omit<AgentRunRequest, 'sessionId'>;
+          if (!body.docId || !body.prompt?.trim()) {
+            sendJson(res, 400, { error: 'docId and prompt required' });
+            return;
+          }
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+          });
+          let activeRunId: string | null = null;
+          req.on('close', () => {
+            if (activeRunId && !res.writableEnded) agent.cancelRun(activeRunId);
+          });
+          try {
+            await agent.run(
+              {
+                sessionId,
+                docId: body.docId,
+                prompt: body.prompt.trim(),
+                currentPage: body.currentPage,
+                selection: body.selection,
+                attachmentIds: body.attachmentIds,
+                reasoningEffort: body.reasoningEffort,
+              },
+              (event) => {
+                if (event.type === 'run_start') activeRunId = event.runId;
+                if (!res.writableEnded) res.write(`data: ${JSON.stringify(event)}\n\n`);
+              },
+            );
+          } catch {
+            // `run_error` was already emitted to the SSE stream by DocumentAgent.
+          } finally {
+            if (!res.writableEnded) res.end();
+          }
+          return;
+        }
+      }
+
+      if (req.method === 'POST' && path.startsWith('/api/web/agent/runs/') && path.endsWith('/cancel')) {
+        const runId = decodeURIComponent(path.slice('/api/web/agent/runs/'.length, -'/cancel'.length));
+        sendJson(res, 200, { cancelled: agent.cancelRun(runId) });
+        return;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/agent/artifacts') {
+        const docId = url.searchParams.get('docId') ?? '';
+        sendJson(res, 200, { artifacts: docId ? store.listArtifacts(docId) : [] });
+        return;
+      }
+
+      if (req.method === 'DELETE' && path.startsWith('/api/web/agent/artifacts/')) {
+        const artifactId = decodeURIComponent(path.slice('/api/web/agent/artifacts/'.length));
+        store.deleteArtifact(artifactId);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (path === '/api/web/agent/attachments') {
+        if (req.method === 'GET') {
+          const docId = url.searchParams.get('docId') ?? '';
+          const sessionId = url.searchParams.get('sessionId') ?? undefined;
+          sendJson(res, 200, { attachments: docId ? store.listAttachments(docId, sessionId) : [] });
+          return;
+        }
+        if (req.method === 'POST') {
+          const docId = url.searchParams.get('docId') ?? '';
+          const sessionId = url.searchParams.get('sessionId') || null;
+          const fileName = basename(url.searchParams.get('name') ?? `upload-${Date.now()}.bin`);
+          const mimeType = String(req.headers['content-type'] ?? 'application/octet-stream');
+          if (!docId) {
+            sendJson(res, 400, { error: 'docId required' });
+            return;
+          }
+          const raw = await readBody(req);
+          if (raw.byteLength === 0) {
+            sendJson(res, 400, { error: '上传文件为空' });
+            return;
+          }
+          const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+          let pdfPageCount: number | undefined;
+          if (fileName.toLowerCase().endsWith('.pdf') || mimeType.includes('application/pdf')) {
+            try {
+              const opened = await pdfLoader.load(bytes, fileName);
+              pdfPageCount = opened.pages.length;
+              await opened.close();
+            } catch {
+              // Keep upload resilient even if PDF metadata fails to probe.
+            }
+          }
+          const analyzed = summarizeAttachmentBytes(fileName, mimeType, bytes, { pdfPageCount });
+          const attId = `att-${randomBytes(8).toString('hex')}`;
+          const filePath = library.saveAttachmentFile(docId, attId, fileName, bytes);
+          const attachment = store.saveAttachment({
+            id: attId,
+            docId,
+            sessionId,
+            fileName,
+            mimeType: analyzed.mimeType,
+            kind: analyzed.kind,
+            sizeBytes: bytes.byteLength,
+            filePath,
+            summary: analyzed.summary,
+          });
+          sendJson(res, 200, { attachment });
+          return;
+        }
+      }
+
+      if (path.startsWith('/api/web/agent/attachments/')) {
+        const rest = path.slice('/api/web/agent/attachments/'.length).split('/');
+        const attachmentId = decodeURIComponent(rest[0] ?? '');
+        const sub = rest[1] ?? '';
+        if (req.method === 'GET' && sub === 'file') {
+          const att = store.getAttachment(attachmentId);
+          if (!att) {
+            sendJson(res, 404, { error: 'Attachment not found' });
+            return;
+          }
+          const bytes = library.readAttachmentFile(att.docId, att.filePath);
+          if (!bytes) {
+            sendJson(res, 404, { error: 'Attachment file missing on disk' });
+            return;
+          }
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': att.mimeType || 'application/octet-stream',
+            'Content-Length': String(bytes.byteLength),
+            'Cache-Control': 'private, max-age=300',
+          });
+          res.end(Buffer.from(bytes));
+          return;
+        }
+        if (req.method === 'DELETE' && !sub) {
+          store.deleteAttachment(attachmentId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: `Unknown local API route: ${path}` });
+    } catch (error) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  const server: Server = createServer((req, res) => {
+    void handleRequest(req, res);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    token,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}

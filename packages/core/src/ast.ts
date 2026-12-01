@@ -105,6 +105,8 @@ export type BlockState = 'pending' | 'translating' | 'committed' | 'failed';
 /** A translated sentence (or other unit committed at once). */
 export interface Segment {
   index: number;
+  /** Engine-assigned sentence id, stable across retries of the same source revision. */
+  sentenceId?: string;
   inlines: Inline[];
   /** Range of `Block.sourceText` this segment translates. */
   sourceRange?: Span;

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDocumentStore } from '../store/documentStore';
 import { usePopoverStore } from '../controllers/popover';
@@ -14,6 +14,15 @@ export function Popover() {
   const { keep, hideSoon } = usePopoverStore.getState();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+
+  useEffect(() => {
+    if (!content) return;
+    const hide = () => usePopoverStore.getState().hide();
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') hide(); };
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('keydown', escape);
+    return () => { window.removeEventListener('scroll', hide, true); window.removeEventListener('keydown', escape); };
+  }, [content]);
 
   useLayoutEffect(() => {
     if (!rect || !ref.current) return setPos(null);

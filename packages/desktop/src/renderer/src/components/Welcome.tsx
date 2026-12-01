@@ -1,62 +1,431 @@
-import { useState } from 'react';
+/**
+ * Minimalist Codex-style initial launch screen:
+ * - Calm centered headline + floating Agent Composer box
+ * - Docked bottom bar with "选择文档项目" selector + "导入 PDF"
+ * - Keeps PDF as the primary project anchor; users can pick/drop a PDF and
+ *   optionally attach supplementary files (images, CSV/XLSX, JSON/SVD, DOCX/PPTX)
+ *   right from the start box to jump straight into Split reading + Agent mode.
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import type { WorkspaceDocument } from '@babelpaper/engine';
+import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore } from '../store/documentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore } from '../store/uiStore';
 import { openFile, openPdf } from '../actions';
-import { readDroppedFile } from '../platform';
-import { IconFile, IconKey } from './icons';
+import {
+  fetchManagedDocPdf,
+  fetchWebPaper,
+  isWebDevServer,
+  readDroppedFile,
+  type WebPaperEntry,
+} from '../platform';
+import {
+  IconArrowUp,
+  IconChevronDown,
+  IconClose,
+  IconFile,
+  IconFolder,
+  IconKey,
+  IconPlus,
+  IconSparkle,
+  IconUpload,
+} from './icons';
+
+const EXTRA_FILE_ACCEPT =
+  'image/*,.pdf,.csv,.tsv,.xlsx,.docx,.pptx,.json,.yaml,.yml,.xml,.svd,.dts,.dtsi,.md,.txt,.log,.h,.hpp,.c,.cpp,.py,.ts,.js';
+
+function shortPaperLabel(name: string): string {
+  if (/Spatially-Adaptive_Feature_Modulation/i.test(name)) return 'SAFMN (ICCV 2023)';
+  if (/Rewrite_the_Stars/i.test(name)) return 'StarNet (CVPR 2024)';
+  if (/HDNet/i.test(name)) return 'HDNet (CVPR 2022)';
+  return name.replace(/\.pdf$/i, '').slice(0, 42);
+}
+
+type SelectedTarget =
+  | { kind: 'managed'; doc: WorkspaceDocument }
+  | { kind: 'sample'; paper: WebPaperEntry }
+  | { kind: 'localPdf'; file: File };
 
 export function Welcome() {
   const loading = useDocumentStore((s) => s.loading);
   const loadError = useDocumentStore((s) => s.loadError);
   const keyConfigured = useSettingsStore((s) => s.keyStatus.configured);
+  const modelName = useSettingsStore((s) => s.settings.model.translationModel);
+  const projects = useAgentStore((s) => s.projects);
+  const library = useAgentStore((s) => s.library);
+  const effort = useAgentStore((s) => s.reasoningEffort);
+  const setEffort = useAgentStore((s) => s.setReasoningEffort);
+
+  const [prompt, setPrompt] = useState('');
+  const [selected, setSelected] = useState<SelectedTarget | null>(null);
+  const [extraFiles, setExtraFiles] = useState<File[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [hint, setHint] = useState<string | null>(null);
+  const [launching, setLaunching] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pickerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(180, Math.max(46, el.scrollHeight))}px`;
+  }, [prompt]);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (pickerRef.current?.contains(e.target as Node)) return;
+      setPickerOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [pickerOpen]);
+
+  const managedFileNames = new Set(projects.map((p) => p.fileName.toLowerCase()));
+  const samplePapers = library.filter((item) => !managedFileNames.has(item.name.toLowerCase()));
+
+  const selectedLabel = selected
+    ? selected.kind === 'managed'
+      ? selected.doc.title || shortPaperLabel(selected.doc.fileName)
+      : selected.kind === 'sample'
+        ? shortPaperLabel(selected.paper.name)
+        : selected.file.name
+    : null;
+
+  const openTargetNow = async (target: SelectedTarget, initialPrompt?: string, attachmentsToUpload: File[] = []) => {
+    setLaunching(true);
+    setHint(null);
+    setPickerOpen(false);
+    try {
+      const hasFollowup = !!initialPrompt?.trim() || attachmentsToUpload.length > 0;
+      if (hasFollowup && useUiStore.getState().workspaceMode === 'reader') {
+        useUiStore.getState().set({ workspaceMode: 'split' });
+      }
+      if (target.kind === 'managed') {
+        if (isWebDevServer) {
+          const url = new URL(location.href);
+          url.searchParams.set('paper', target.doc.fileName);
+          url.searchParams.delete('page');
+          history.replaceState(null, '', url.toString());
+        }
+        const opened = await fetchManagedDocPdf(target.doc.docId, target.doc.fileName);
+        await openFile(opened, false);
+      } else if (target.kind === 'sample') {
+        if (isWebDevServer) {
+          const url = new URL(location.href);
+          url.searchParams.set('paper', target.paper.name);
+          url.searchParams.delete('page');
+          history.replaceState(null, '', url.toString());
+        }
+        await openFile(await fetchWebPaper(target.paper.name), false);
+      } else {
+        await openFile(await readDroppedFile(target.file), true);
+      }
+
+      const activeDocId = useDocumentStore.getState().doc?.docId;
+      if (activeDocId && hasFollowup) {
+        const uploadedIds: string[] = [];
+        if (attachmentsToUpload.length > 0) {
+          const created = await useAgentStore.getState().uploadAttachments(attachmentsToUpload);
+          uploadedIds.push(...created.map((a) => a.id));
+        }
+        if (initialPrompt?.trim() || uploadedIds.length > 0) {
+          void useAgentStore.getState().sendMessage(initialPrompt ?? '', uploadedIds);
+        }
+      }
+    } catch (error) {
+      useDocumentStore.setState({ loadError: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setLaunching(false);
+    }
+  };
+
+  const handleFilesPicked = (list: FileList | File[]) => {
+    const incoming = Array.from(list);
+    if (incoming.length === 0) return;
+    setHint(null);
+    let nextTarget = selected;
+    const nextExtras: File[] = [];
+    for (const file of incoming) {
+      if (!nextTarget && file.name.toLowerCase().endsWith('.pdf')) {
+        nextTarget = { kind: 'localPdf', file };
+      } else {
+        nextExtras.push(file);
+      }
+    }
+    if (nextTarget !== selected) setSelected(nextTarget);
+    if (nextExtras.length > 0) setExtraFiles((prev) => [...prev, ...nextExtras]);
+  };
+
+  const handleSubmit = () => {
+    if (loading || launching) return;
+    if (!selected) {
+      setPickerOpen(true);
+      setHint('请先选择一份 PDF 文档项目，或直接把 PDF 拖到窗口中');
+      return;
+    }
+    void openTargetNow(selected, prompt, extraFiles);
+  };
+
+  const canSubmit = !!selected && (prompt.trim().length > 0 || extraFiles.length > 0 || selected.kind === 'localPdf');
 
   return (
     <div
-      className={`welcome${dragging ? ' dragging' : ''}`}
+      className={`home-stage${dragging ? ' dragging' : ''}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
       }}
-      onDragLeave={() => setDragging(false)}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
       onDrop={async (e) => {
         e.preventDefault();
+        e.stopPropagation();
         setDragging(false);
-        const file = [...e.dataTransfer.files].find((f) => f.name.toLowerCase().endsWith('.pdf'));
-        if (file) await openFile(await readDroppedFile(file));
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length === 0) return;
+        // If user dropped a single PDF with no prompt typed yet, open it straight away.
+        if (files.length === 1 && files[0]!.name.toLowerCase().endsWith('.pdf') && !prompt.trim() && extraFiles.length === 0) {
+          await openTargetNow({ kind: 'localPdf', file: files[0]! });
+          return;
+        }
+        handleFilesPicked(files);
       }}
     >
-      <div className="welcome-card">
-        <div className="welcome-mark">B</div>
-        <h1>BabelPaper</h1>
-        <p className="tagline">Translate documents, not just text.</p>
-        <button className="btn primary big" onClick={() => void openPdf()} disabled={loading}>
-          <IconFile /> {loading ? '正在打开…' : '打开论文 PDF'}
-        </button>
-        <p className="muted small">或把 PDF 拖到这里 · <span className="kbd">Ctrl</span>+<span className="kbd">O</span></p>
-        {loadError && <p className="warn">打开失败：{loadError}</p>}
+      <div className="home-center">
+        <h1 className="home-title">今天要读哪份文档？</h1>
 
-        <ul className="welcome-points">
-          <li>
-            <b>左右对照</b>
-            <span>原文按原样渲染，译文保持原版面，图表直接沿用原图</span>
-          </li>
-          <li>
-            <b>边读边译</b>
-            <span>先翻正在看的部分，逐句流式出现</span>
-          </li>
-          <li>
-            <b>批注双向同步</b>
-            <span>在任一侧划线或批注，另一侧对应句子同步显示</span>
-          </li>
-        </ul>
+        <div className="home-stack">
+          <div className="home-composer">
+            {(selected?.kind === 'localPdf' || extraFiles.length > 0) && (
+              <div className="home-staged-files">
+                {selected?.kind === 'localPdf' && (
+                  <span className="home-file-chip primary">
+                    <IconFile size={12} />
+                    <span>{selected.file.name}</span>
+                    <button type="button" className="icon-btn tiny" title="移除" onClick={() => setSelected(null)}>
+                      <IconClose size={11} />
+                    </button>
+                  </span>
+                )}
+                {extraFiles.map((f, idx) => (
+                  <span key={`${f.name}-${idx}`} className="home-file-chip">
+                    <span>{f.name}</span>
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="移除附件"
+                      onClick={() => setExtraFiles((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <IconClose size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
 
-        {!keyConfigured && (
-          <button className="key-callout" onClick={() => useUiStore.getState().set({ settingsOpen: true })}>
-            <IconKey size={14} />
-            还没有配置模型 API Key —— 现在可用模拟引擎体验全部界面功能
-          </button>
+            <textarea
+              ref={textareaRef}
+              className="home-input"
+              placeholder={
+                selectedLabel
+                  ? `围绕《${selectedLabel}》提问，或继续添加图片 / 表格 / 勘误表…`
+                  : '输入问题开始阅读，或直接选择 / 拖入 PDF 文档…'
+              }
+              value={prompt}
+              disabled={loading || launching}
+              onChange={(e) => {
+                setPrompt(e.target.value);
+                if (hint) setHint(null);
+              }}
+              onPaste={(e) => {
+                const files = Array.from(e.clipboardData.files);
+                if (files.length > 0) {
+                  e.preventDefault();
+                  handleFilesPicked(files);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSubmit();
+                }
+              }}
+            />
+
+            <div className="home-composer-bar">
+              <div className="home-composer-left">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept={EXTRA_FILE_ACCEPT}
+                  hidden
+                  onChange={(e) => {
+                    if (e.target.files) handleFilesPicked(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  className="home-plus-btn"
+                  title="添加 PDF 或补充文件（图片、CSV/XLSX、JSON/SVD、DOCX/PPTX 等）"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <IconPlus size={16} />
+                </button>
+                <span className="home-scope-hint">
+                  {extraFiles.length > 0 ? `已附带 ${extraFiles.length} 个补充文件` : '按需精翻 · 零自动扣费'}
+                </span>
+              </div>
+
+              <div className="home-composer-right">
+                <span className="home-model-label" title="可在左下角设置中切换模型">
+                  <IconSparkle size={12} />
+                  <span>{modelName}</span>
+                </span>
+                <select
+                  className="composer-select"
+                  value={effort}
+                  title="Agent 推理深度"
+                  onChange={(e) => setEffort(e.target.value as 'low' | 'medium' | 'high')}
+                >
+                  <option value="low">快速</option>
+                  <option value="medium">均衡</option>
+                  <option value="high">深度</option>
+                </select>
+                <button
+                  type="button"
+                  className="home-send-btn"
+                  title={selected ? '打开并发送 (Enter)' : '请先选择 PDF 文档'}
+                  disabled={loading || launching || !canSubmit}
+                  onClick={handleSubmit}
+                >
+                  <IconArrowUp size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="home-dock">
+            <div className="home-dock-left">
+              <div className="home-picker-wrap" ref={pickerRef}>
+                <button
+                  type="button"
+                  className={`home-dock-btn${selected ? ' selected' : ''}`}
+                  onClick={() => setPickerOpen((v) => !v)}
+                >
+                  <IconFolder size={13} />
+                  <span className="home-dock-label">{selectedLabel ?? '选择项目'}</span>
+                  <IconChevronDown size={12} />
+                </button>
+
+                {pickerOpen && (
+                  <div className="home-project-menu" role="menu">
+                    {projects.length > 0 && (
+                      <>
+                        <div className="home-menu-sec">已有 PDF 文档项目</div>
+                        {projects.map((doc) => (
+                          <button
+                            key={doc.docId}
+                            type="button"
+                            className={`home-menu-item${selected?.kind === 'managed' && selected.doc.docId === doc.docId ? ' on' : ''}`}
+                            onClick={() => {
+                              const target: SelectedTarget = { kind: 'managed', doc };
+                              if (!prompt.trim() && extraFiles.length === 0) {
+                                void openTargetNow(target);
+                              } else {
+                                setSelected(target);
+                                setPickerOpen(false);
+                                setHint(null);
+                                textareaRef.current?.focus();
+                              }
+                            }}
+                          >
+                            <IconFile size={13} />
+                            <span className="home-menu-title">{doc.title || shortPaperLabel(doc.fileName)}</span>
+                            <span className="home-menu-meta">{doc.pageCount > 0 ? `${doc.pageCount}p` : ''}</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+
+                    {isWebDevServer && samplePapers.length > 0 && (
+                      <>
+                        <div className="home-menu-sec">参考文档库</div>
+                        {samplePapers.slice(0, 10).map((paper) => (
+                          <button
+                            key={paper.name}
+                            type="button"
+                            className={`home-menu-item${selected?.kind === 'sample' && selected.paper.name === paper.name ? ' on' : ''}`}
+                            onClick={() => {
+                              const target: SelectedTarget = { kind: 'sample', paper };
+                              if (!prompt.trim() && extraFiles.length === 0) {
+                                void openTargetNow(target);
+                              } else {
+                                setSelected(target);
+                                setPickerOpen(false);
+                                setHint(null);
+                                textareaRef.current?.focus();
+                              }
+                            }}
+                          >
+                            <IconFile size={13} />
+                            <span className="home-menu-title">{shortPaperLabel(paper.name)}</span>
+                            <span className="home-menu-meta">{(paper.size / 1024 / 1024).toFixed(1)} MB</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+
+                    {projects.length === 0 && samplePapers.length === 0 && (
+                      <div className="home-menu-empty">还没有文档项目，点击右侧「导入 PDF」开始</div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="home-dock-btn"
+                disabled={loading || launching}
+                onClick={() => void openPdf()}
+              >
+                <IconUpload size={13} />
+                <span>导入 PDF</span>
+              </button>
+            </div>
+
+            <div className="home-dock-right">
+              {!keyConfigured ? (
+                <button
+                  type="button"
+                  className="home-dock-btn warn-link"
+                  onClick={() => useUiStore.getState().set({ settingsOpen: true })}
+                >
+                  <IconKey size={12} />
+                  <span>配置 API Key</span>
+                </button>
+              ) : (
+                <span className="home-ready-dot" title="BYOK 模型已就绪">
+                  BYOK 就绪
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {(hint || loadError) && (
+          <p className={`home-feedback${loadError ? ' error' : ''}`}>
+            {loadError ? `打开失败：${loadError}` : hint}
+          </p>
         )}
       </div>
     </div>
