@@ -79,7 +79,7 @@ export function Sidebar() {
     if (!doc) return;
     await useAgentStore.getState().createSession(doc.docId, '新对话');
     if (useUiStore.getState().workspaceMode === 'reader') {
-      setUi({ workspaceMode: 'split' });
+      setUi({ agentSheetOpen: true });
     }
   };
 
@@ -205,7 +205,7 @@ function DocumentProjectsTree() {
 
   const handleSelectSession = async (project: WorkspaceDocument, sessionId: string) => {
     if (useUiStore.getState().workspaceMode === 'reader') {
-      useUiStore.getState().set({ workspaceMode: 'split' });
+      useUiStore.getState().set({ agentSheetOpen: true });
     }
     if (currentDoc?.docId === project.docId) {
       await selectSession(sessionId);
@@ -216,7 +216,7 @@ function DocumentProjectsTree() {
 
   const handleNewSessionForProject = async (project: WorkspaceDocument) => {
     if (useUiStore.getState().workspaceMode === 'reader') {
-      useUiStore.getState().set({ workspaceMode: 'split' });
+      useUiStore.getState().set({ agentSheetOpen: true });
     }
     setCollapsed((prev) => ({ ...prev, [project.docId]: false }));
     const created = await createSession(project.docId, '新对话');

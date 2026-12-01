@@ -1,9 +1,11 @@
 /* ================================================================ shell */
 
 .app {
-  display: grid;
-  grid-template-rows: var(--titlebar-h) auto 1fr var(--statusbar-h);
+  position: relative;
+  width: 100vw;
   height: 100vh;
+  overflow: hidden;
+  background: var(--bg-app);
 }
 
 .titlebar {
@@ -140,7 +142,7 @@
 .split {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
-  grid-template-rows: 30px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100%;
 }
 .split.view-target {
@@ -149,34 +151,11 @@
 .split.view-source {
   grid-template-columns: minmax(0, 1fr) 0 0;
 }
-.split.view-target > :nth-child(3n + 1),
-.split.view-source > :nth-child(3n) {
+.split.view-target > .source-pane,
+.split.view-target > .pane-divider,
+.split.view-source > .target-pane,
+.split.view-source > .pane-divider {
   visibility: hidden;
-}
-.pane-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 0 14px;
-  overflow: hidden;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-panel);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.pane-head .muted {
-  font-weight: 400;
-}
-.head-progress {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-  font-weight: 400;
-  color: var(--text-tertiary);
-  font-variant-numeric: tabular-nums;
 }
 .pane {
   position: relative;
@@ -184,16 +163,36 @@
   min-width: 0;
   overscroll-behavior: contain;
 }
+/* Eliminate the center scrollbar trench between synchronized Original & Translation panes */
+.source-pane {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.source-pane::-webkit-scrollbar {
+  display: none;
+}
+.target-pane {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 128, 144, 0.28) transparent;
+}
+.target-pane::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.target-pane::-webkit-scrollbar-thumb {
+  background: rgba(120, 128, 144, 0.28);
+  border-radius: 999px;
+}
 .pane-divider {
-  background: var(--border);
+  background: var(--spine-line);
 }
 .pane-content {
   display: flex;
   flex-direction: column;
   align-items: center;
   min-width: max-content;
-  padding-left: 24px;
-  padding-right: 24px;
+  padding-left: 6px;
+  padding-right: 6px;
 }
 
 .page {
@@ -209,10 +208,15 @@
   inset: 0;
   display: block;
 }
-:root[data-paper='sepia'] .page-canvas,
-:root[data-paper='sepia'] .tblock.region canvas,
-:root[data-paper='sepia'] .crop canvas,
-:root[data-paper='sepia'] .thumb-page canvas {
+/* Seamless eye-care paper synchronization: white PDF pixels blend into matte/mist/stone/sepia & dimmed dark-mode paper */
+:root[data-theme='dark'] .page-canvas,
+:root[data-theme='dark'] .tblock.region canvas,
+:root[data-theme='dark'] .crop canvas,
+:root[data-theme='dark'] .thumb-page canvas,
+:root:not([data-theme='dark']):not([data-paper='white']) .page-canvas,
+:root:not([data-theme='dark']):not([data-paper='white']) .tblock.region canvas,
+:root:not([data-theme='dark']):not([data-paper='white']) .crop canvas,
+:root:not([data-theme='dark']):not([data-paper='white']) .thumb-page canvas {
   mix-blend-mode: multiply;
 }
 .page-inner {

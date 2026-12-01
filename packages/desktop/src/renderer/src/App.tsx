@@ -7,22 +7,24 @@ import { createEngine } from './engine';
 import { openFile, openPdf } from './actions';
 import { babel, hasEngineApi, initEngineApi, isWebDevServer, readDroppedFile, resetWebEngineCache } from './platform';
 import { goBack, gotoPage } from './controllers/navigation';
-import { annotateSelection } from './components/SelectionToolbar';
+import { annotateSelection, SelectionToolbar } from './components/SelectionToolbar';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { RightPanel } from './components/RightPanel';
-import { StatusBar } from './components/StatusBar';
 import { SplitView } from './components/SplitView';
 import { AgentPane } from './components/AgentPane';
 import { ArtifactModal } from './components/ArtifactModal';
 import { SearchDialog } from './components/SearchDialog';
-import { SelectionToolbar } from './components/SelectionToolbar';
 import { Popover } from './components/Popover';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Welcome } from './components/Welcome';
 import { Notices } from './components/Notices';
+import { IconArrowUp, IconPlus, IconReticle } from './components/icons';
 import { useDocumentTranslation } from './controllers/documentTranslation';
 import { useLayoutPlanning } from './controllers/layoutPlanning';
+
+const CAPSULE_ACCEPT =
+  'image/*,.pdf,.csv,.tsv,.xlsx,.docx,.pptx,.json,.yaml,.yml,.xml,.svd,.dts,.dtsi,.md,.txt,.log,.h,.hpp,.c,.cpp,.py,.ts,.js';
 
 let started = false;
 
@@ -48,11 +50,10 @@ function useStartup(): { ready: boolean; bootstrapping: boolean } {
     if (params.get('benchmark') === '1') {
       void import('./dev/benchmark').then((m) => m.installBenchmark(engine));
     }
-    void Promise.all([useSettingsStore.getState().load(), initEngineApi()])
-      .finally(() => {
-        setReady(true);
-        void useAgentStore.getState().loadLibrary();
-      });
+    void Promise.all([useSettingsStore.getState().load(), initEngineApi()]).finally(() => {
+      setReady(true);
+      void useAgentStore.getState().loadLibrary();
+    });
     const startOpen = async () => {
       try {
         await initEngineApi();
@@ -102,11 +103,26 @@ function useShortcuts(): void {
       if (mod && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void openPdf();
+      } else if (e.key === 'Escape' && !ui.settingsOpen && !ui.searchOpen && !ui.selection) {
+        if (ui.agentSheetOpen) {
+          e.preventDefault();
+          ui.set({ agentSheetOpen: false });
+        } else if (ui.leftOpen || ui.rightOpen) {
+          e.preventDefault();
+          ui.set({ leftOpen: false, rightOpen: false });
+        }
       } else if (!hasDoc) {
         return;
       } else if (hasEngineApi && mod && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'k')) {
         e.preventDefault();
         ui.set({ searchOpen: true });
+      } else if (mod && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        if (ui.workspaceMode === 'reader') {
+          ui.set({ agentSheetOpen: !ui.agentSheetOpen });
+        } else {
+          ui.set({ workspaceMode: 'reader', agentSheetOpen: true });
+        }
       } else if (mod && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         ui.zoomBy(1);
@@ -172,6 +188,98 @@ class PanelErrorBoundary extends Component<{ name: string; children: ReactNode }
   }
 }
 
+/**
+ * iPhone Dynamic-Island-style Liquid Crystal Capsule at the bottom center of
+ * the reading canvas that fluidly morphs into a floating glass Agent sheet.
+ */
+function MorphingAgent() {
+  const open = useUiStore((s) => s.agentSheetOpen);
+  const setUi = useUiStore((s) => s.set);
+  const streaming = useAgentStore((s) => s.streaming);
+  const draft = useAgentStore((s) => s.composerDraft);
+  const uploadAttachments = useAgentStore((s) => s.uploadAttachments);
+  const [focusToken, setFocusToken] = useState(0);
+  const quickFileRef = useRef<HTMLInputElement>(null);
+
+  const expandSheet = () => {
+    setUi({ agentSheetOpen: true });
+    setFocusToken((n) => n + 1);
+  };
+
+  return (
+    <aside
+      className={`agent-morph-shell liquid-glass liquid-sheet${open ? ' is-sheet' : ' is-capsule'}`}
+      aria-label="Document Agent"
+    >
+      {open ? (
+        <PanelErrorBoundary name="研读助手">
+          <AgentPane mode="sheet" autoFocusToken={focusToken} />
+        </PanelErrorBoundary>
+      ) : (
+        <div
+          className="capsule-trigger"
+          role="button"
+          tabIndex={0}
+          title="展开原文研读与溯源抽屉 (Ctrl+J)"
+          onClick={expandSheet}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              expandSheet();
+            }
+          }}
+        >
+          <input
+            ref={quickFileRef}
+            type="file"
+            multiple
+            accept={CAPSULE_ACCEPT}
+            hidden
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                void uploadAttachments(e.target.files);
+                expandSheet();
+              }
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="capsule-plus-btn tactile"
+            title="上传补充图片、表格或勘误表并提问"
+            onClick={(e) => {
+              e.stopPropagation();
+              quickFileRef.current?.click();
+            }}
+          >
+            <IconPlus size={14} />
+          </button>
+
+          <div className="capsule-prompt-preview">
+            {streaming ? (
+              <>
+                <span className="tool-dot running" />
+                <span className="capsule-live-text">正在研读原文并核对证据…（点击查看）</span>
+              </>
+            ) : (
+              <>
+                <IconReticle size={14} />
+                <span className="capsule-placeholder">
+                  {draft.trim() ? draft : '向文档提问、检索寄存器符号，或粘贴截图…'}
+                </span>
+              </>
+            )}
+          </div>
+
+          <span className="capsule-send-badge" aria-hidden="true">
+            <IconArrowUp size={13} />
+          </span>
+        </div>
+      )}
+    </aside>
+  );
+}
+
 function CenterStage() {
   const workspaceMode = useUiStore((s) => s.workspaceMode);
   const splitRatio = useUiStore((s) => s.splitRatio);
@@ -191,7 +299,7 @@ function CenterStage() {
         raf = 0;
         const rect = container.getBoundingClientRect();
         if (rect.width <= 0) return;
-        const next = Math.max(0.32, Math.min(0.75, (ev.clientX - rect.left) / rect.width));
+        const next = Math.max(0.36, Math.min(0.76, (ev.clientX - rect.left) / rect.width));
         setUi({ splitRatio: next });
       });
     };
@@ -206,13 +314,17 @@ function CenterStage() {
   };
 
   if (workspaceMode === 'reader') {
-    return <section className="viewer"><SplitView /></section>;
+    return (
+      <section className="viewer">
+        <SplitView />
+      </section>
+    );
   }
 
   if (workspaceMode === 'agent') {
     return (
       <section className="stage-agent-only">
-        <AgentPane />
+        <AgentPane mode="full" />
       </section>
     );
   }
@@ -221,12 +333,20 @@ function CenterStage() {
     <div
       ref={stageRef}
       className={`center-split${draggingSplit ? ' dragging' : ''}`}
-      style={{ gridTemplateColumns: `minmax(0, ${Math.round(splitRatio * 100)}%) 5px minmax(0, 1fr)` }}
+      style={{ gridTemplateColumns: `minmax(0, ${Math.round(splitRatio * 100)}%) 1px minmax(0, 1fr)` }}
     >
-      <section className="viewer"><SplitView /></section>
-      <div className="split-handle" role="separator" aria-orientation="vertical" title="拖动调整阅读与对话比例" onMouseDown={startDrag} />
+      <section className="viewer">
+        <SplitView />
+      </section>
+      <div
+        className="split-handle"
+        role="separator"
+        aria-orientation="vertical"
+        title="拖动调整阅读与对话比例"
+        onMouseDown={startDrag}
+      />
       <section className="stage-agent-pane">
-        <AgentPane />
+        <AgentPane mode="docked" />
       </section>
     </div>
   );
@@ -241,15 +361,44 @@ export function App() {
   const loading = useDocumentStore((s) => s.loading);
   const leftOpen = useUiStore((s) => s.leftOpen);
   const rightOpen = useUiStore((s) => s.rightOpen);
+  const workspaceMode = useUiStore((s) => s.workspaceMode);
+  const sheenRaf = useRef(0);
 
   if (!ready) return null;
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      onPointerMove={(e) => {
+        if (sheenRaf.current) return;
+        const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('.liquid-glass');
+        if (!target) return;
+        const clientX = e.clientX;
+        const clientY = e.clientY;
+        sheenRaf.current = requestAnimationFrame(() => {
+          sheenRaf.current = 0;
+          const rect = target.getBoundingClientRect();
+          target.style.setProperty('--mx', `${clientX - rect.left}px`);
+          target.style.setProperty('--my', `${clientY - rect.top}px`);
+        });
+      }}
+    >
+      {/* Hidden sRGB Optical Lens Filter for Liquid Crystal Edge Refraction */}
+      <svg className="optical-svg-defs" width="0" height="0" aria-hidden="true">
+        <defs>
+          <filter id="babel-crystal-lens" x="-10%" y="-10%" width="120%" height="120%" colorInterpolationFilters="sRGB">
+            <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018" numOctaves={2} seed={11} result="wave" />
+            <feGaussianBlur in="wave" stdDeviation={4} result="smoothWave" />
+            <feDisplacementMap in="SourceGraphic" in2="smoothWave" scale={6} xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+        </defs>
+      </svg>
+
       <TitleBar />
       <Notices />
+
       <main
-        className={`workspace${leftOpen ? ' left-open' : ''}${hasDoc && rightOpen ? ' right-open' : ''}`}
+        className="workspace-shell"
         onDragOver={(e) => e.preventDefault()}
         onDrop={async (e) => {
           e.preventDefault();
@@ -257,32 +406,46 @@ export function App() {
           if (file) await openFile(await readDroppedFile(file), true);
         }}
       >
-        {leftOpen && (
-          <PanelErrorBoundary name="左侧栏">
-            <Sidebar />
-          </PanelErrorBoundary>
-        )}
-        {hasDoc ? (
-          <>
+        {/* Left Flush Edge-to-Edge Sidebar Rail (0px top/left/bottom gaps) */}
+        <div className={`dock-rail left-rail${leftOpen ? ' open' : ''}`}>
+          <div className="dock-rail-inner">
+            <PanelErrorBoundary name="左侧栏">
+              <Sidebar />
+            </PanelErrorBoundary>
+          </div>
+        </div>
+
+        {/* Center Full-Bleed Workspace Stage */}
+        <div className="workspace-main">
+          {hasDoc ? (
             <PanelErrorBoundary name="主工作区">
               <CenterStage />
             </PanelErrorBoundary>
-            {rightOpen && (
+          ) : loading || bootstrapping ? (
+            <section className="opening-stage" aria-live="polite">
+              <div className="opening-spinner" />
+              <span>正在打开文档…</span>
+            </section>
+          ) : (
+            <Welcome />
+          )}
+
+          {/* Bottom-Center Morphing Liquid Crystal Agent Capsule <-> Sheet */}
+          {hasDoc && workspaceMode === 'reader' && <MorphingAgent />}
+        </div>
+
+        {/* Right Flush Edge-to-Edge Inspector Rail */}
+        {hasDoc && (
+          <div className={`dock-rail right-rail${rightOpen ? ' open' : ''}`}>
+            <div className="dock-rail-inner">
               <PanelErrorBoundary name="右侧栏">
                 <RightPanel />
               </PanelErrorBoundary>
-            )}
-          </>
-        ) : loading || bootstrapping ? (
-          <section className="opening-stage" aria-live="polite">
-            <div className="opening-spinner" />
-            <span>正在打开文档…</span>
-          </section>
-        ) : (
-          <Welcome />
+            </div>
+          </div>
         )}
       </main>
-      <StatusBar />
+
       <SelectionToolbar />
       <Popover />
       <SearchDialog />

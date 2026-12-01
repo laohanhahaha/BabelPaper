@@ -60,7 +60,7 @@ export function SelectionToolbar() {
   return (
     <div
       ref={ref}
-      className="selection-toolbar"
+      className="selection-toolbar liquid-glass"
       style={pos ? { left: pos.left, top: pos.top } : { visibility: 'hidden' }}
       onMouseDown={(e) => e.preventDefault()}
     >
@@ -75,7 +75,7 @@ export function SelectionToolbar() {
             '',
           );
           window.getSelection()?.removeAllRanges();
-          useUiStore.getState().set({ selection: null });
+          useUiStore.getState().set({ selection: null, agentSheetOpen: true });
         }}
       >
         <IconSparkle size={13} /> 问 Agent

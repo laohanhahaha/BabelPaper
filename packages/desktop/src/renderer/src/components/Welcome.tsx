@@ -23,15 +23,16 @@ import {
 } from '../platform';
 import {
   IconArrowUp,
+  IconBrandFolio,
   IconChevronDown,
   IconClose,
   IconFile,
   IconFolder,
   IconKey,
   IconPlus,
-  IconSparkle,
   IconUpload,
 } from './icons';
+import { ModelEffortPicker } from './ModelEffortPicker';
 
 const EXTRA_FILE_ACCEPT =
   'image/*,.pdf,.csv,.tsv,.xlsx,.docx,.pptx,.json,.yaml,.yml,.xml,.svd,.dts,.dtsi,.md,.txt,.log,.h,.hpp,.c,.cpp,.py,.ts,.js';
@@ -52,11 +53,8 @@ export function Welcome() {
   const loading = useDocumentStore((s) => s.loading);
   const loadError = useDocumentStore((s) => s.loadError);
   const keyConfigured = useSettingsStore((s) => s.keyStatus.configured);
-  const modelName = useSettingsStore((s) => s.settings.model.translationModel);
   const projects = useAgentStore((s) => s.projects);
   const library = useAgentStore((s) => s.library);
-  const effort = useAgentStore((s) => s.reasoningEffort);
-  const setEffort = useAgentStore((s) => s.setReasoningEffort);
 
   const [prompt, setPrompt] = useState('');
   const [selected, setSelected] = useState<SelectedTarget | null>(null);
@@ -104,8 +102,11 @@ export function Welcome() {
     setPickerOpen(false);
     try {
       const hasFollowup = !!initialPrompt?.trim() || attachmentsToUpload.length > 0;
-      if (hasFollowup && useUiStore.getState().workspaceMode === 'reader') {
-        useUiStore.getState().set({ workspaceMode: 'split' });
+      if (hasFollowup) {
+        useUiStore.getState().set({
+          workspaceMode: useUiStore.getState().workspaceMode === 'split' ? 'split' : 'reader',
+          agentSheetOpen: true,
+        });
       }
       if (target.kind === 'managed') {
         if (isWebDevServer) {
@@ -200,10 +201,13 @@ export function Welcome() {
       }}
     >
       <div className="home-center">
+        <div className="home-emblem liquid-glass" aria-hidden="true">
+          <IconBrandFolio size={22} />
+        </div>
         <h1 className="home-title">今天要读哪份文档？</h1>
 
         <div className="home-stack">
-          <div className="home-composer">
+          <div className="home-composer liquid-glass liquid-sheet">
             {(selected?.kind === 'localPdf' || extraFiles.length > 0) && (
               <div className="home-staged-files">
                 {selected?.kind === 'localPdf' && (
@@ -287,20 +291,7 @@ export function Welcome() {
               </div>
 
               <div className="home-composer-right">
-                <span className="home-model-label" title="可在左下角设置中切换模型">
-                  <IconSparkle size={12} />
-                  <span>{modelName}</span>
-                </span>
-                <select
-                  className="composer-select"
-                  value={effort}
-                  title="Agent 推理深度"
-                  onChange={(e) => setEffort(e.target.value as 'low' | 'medium' | 'high')}
-                >
-                  <option value="low">快速</option>
-                  <option value="medium">均衡</option>
-                  <option value="high">深度</option>
-                </select>
+                <ModelEffortPicker placement="down" align="right" />
                 <button
                   type="button"
                   className="home-send-btn"
@@ -408,7 +399,7 @@ export function Welcome() {
                 <button
                   type="button"
                   className="home-dock-btn warn-link"
-                  onClick={() => useUiStore.getState().set({ settingsOpen: true })}
+                  onClick={() => useUiStore.getState().set({ settingsOpen: true, settingsTab: 'models' })}
                 >
                   <IconKey size={12} />
                   <span>配置 API Key</span>

@@ -9,11 +9,11 @@ import { useEffect, useRef, useState } from 'react';
 import type { AgentArtifact, AgentAttachment, AgentMessage, AgentToolTrace } from '@babelpaper/engine';
 import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore } from '../store/documentStore';
-import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore } from '../store/uiStore';
 import { attachmentFileUrl } from '../platform';
 import { gotoPage } from '../controllers/navigation';
 import { MarkdownView } from './MarkdownView';
+import { ModelEffortPicker } from './ModelEffortPicker';
 import {
   IconArrowUp,
   IconArtifact,
@@ -22,10 +22,13 @@ import {
   IconChevronRight,
   IconClose,
   IconCopy,
+  IconDockRight,
   IconFile,
+  IconFloatSheet,
   IconImage,
+  IconMinimizeCapsule,
   IconPlus,
-  IconSparkle,
+  IconReticle,
   IconStop,
   IconTable,
 } from './icons';
@@ -213,10 +216,18 @@ function MessageCard({
   );
 }
 
-export function AgentPane() {
+export function AgentPane({
+  mode = 'full',
+  autoFocusToken,
+}: {
+  mode?: 'sheet' | 'docked' | 'full';
+  autoFocusToken?: number;
+} = {}) {
   const doc = useDocumentStore((s) => s.doc);
   const currentPage = useUiStore((s) => s.currentPage);
-  const modelName = useSettingsStore((s) => s.settings.model.translationModel);
+  const setUi = useUiStore((s) => s.set);
+  const activeSession = useAgentStore((s) => s.sessions.find((x) => x.id === s.activeSessionId) ?? null);
+  const createSession = useAgentStore((s) => s.createSession);
   const messages = useAgentStore((s) => s.messages);
   const artifacts = useAgentStore((s) => s.artifacts);
   const attachments = useAgentStore((s) => s.attachments);
@@ -226,10 +237,8 @@ export function AgentPane() {
   const runError = useAgentStore((s) => s.runError);
   const draft = useAgentStore((s) => s.composerDraft);
   const attached = useAgentStore((s) => s.attachedSelection);
-  const effort = useAgentStore((s) => s.reasoningEffort);
   const setDraft = useAgentStore((s) => s.setComposerDraft);
   const setAttached = useAgentStore((s) => s.setAttachedSelection);
-  const setEffort = useAgentStore((s) => s.setReasoningEffort);
   const uploadAttachments = useAgentStore((s) => s.uploadAttachments);
   const unstageAttachment = useAgentStore((s) => s.unstageAttachment);
   const removeAttachment = useAgentStore((s) => s.removeAttachment);
@@ -266,6 +275,12 @@ export function AgentPane() {
     if (attached) textareaRef.current?.focus();
   }, [attached]);
 
+  useEffect(() => {
+    if (!autoFocusToken) return;
+    const t = setTimeout(() => textareaRef.current?.focus(), 120);
+    return () => clearTimeout(t);
+  }, [autoFocusToken]);
+
   const canSend = !!doc && !streaming && uploadingCount === 0 && (draft.trim().length > 0 || stagedIds.length > 0);
   const submit = () => {
     if (!canSend) return;
@@ -289,15 +304,67 @@ export function AgentPane() {
       ];
 
   return (
-    <div className="agent-pane">
+    <div className={`agent-pane mode-${mode}`}>
+      {(mode === 'sheet' || mode === 'docked') && (
+        <div className="agent-sheet-head">
+          <div className="agent-sheet-title-wrap">
+            <IconReticle size={14} />
+            <span className="agent-sheet-title">{activeSession?.title || '原文研读与溯源'}</span>
+          </div>
+          <div className="agent-sheet-actions">
+            {doc && (
+              <button
+                type="button"
+                className="capsule-icon-btn tactile"
+                title="新建对话"
+                onClick={() => void createSession(doc.docId, '新对话')}
+              >
+                <IconPlus size={13} />
+              </button>
+            )}
+            {mode === 'sheet' ? (
+              <>
+                <button
+                  type="button"
+                  className="capsule-icon-btn tactile"
+                  title="固定到右侧并排阅读"
+                  onClick={() => setUi({ workspaceMode: 'split', agentSheetOpen: false })}
+                >
+                  <IconDockRight size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="agent-collapse-pill tactile"
+                  title="缩回底部灵动胶囊 (Esc)"
+                  onClick={() => setUi({ agentSheetOpen: false })}
+                >
+                  <IconMinimizeCapsule size={13} />
+                  <span>收起</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="agent-collapse-pill tactile"
+                title="转为悬浮灵动抽屉"
+                onClick={() => setUi({ workspaceMode: 'reader', agentSheetOpen: true })}
+              >
+                <IconFloatSheet size={13} />
+                <span>悬浮</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="agent-stream" ref={streamRef}>
         <div className="agent-column">
           {messages.length === 0 && !streaming && (
             <div className="agent-empty">
               <div className="agent-empty-icon">
-                <IconSparkle size={20} />
+                <IconReticle size={20} />
               </div>
-              <h2>Document Agent</h2>
+              <h2>原文研读与溯源</h2>
               <p className="muted">
                 {doc
                   ? `已挂载《${doc.title}》（${doc.pageCount} 页 · 当前第 ${pageNum} 页）。可直接全书检索、高清看图、按需翻译，或点击左下角 + 上传图片/表格/勘误表联合分析。`
@@ -493,20 +560,7 @@ export function AgentPane() {
               >
                 <IconPlus size={14} />
               </button>
-              <span className="composer-pill model" title="当前使用的模型（可在设置中切换）">
-                <IconSparkle size={12} />
-                <span className="composer-pill-text">{modelName}</span>
-              </span>
-              <select
-                className="composer-select"
-                value={effort}
-                title="Agent 推理深度"
-                onChange={(e) => setEffort(e.target.value as 'low' | 'medium' | 'high')}
-              >
-                <option value="low">快速</option>
-                <option value="medium">均衡</option>
-                <option value="high">深度推理</option>
-              </select>
+              <ModelEffortPicker placement="up" align="left" />
             </div>
             <div className="composer-bar-right">
               {streaming ? (

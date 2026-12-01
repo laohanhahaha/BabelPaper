@@ -12,8 +12,8 @@ import type { PageLayout } from './faithful';
 
 export type Keypoints = Array<readonly [number, number]>;
 
-export const PAGE_GAP = 16;
-export const PANE_PADDING = 24;
+export const PAGE_GAP = 8;
+export const PANE_PADDING = 44;
 
 const keypointCache = new WeakMap<PageLayout, { blocks: readonly Block[]; sourceHeight: number; points: Keypoints }>();
 

@@ -14,7 +14,6 @@ import { registerView, rememberAnchor, restoreAnchor, type ViewHandle } from '..
 import { captureTargetSelection } from '../controllers/targetSelection';
 import { prioritizeDocPage } from '../platform';
 import { SourcePage, TargetPage } from './Pages';
-import { useTranslationProgress } from './TitleBar';
 import { markScrollActivity } from '../controllers/interaction';
 
 /** Fraction of the viewport height used as the sync anchor line. */
@@ -233,6 +232,10 @@ export function SplitView() {
       const el = element(side);
       if (!el) continue;
       const pane = paneMetrics.current[side];
+      if (pane.top <= 2) {
+        setScroll(side, 0);
+        continue;
+      }
       const anchor = pane.top + pane.height * ANCHOR;
       const ratio = (anchor - PANE_PADDING) / prev;
       setScroll(side, ratio * zoom + PANE_PADDING - pane.height * ANCHOR);
@@ -249,12 +252,12 @@ export function SplitView() {
 
   // Fit-to-width: the widest page fills the visible pane (until the user zooms).
   useEffect(() => {
-    const el = viewMode === 'target' ? targetRef.current : sourceRef.current;
+    const el = viewMode === 'source' ? sourceRef.current : targetRef.current;
     if (!el || pages.length === 0) return;
     const widest = Math.max(...pages.map((p) => p.width));
     const fit = (width: number) => {
-      // 48px pane padding + room for the vertical scrollbar.
-      const available = width - 2 * 24 - 4;
+      // Tight 12px horizontal margin for 97%+ seamless spread space utilization.
+      const available = width - 14;
       if (available > 0) useUiStore.getState().applyFitZoom(available / widest);
     };
     // Defer to the next frame: zooming resizes content inside the observed pane.
@@ -343,20 +346,10 @@ export function SplitView() {
 
   return (
     <div className={`split view-${viewMode}`}>
-      <div className="pane-head">
-        <span>原文</span>
-        <span className="muted">Source</span>
-      </div>
-      <div className="pane-divider" />
-      <div className="pane-head">
-        <span>译文</span>
-        <span className="muted">简体中文</span>
-        <TargetProgress />
-      </div>
       <div className="pane source-pane" ref={sourceRef} onScroll={onScroll('source')}>
         <div
           className="pane-content virtual"
-          style={{ height: sourceGeo.total, minWidth: widestSource * zoom + 48 }}
+          style={{ height: sourceGeo.total, minWidth: widestSource * zoom + 12 }}
         >
           {mountedSourceList.map((i) => (
             <div key={i} className="page-slot" style={{ top: sourceGeo.offsets[i] ?? 0 }}>
@@ -375,7 +368,7 @@ export function SplitView() {
       >
         <div
           className="pane-content virtual"
-          style={{ height: targetGeo.total, minWidth: widestTarget * zoom + 48 }}
+          style={{ height: targetGeo.total, minWidth: widestTarget * zoom + 12 }}
         >
           {mountedTargetList.map((i) => (
             <div key={i} className="page-slot" style={{ top: targetGeo.offsets[i] ?? 0 }}>
@@ -385,19 +378,5 @@ export function SplitView() {
         </div>
       </div>
     </div>
-  );
-}
-
-function TargetProgress() {
-  const progress = useTranslationProgress();
-  if (progress.total === 0) return null;
-  const pct = Math.round((progress.committed / progress.total) * 100);
-  return (
-    <span className="head-progress" title={`${progress.committed}/${progress.total} 段已翻译`}>
-      <span className="bar">
-        <span style={{ width: `${pct}%` }} />
-      </span>
-      {pct}%
-    </span>
   );
 }
