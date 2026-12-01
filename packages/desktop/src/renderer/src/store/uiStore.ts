@@ -8,6 +8,7 @@ export type ViewMode = 'split' | 'target' | 'source';
 export type WorkspaceMode = 'reader' | 'split' | 'agent';
 export type LeftTab = 'workspace' | 'outline' | 'pages';
 export type RightTab = 'overview' | 'annotations' | 'details' | 'references' | 'glossary';
+export type SettingsTab = 'appearance' | 'models' | 'translation' | 'library' | 'shortcuts';
 
 export const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 
@@ -45,6 +46,8 @@ export interface UiState {
   layoutMode: LayoutMode;
   viewMode: ViewMode;
   workspaceMode: WorkspaceMode;
+  /** Whether the floating Liquid Crystal Agent capsule is morphed open into a sheet (in reader mode). */
+  agentSheetOpen: boolean;
   splitRatio: number;
   syncScroll: boolean;
   leftOpen: boolean;
@@ -52,6 +55,7 @@ export interface UiState {
   rightOpen: boolean;
   rightTab: RightTab;
   settingsOpen: boolean;
+  settingsTab: SettingsTab;
   searchOpen: boolean;
   hover: HoverTarget | null;
   selection: TextSelection | null;
@@ -75,14 +79,16 @@ export const useUiStore = create<UiState>((set, get) => ({
   fitWidth: true,
   layoutMode: 'faithful',
   viewMode: 'split',
-  workspaceMode: 'split',
-  splitRatio: 0.56,
+  workspaceMode: 'reader',
+  agentSheetOpen: false,
+  splitRatio: 0.58,
   syncScroll: true,
-  leftOpen: true,
+  leftOpen: false,
   leftTab: 'workspace',
-  rightOpen: true,
+  rightOpen: false,
   rightTab: 'overview',
   settingsOpen: false,
+  settingsTab: 'appearance',
   searchOpen: false,
   hover: null,
   selection: null,

@@ -6,8 +6,8 @@ import {
   DEFAULT_SETTINGS,
   type ApiKeyStatus,
   type AppSettings,
-  type ProviderId,
 } from '../shared/ipc';
+import { isValidKeyScope } from '../shared/providerResolution';
 
 const settingsPath = () => join(app.getPath('userData'), 'settings.json');
 const secretsPath = () => join(app.getPath('userData'), 'secrets.json');
@@ -48,13 +48,14 @@ export function saveSettings(settings: AppSettings): void {
 }
 
 /**
- * Encrypted (base64) API keys per provider. Plaintext is never sent back to
- * the renderer; main passes it only to the engine process for requests.
+ * Encrypted (base64) API keys keyed by provider or profile scope. Plaintext is
+ * never sent back to the renderer; main passes it only to the engine process.
  */
-type SecretFile = Partial<Record<ProviderId, string>>;
+type SecretFile = Record<string, string>;
 
-export function getApiKey(provider: ProviderId): string | null {
-  const encrypted = readJson<SecretFile>(secretsPath(), {})[provider];
+export function getApiKey(scope: string): string | null {
+  if (!isValidKeyScope(scope)) return null;
+  const encrypted = readJson<SecretFile>(secretsPath(), {})[scope];
   if (!encrypted || !safeStorage.isEncryptionAvailable()) return null;
   try {
     return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
@@ -63,8 +64,8 @@ export function getApiKey(provider: ProviderId): string | null {
   }
 }
 
-export function apiKeyStatus(provider: ProviderId): ApiKeyStatus {
-  const key = getApiKey(provider);
+export function apiKeyStatus(scope: string): ApiKeyStatus {
+  const key = getApiKey(scope);
   return {
     configured: key !== null,
     hint: key ? key.slice(-4) : '',
@@ -72,19 +73,25 @@ export function apiKeyStatus(provider: ProviderId): ApiKeyStatus {
   };
 }
 
-export function setApiKey(provider: ProviderId, key: string): ApiKeyStatus {
+export function setApiKey(scope: string, key: string): ApiKeyStatus {
+  if (!isValidKeyScope(scope)) {
+    throw new Error('无效的密钥作用域标识');
+  }
   if (!safeStorage.isEncryptionAvailable()) {
     throw new Error('系统密钥存储不可用，无法安全保存 API Key');
   }
   const secrets = readJson<SecretFile>(secretsPath(), {});
-  secrets[provider] = safeStorage.encryptString(key.trim()).toString('base64');
+  secrets[scope] = safeStorage.encryptString(key.trim()).toString('base64');
   writeJson(secretsPath(), secrets);
-  return apiKeyStatus(provider);
+  return apiKeyStatus(scope);
 }
 
-export function clearApiKey(provider: ProviderId): ApiKeyStatus {
+export function clearApiKey(scope: string): ApiKeyStatus {
+  if (!isValidKeyScope(scope)) {
+    return { configured: false, hint: '', encryptionAvailable: safeStorage.isEncryptionAvailable() };
+  }
   const secrets = readJson<SecretFile>(secretsPath(), {});
-  delete secrets[provider];
+  delete secrets[scope];
   writeJson(secretsPath(), secrets);
-  return apiKeyStatus(provider);
+  return apiKeyStatus(scope);
 }

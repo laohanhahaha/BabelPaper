@@ -1,8 +1,9 @@
-import { app, BrowserWindow, contentTracing, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, contentTracing, dialog, ipcMain, nativeTheme, net, shell } from 'electron';
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
+import { fetchProviderModels } from '@babelpaper/engine';
 import type { AppSettings, OpenedFile, ProviderId } from '../shared/ipc';
-import { apiKeyStatus, clearApiKey, loadSettings, saveSettings, setApiKey } from './settings';
+import { apiKeyStatus, clearApiKey, getApiKey, loadSettings, saveSettings, setApiKey } from './settings';
 import { connectRenderer, getEngineApiInfo, reconfigureEngine, startEngine, stopEngine } from './engineHost';
 import { updates } from './updates';
 
@@ -35,11 +36,17 @@ function initialFilePath(): string | null {
   return fromArgs ? resolve(fromArgs) : null;
 }
 
-function titleBarColors(theme: AppSettings['theme'] = loadSettings().theme): { color: string; symbolColor: string } {
-  const dark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors);
-  return dark
-    ? { color: '#111317', symbolColor: '#e5e7eb' }
-    : { color: '#ffffff', symbolColor: '#1f2328' };
+function titleBarColors(settings: Pick<AppSettings, 'theme' | 'paperTone'> = loadSettings()): { color: string; symbolColor: string } {
+  const dark = settings.theme === 'dark' || (settings.theme === 'system' && nativeTheme.shouldUseDarkColors);
+  if (dark) return { color: '#131519', symbolColor: '#e6e9ef' };
+  const toneBg: Record<AppSettings['paperTone'], string> = {
+    matte: '#f2f3f5',
+    mist: '#f5f6f8',
+    stone: '#f2f1ed',
+    white: '#ffffff',
+    sepia: '#f4efe4',
+  };
+  return { color: toneBg[settings.paperTone] ?? '#f2f3f5', symbolColor: '#1e2128' };
 }
 
 function createWindow(): BrowserWindow {
@@ -50,7 +57,7 @@ function createWindow(): BrowserWindow {
     minHeight: 600,
     show: false,
     title: 'BabelPaper',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#f5f5f4',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#131519' : '#f2f3f5',
     titleBarStyle: 'hidden',
     titleBarOverlay: { ...titleBarColors(), height: TITLE_BAR_HEIGHT },
     trafficLightPosition: { x: 14, y: 12 },
@@ -177,23 +184,40 @@ function registerIpc(): void {
   ipcMain.handle('settings:save', (_event, settings: AppSettings) => {
     saveSettings(settings);
     if (process.platform !== 'darwin') {
-      const overlay = { ...titleBarColors(settings.theme), height: TITLE_BAR_HEIGHT };
+      const overlay = { ...titleBarColors(settings), height: TITLE_BAR_HEIGHT };
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.setTitleBarOverlay(overlay);
       }
     }
     reconfigureEngine();
   });
-  ipcMain.handle('apiKey:status', (_event, provider: ProviderId) => apiKeyStatus(provider));
-  ipcMain.handle('apiKey:set', (_event, provider: ProviderId, key: string) => {
-    const status = setApiKey(provider, key);
+  ipcMain.handle('apiKey:status', (_event, scope: string) => apiKeyStatus(scope));
+  ipcMain.handle('apiKey:set', (_event, scope: string, key: string) => {
+    const status = setApiKey(scope, key);
     reconfigureEngine();
     return status;
   });
-  ipcMain.handle('apiKey:clear', (_event, provider: ProviderId) => {
-    const status = clearApiKey(provider);
+  ipcMain.handle('apiKey:clear', (_event, scope: string) => {
+    const status = clearApiKey(scope);
     reconfigureEngine();
     return status;
+  });
+  ipcMain.handle('models:fetch', async (_event, input: { provider: ProviderId; baseUrl: string; keyScope?: string }) => {
+    const apiKey = getApiKey(input.keyScope || input.provider);
+    if (!apiKey) throw new Error('请先保存当前提供商的 API Key 再获取模型列表');
+    return fetchProviderModels({
+      provider: input.provider,
+      baseUrl: input.baseUrl,
+      apiKey,
+      fetch: net.fetch as unknown as typeof globalThis.fetch,
+    });
+  });
+  ipcMain.handle('shell:openPath', async (_event, dirPath: string) => {
+    const allowedRoot = resolve(app.getPath('userData'));
+    const target = resolve(dirPath);
+    if (target === allowedRoot || target.startsWith(`${allowedRoot}\\`) || target.startsWith(`${allowedRoot}/`)) {
+      await shell.openPath(target);
+    }
   });
   // The renderer asks for a port at startup and again after an engine restart or reload.
   ipcMain.on('engine:connect', (event) => connectRenderer(event.sender));

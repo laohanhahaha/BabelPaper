@@ -12,9 +12,10 @@ import type { EngineConfig } from '@babelpaper/engine';
 import type { HostMessage } from '../engine/main';
 import { getApiKey, loadSettings } from './settings';
 import { renderEvidence } from './evidenceRenderer';
-import { DEFAULT_CONTEXT_WINDOW_TOKENS, type EvidenceRenderInput } from '@babelpaper/core';
+import type { EvidenceRenderInput } from '@babelpaper/core';
 
 import type { EngineApiInfo } from '../shared/ipc';
+import { resolveActiveModelConfig } from '../shared/providerResolution';
 
 let child: UtilityProcess | null = null;
 let stopping = false;
@@ -50,14 +51,33 @@ export const fakeModel = !!process.env.BABEL_FAKE_MODEL && !app.isPackaged;
 
 function currentConfig(): EngineConfig {
   const { model } = loadSettings();
-  const apiKey = getApiKey(model.provider);
+  const resolved = resolveActiveModelConfig(model);
+  const apiKey = getApiKey(resolved.keyScope);
   return {
     profile: apiKey
-      ? { provider: model.provider, model: model.translationModel.trim(), baseUrl: model.baseUrl.trim(), apiKey, contextWindowTokens: model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
-        executionLimits: model.executionLimits }
+      ? {
+          provider: resolved.provider,
+          model: resolved.translationModel,
+          baseUrl: resolved.baseUrl,
+          apiKey,
+          contextWindowTokens: resolved.contextWindowTokens,
+          executionLimits: model.executionLimits,
+          effortPreset: resolved.effortPreset,
+          serviceTier: resolved.serviceTier,
+        }
       : null,
-    layoutProfile: apiKey ? { provider: model.provider, model: model.layoutModel.trim(), baseUrl: model.baseUrl.trim(), apiKey,
-      contextWindowTokens: model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS, executionLimits: model.executionLimits } : null,
+    layoutProfile: apiKey
+      ? {
+          provider: resolved.provider,
+          model: resolved.layoutModel,
+          baseUrl: resolved.baseUrl,
+          apiKey,
+          contextWindowTokens: resolved.contextWindowTokens,
+          executionLimits: model.executionLimits,
+          effortPreset: resolved.effortPreset,
+          serviceTier: resolved.serviceTier,
+        }
+      : null,
     layoutEnabled: model.modelLayout ?? true,
     sourceRepairEnabled: !!model.sourceLayoutRepair,
     visualReviewEnabled: model.visualReview ?? true,

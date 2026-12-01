@@ -5,6 +5,7 @@
  */
 
 import { create } from 'zustand';
+import type { ModelReasoningEffort } from '@babelpaper/core';
 import type {
   AgentArtifact,
   AgentAttachment,
@@ -58,7 +59,7 @@ export interface AgentWorkspaceState {
   runError: string | null;
   composerDraft: string;
   attachedSelection: AttachedSelection | null;
-  reasoningEffort: 'low' | 'medium' | 'high';
+  reasoningEffort: ModelReasoningEffort;
   searchQuery: string;
   searchMode: WebSearchMode;
   searchResult: WebSearchResult | null;
@@ -81,7 +82,7 @@ export interface AgentWorkspaceState {
   openArtifact(artifactId: string | null): void;
   setComposerDraft(draft: string): void;
   setAttachedSelection(sel: AttachedSelection | null): void;
-  setReasoningEffort(effort: 'low' | 'medium' | 'high'): void;
+  setReasoningEffort(effort: ModelReasoningEffort): void;
   askAboutSelection(sel: AttachedSelection, defaultPrompt?: string): void;
   setSearchMode(mode: WebSearchMode): void;
   runSearch(query: string, mode?: WebSearchMode): Promise<void>;

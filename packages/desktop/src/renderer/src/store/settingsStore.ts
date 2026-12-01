@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { DEFAULT_SETTINGS, type ApiKeyStatus, type AppSettings } from '../../../shared/ipc';
+import { resolveActiveModelConfig } from '../../../shared/providerResolution';
 import { babel } from '../platform';
 
 export interface SettingsState {
@@ -31,7 +32,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   async refreshKeyStatus() {
-    set({ keyStatus: await babel.getApiKeyStatus(get().settings.model.provider) });
+    const resolved = resolveActiveModelConfig(get().settings.model);
+    set({ keyStatus: await babel.getApiKeyStatus(resolved.keyScope) });
   },
 }));
 
@@ -41,7 +43,7 @@ function applyAppearance(settings: AppSettings): void {
   const root = document.documentElement;
   const dark = settings.theme === 'dark' || (settings.theme === 'system' && !!darkQuery?.matches);
   root.dataset.theme = dark ? 'dark' : 'light';
-  root.dataset.paper = settings.paperTone;
+  root.dataset.paper = settings.paperTone || 'matte';
 }
 
 darkQuery?.addEventListener('change', () => applyAppearance(useSettingsStore.getState().settings));

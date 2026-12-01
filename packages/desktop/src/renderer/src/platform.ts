@@ -336,13 +336,13 @@ const webDevApi: BabelApi = {
     });
     if (!res.ok) throw new Error('保存浏览器开发设置失败');
   },
-  getApiKeyStatus: async (provider: ProviderId) => {
-    const res = await fetch(`/api/web/apikey/${encodeURIComponent(provider)}`);
+  getApiKeyStatus: async (scope: string) => {
+    const res = await fetch(`/api/web/apikey/${encodeURIComponent(scope)}`);
     if (!res.ok) return noKey;
     return (await res.json()) as ApiKeyStatus;
   },
-  setApiKey: async (provider: ProviderId, key: string) => {
-    const res = await fetch(`/api/web/apikey/${encodeURIComponent(provider)}`, {
+  setApiKey: async (scope: string, key: string) => {
+    const res = await fetch(`/api/web/apikey/${encodeURIComponent(scope)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key }),
@@ -350,10 +350,23 @@ const webDevApi: BabelApi = {
     if (!res.ok) throw new Error('保存开发 API Key 失败');
     return (await res.json()) as ApiKeyStatus;
   },
-  clearApiKey: async (provider: ProviderId) => {
-    const res = await fetch(`/api/web/apikey/${encodeURIComponent(provider)}`, { method: 'DELETE' });
+  clearApiKey: async (scope: string) => {
+    const res = await fetch(`/api/web/apikey/${encodeURIComponent(scope)}`, { method: 'DELETE' });
     if (!res.ok) return noKey;
     return (await res.json()) as ApiKeyStatus;
+  },
+  fetchRemoteModels: async (input) => {
+    const res = await fetch('/api/web/models/fetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error || `获取模型列表失败（HTTP ${res.status}）`);
+    }
+    const payload = (await res.json()) as { models?: import('../../shared/ipc').RemoteModelInfo[] };
+    return payload.models ?? [];
   },
   getUpdateStatus: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
   checkForUpdates: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),

@@ -28,6 +28,7 @@ import {
   ManagedLibrary,
   PiModelDriver,
   ProjectStore,
+  fetchProviderModels,
   pdfLoader,
   summarizeAttachmentBytes,
   type AgentRunRequest,
@@ -36,6 +37,7 @@ import {
   type ModelProfile,
 } from '@babelpaper/engine';
 import { DEFAULT_SETTINGS, type ApiKeyStatus, type AppSettings, type ProviderId } from '../src/shared/ipc';
+import { isValidKeyScope, resolveActiveModelConfig } from '../src/shared/providerResolution';
 
 const PROVIDERS = new Set<ProviderId>(['anthropic', 'openai', 'gemini', 'openai-compatible', 'deepseek', 'stepfun']);
 
@@ -146,40 +148,46 @@ export function webDevPlugin(repoRoot: string): Plugin {
     return { ...DEFAULT_SETTINGS, ...stored, model: mergedModel };
   };
 
-  const loadSecrets = (): Partial<Record<ProviderId, string>> => readJson(secretsPath, {});
+  const loadSecrets = (): Record<string, string> => readJson(secretsPath, {});
 
-  const apiKeyStatus = (provider: ProviderId): ApiKeyStatus => {
-    const key = loadSecrets()[provider];
+  const apiKeyStatus = (scope: string): ApiKeyStatus => {
+    const key = isValidKeyScope(scope) ? loadSecrets()[scope] : undefined;
     return { configured: !!key, hint: key ? key.slice(-4) : '', encryptionAvailable: true };
   };
 
   const isSimulated = (): boolean => {
     if (forceFake) return true;
     const settings = loadSettings();
-    return !loadSecrets()[settings.model.provider];
+    const resolved = resolveActiveModelConfig(settings.model);
+    return !loadSecrets()[resolved.keyScope];
   };
 
   const buildEngineConfig = (): EngineConfig => {
     const { model } = loadSettings();
-    const apiKey = forceFake ? undefined : loadSecrets()[model.provider];
+    const resolved = resolveActiveModelConfig(model);
+    const apiKey = forceFake ? undefined : loadSecrets()[resolved.keyScope];
     const profile: ModelProfile | null = apiKey
       ? {
-          provider: model.provider,
-          model: model.translationModel.trim(),
-          baseUrl: model.baseUrl.trim(),
+          provider: resolved.provider,
+          model: resolved.translationModel,
+          baseUrl: resolved.baseUrl,
           apiKey,
-          contextWindowTokens: model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+          contextWindowTokens: resolved.contextWindowTokens,
           executionLimits: model.executionLimits,
+          effortPreset: resolved.effortPreset,
+          serviceTier: resolved.serviceTier,
         }
       : null;
     const layoutProfile: ModelProfile | null = apiKey
       ? {
-          provider: model.provider,
-          model: model.layoutModel.trim(),
-          baseUrl: model.baseUrl.trim(),
+          provider: resolved.provider,
+          model: resolved.layoutModel,
+          baseUrl: resolved.baseUrl,
           apiKey,
-          contextWindowTokens: model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+          contextWindowTokens: resolved.contextWindowTokens,
           executionLimits: model.executionLimits,
+          effortPreset: resolved.effortPreset,
+          serviceTier: resolved.serviceTier,
         }
       : null;
     return {
@@ -683,14 +691,44 @@ export function webDevPlugin(repoRoot: string): Plugin {
         return true;
       }
 
+      if (req.method === 'POST' && path === '/api/web/models/fetch') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+          provider?: ProviderId;
+          baseUrl?: string;
+          keyScope?: string;
+        };
+        const provider = body.provider;
+        if (!provider || !PROVIDERS.has(provider)) {
+          sendJson(res, 400, { error: '未知的协议类型' });
+          return true;
+        }
+        const scope = body.keyScope && isValidKeyScope(body.keyScope) ? body.keyScope : provider;
+        const apiKey = loadSecrets()[scope];
+        if (!apiKey) {
+          sendJson(res, 400, { error: '请先保存当前提供商的 API Key 再获取模型列表' });
+          return true;
+        }
+        try {
+          const models = await fetchProviderModels({
+            provider,
+            baseUrl: body.baseUrl?.trim() ?? '',
+            apiKey,
+          });
+          sendJson(res, 200, { models });
+        } catch (error) {
+          sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+        }
+        return true;
+      }
+
       if (path.startsWith('/api/web/apikey/')) {
-        const provider = decodeURIComponent(path.slice('/api/web/apikey/'.length)) as ProviderId;
-        if (!PROVIDERS.has(provider)) {
-          sendJson(res, 400, { error: 'Unknown provider' });
+        const scope = decodeURIComponent(path.slice('/api/web/apikey/'.length));
+        if (!isValidKeyScope(scope)) {
+          sendJson(res, 400, { error: 'Invalid API key scope' });
           return true;
         }
         if (req.method === 'GET') {
-          sendJson(res, 200, apiKeyStatus(provider));
+          sendJson(res, 200, apiKeyStatus(scope));
           return true;
         }
         if (req.method === 'POST') {
@@ -701,18 +739,18 @@ export function webDevPlugin(repoRoot: string): Plugin {
             return true;
           }
           const secrets = loadSecrets();
-          secrets[provider] = key;
+          secrets[scope] = key;
           writeJson(secretsPath, secrets);
           await reconfigure();
-          sendJson(res, 200, apiKeyStatus(provider));
+          sendJson(res, 200, apiKeyStatus(scope));
           return true;
         }
         if (req.method === 'DELETE') {
           const secrets = loadSecrets();
-          delete secrets[provider];
+          delete secrets[scope];
           writeJson(secretsPath, secrets);
           await reconfigure();
-          sendJson(res, 200, apiKeyStatus(provider));
+          sendJson(res, 200, apiKeyStatus(scope));
           return true;
         }
       }
