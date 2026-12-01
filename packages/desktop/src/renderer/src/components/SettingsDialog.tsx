@@ -1,275 +1,1609 @@
-import { useEffect, useState } from 'react';
-import { normalizeModelExecutionLimits, normalizeContextWindowTokens, DEFAULT_CONTEXT_WINDOW_TOKENS, MAX_MODEL_OUTPUT_TOKENS } from '@babelpaper/core';
+import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  EFFORT_PRESET_LABELS,
+  MAX_MODEL_OUTPUT_TOKENS,
+  inferModelCapabilities,
+  normalizeContextWindowTokens,
+  normalizeModelExecutionLimits,
+  type ModelEffortPreset,
+  type ModelServiceTier,
+} from '@babelpaper/core';
 import type { LibraryStats } from '@babelpaper/engine';
-import type { ApiKeyStatus, AppSettings, ProviderId, UpdateStatus } from '../../../shared/ipc';
+import type {
+  ApiKeyStatus,
+  AppSettings,
+  PaperTone,
+  ProviderId,
+  ProviderProfile,
+  RemoteModelInfo,
+  SavedModelEntry,
+  UpdateStatus,
+} from '../../../shared/ipc';
 import { useSettingsStore } from '../store/settingsStore';
-import { useUiStore } from '../store/uiStore';
+import { useUiStore, type SettingsTab } from '../store/uiStore';
 import { babel, fetchLibraryStats, hasEngineApi } from '../platform';
-import { Modal } from './Modal';
-import { IconKey } from './icons';
+import {
+  PROVIDER_CATALOG,
+  PROVIDER_SHORT_LABELS,
+  applySelectedModelToSettings,
+  buildSavedModelEntry,
+  ensureProviderProfiles,
+  entrySupportsServiceTier,
+  getProviderCatalog,
+  makeUniqueProfileId,
+  makeUniqueSavedModelId,
+} from '../modelCatalog';
+import {
+  IconBook,
+  IconBrandFolio,
+  IconCheck,
+  IconChevronDown,
+  IconChevronLeft,
+  IconChevronRight,
+  IconClose,
+  IconColumns,
+  IconCopy,
+  IconDownload,
+  IconFolder,
+  IconKey,
+  IconPlus,
+  IconTrash,
+} from './icons';
 
-const PROVIDERS: Array<{ id: ProviderId; label: string; models: string[]; hint: string; baseUrl?: string }> = [
-  { id: 'deepseek', label: 'DeepSeek', models: ['deepseek-flash'], hint: 'DeepSeek API Key', baseUrl: 'https://api.deepseek.com' },
-  { id: 'stepfun', label: 'StepFun（阶跃星辰）', models: ['step-5-preview'], hint: 'StepFun API Key', baseUrl: 'https://api.stepfun.com/v1' },
-  { id: 'anthropic', label: 'Anthropic（Messages）', models: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'], hint: 'sk-ant-…' },
-  { id: 'openai', label: 'OpenAI（Responses）', models: ['gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-sol', 'gpt-5.6-sol', 'gpt-5', 'gpt-5-mini'], hint: 'sk-…' },
-  { id: 'gemini', label: 'Google Gemini（原生协议）', models: ['gemini-2.5-pro', 'gemini-2.5-flash'], hint: 'AIza…' },
-  { id: 'openai-compatible', label: 'OpenAI 兼容（DeepSeek / StepFun 等）', models: ['deepseek-flash', 'step-5-preview'], hint: '服务商提供的 Key' },
+const PROVIDERS = PROVIDER_CATALOG;
+
+const PAPER_TONES: Array<{ id: PaperTone; label: string; desc: string; swatch: string }> = [
+  { id: 'matte', label: '柔雾灰', desc: '默认护眼 · 降眩 11%', swatch: '#f2f3f5' },
+  { id: 'mist', label: '浅云灰', desc: '轻浅微灰 · 降眩 7%', swatch: '#f5f6f8' },
+  { id: 'stone', label: '暖石灰', desc: '棉浆微暖 · 低蓝光', swatch: '#f2f1ed' },
+  { id: 'sepia', label: '暖羊皮', desc: '经典护眼纸感', swatch: '#f4efe4' },
+  { id: 'white', label: '纯白', desc: '高对比原色纸', swatch: '#ffffff' },
 ];
+
+const SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ label: string; desc: string; keys: string[] }> }> = [
+  {
+    title: '文档与导航',
+    items: [
+      { label: '导入 PDF 文档', desc: '打开本地论文或千页芯片手册', keys: ['Ctrl', 'O'] },
+      { label: '全书符号与全文检索', desc: '支持 FTS5 全文与寄存器符号精查', keys: ['Ctrl', 'F'] },
+      { label: '返回上一跳转位置', desc: '从交叉引用或目录跳转后返回', keys: ['Alt', '←'] },
+    ],
+  },
+  {
+    title: '视图与灵动抽屉',
+    items: [
+      { label: '展开 / 收起灵动研读胶囊', desc: '在底部胶囊与悬浮对话抽屉间切换', keys: ['Ctrl', 'J'] },
+      { label: '收起当前悬浮抽屉', desc: '关闭展开的研读抽屉或选区浮条', keys: ['Esc'] },
+      { label: '切换 对开 / 译文 / 原文', desc: '快速切换阅读视图模式', keys: ['Ctrl', '1 / 2 / 3'] },
+      { label: '双栏同步滚动开关', desc: '锁定或独立滚动原文与译文栏', keys: ['Ctrl', 'L'] },
+      { label: '缩放 / 适应窗口宽度', desc: '调整双栏缩放比例或重置自适应', keys: ['Ctrl', '+ / - / 0'] },
+    ],
+  },
+  {
+    title: '阅读批注（选中文本时）',
+    items: [
+      { label: '高亮 / 下划线 / 笔记', desc: '选中原文或译文段落后单键标注', keys: ['H', 'U', 'N'] },
+    ],
+  },
+];
+
+function buildExecutionInput(settings: AppSettings) {
+  const limits = normalizeModelExecutionLimits(settings.model.executionLimits);
+  return {
+    requestMinutes: String(limits.requestTimeoutMs / 60000),
+    turns: String(limits.reviewMaxTurns),
+    reviewMinutes: String(limits.reviewTimeoutMs / 60000),
+    translationOutput: String(limits.translationMaxOutputTokens),
+    reviewOutput: String(limits.reviewMaxOutputTokens),
+    screenshots: String(limits.reviewMaxScreenshots),
+    imageMiB: String(limits.reviewMaxImageBytes / 1024 / 1024),
+    reasoningPolicy: limits.reasoningPolicy,
+    translationEffort: limits.translationReasoningEffort,
+    reviewEffort: limits.reviewReasoningEffort,
+  };
+}
 
 export function SettingsDialog() {
   const open = useUiStore((s) => s.settingsOpen);
   const close = () => useUiStore.getState().set({ settingsOpen: false });
   if (!open) return null;
-  return <SettingsForm onClose={close} />;
+  return <SettingsWindow onClose={close} />;
 }
 
-function SettingsForm({ onClose }: { onClose: () => void }) {
+function formatContextShort(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+  return `${Math.round(tokens / 1000)}K`;
+}
+
+function sanitizeProviderProfiles(list: readonly ProviderProfile[]): ProviderProfile[] {
+  return list.map((p) => ({
+    id: p.id,
+    name: p.name.trim() || PROVIDER_SHORT_LABELS[p.protocol] || '自定义提供商',
+    protocol: p.protocol,
+    baseUrl: p.baseUrl.trim(),
+    models: p.models
+      .map((m) => ({
+        ...m,
+        profileId: p.id,
+        provider: p.protocol,
+        label: m.label.trim() || m.modelId.trim() || '未命名模型',
+        modelId: m.modelId.trim(),
+        baseUrl: p.baseUrl.trim() || undefined,
+        contextWindowTokens: normalizeContextWindowTokens(m.contextWindowTokens),
+        ...(m.serviceTier && m.serviceTier !== 'default' ? { serviceTier: m.serviceTier } : { serviceTier: undefined }),
+      }))
+      .filter((m) => m.modelId.length > 0),
+  }));
+}
+
+function initialDraftFromStored(stored: AppSettings): AppSettings {
+  const providers = ensureProviderProfiles(stored.model);
+  const activeProfileId =
+    stored.model.activeProfileId && providers.some((p) => p.id === stored.model.activeProfileId)
+      ? stored.model.activeProfileId
+      : providers[0]?.id;
+  return {
+    ...stored,
+    model: {
+      ...stored.model,
+      providers,
+      activeProfileId,
+    },
+  };
+}
+
+function SettingsWindow({ onClose }: { onClose: () => void }) {
   const stored = useSettingsStore((s) => s.settings);
+  const storedKeyStatus = useSettingsStore((s) => s.keyStatus);
   const save = useSettingsStore((s) => s.save);
-  const [draft, setDraft] = useState<AppSettings>(stored);
-  const [contextInput, setContextInput] = useState(String(stored.model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS));
-  const [executionInput, setExecutionInput] = useState(() => {
-    const limits = normalizeModelExecutionLimits(stored.model.executionLimits);
-    return { requestMinutes: String(limits.requestTimeoutMs / 60000), turns: String(limits.reviewMaxTurns), reviewMinutes: String(limits.reviewTimeoutMs / 60000),
-      translationOutput: String(limits.translationMaxOutputTokens), reviewOutput: String(limits.reviewMaxOutputTokens),
-      screenshots: String(limits.reviewMaxScreenshots), imageMiB: String(limits.reviewMaxImageBytes / 1024 / 1024),
-      reasoningPolicy: limits.reasoningPolicy, translationEffort: limits.translationReasoningEffort, reviewEffort: limits.reviewReasoningEffort };
-  });
-  const [keyStatus, setKeyStatus] = useState<ApiKeyStatus | null>(null);
+  const workspaceMode = useUiStore((s) => s.workspaceMode);
+  const uiSettingsTab = useUiStore((s) => s.settingsTab);
+  const setUi = useUiStore((s) => s.set);
+
+  const [tab, setTab] = useState<SettingsTab>(uiSettingsTab);
+  const [draft, setDraft] = useState<AppSettings>(() => initialDraftFromStored(stored));
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [removedKeyScopes, setRemovedKeyScopes] = useState<string[]>([]);
+  const [contextInput, setContextInput] = useState(
+    String(stored.model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS),
+  );
+  const [executionInput, setExecutionInput] = useState(() => buildExecutionInput(stored));
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [keyStatuses, setKeyStatuses] = useState<Record<string, ApiKeyStatus>>({});
   const [keyInput, setKeyInput] = useState('');
   const [keyError, setKeyError] = useState<string | null>(null);
-  const provider = PROVIDERS.find((p) => p.id === draft.model.provider)!;
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchModelsError, setFetchModelsError] = useState<string | null>(null);
+  const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[] | null>(null);
+  const [remoteFilter, setRemoteFilter] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [savedToast, setSavedToast] = useState(false);
+
+  const profiles = useMemo(() => ensureProviderProfiles(draft.model), [draft.model]);
+  const activeProfile =
+    profiles.find((p) => p.id === draft.model.activeProfileId) ??
+    profiles.find((p) => p.protocol === draft.model.provider) ??
+    profiles[0]!;
+  const editingProfile = editingProfileId ? (profiles.find((p) => p.id === editingProfileId) ?? null) : null;
+  const activeCatalog = getProviderCatalog(activeProfile.protocol);
 
   useEffect(() => {
+    setTab(uiSettingsTab);
+  }, [uiSettingsTab]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (editingProfileId) {
+          setEditingProfileId(null);
+          return;
+        }
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose, editingProfileId]);
+
+  const profileIdsKey = useMemo(() => profiles.map((p) => p.id).join('|'), [profiles]);
+  useEffect(() => {
     let disposed = false;
-    setKeyStatus(null);
-    void babel.getApiKeyStatus(draft.model.provider).then((status) => { if (!disposed) setKeyStatus(status); });
-    return () => { disposed = true; };
-  }, [draft.model.provider]);
+    const ids = profileIdsKey ? profileIdsKey.split('|') : [];
+    void Promise.all(
+      ids.map(async (id) => [id, await babel.getApiKeyStatus(id)] as const),
+    ).then((pairs) => {
+      if (disposed) return;
+      const next: Record<string, ApiKeyStatus> = {};
+      for (const [id, status] of pairs) next[id] = status;
+      setKeyStatuses(next);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [profileIdsKey]);
+
+  useEffect(() => {
+    setKeyInput('');
+    setKeyError(null);
+    setRemoteModels(null);
+    setFetchModelsError(null);
+    setRemoteFilter('');
+  }, [editingProfileId]);
 
   const setModel = (patch: Partial<AppSettings['model']>) => {
-    if (patch.provider && patch.provider !== draft.model.provider) { setKeyInput(''); setKeyError(null); }
     setDraft((d) => ({ ...d, model: { ...d.model, ...patch } }));
   };
 
-  const saveKey = async () => {
-    setKeyError(null);
+  const updateProfile = (profileId: string, updater: (prev: ProviderProfile) => ProviderProfile) => {
+    setDraft((d) => {
+      const currentProfiles = ensureProviderProfiles(d.model);
+      const nextProfiles = currentProfiles.map((p) => (p.id === profileId ? updater(p) : p));
+      const updated = nextProfiles.find((p) => p.id === profileId);
+      let nextModel: AppSettings['model'] = { ...d.model, providers: nextProfiles };
+      if (updated && (d.model.activeProfileId === profileId || (!d.model.activeProfileId && nextProfiles[0]?.id === profileId))) {
+        nextModel = {
+          ...nextModel,
+          provider: updated.protocol,
+          baseUrl: updated.baseUrl,
+        };
+        const activeModel = updated.models.find((m) => m.id === d.model.activeModelId);
+        if (activeModel) {
+          if (activeModel.modelId.trim()) nextModel.translationModel = activeModel.modelId.trim();
+          nextModel.contextWindowTokens = activeModel.contextWindowTokens;
+          nextModel.effortPreset = activeModel.effortPreset;
+          nextModel.serviceTier = activeModel.serviceTier;
+        }
+      }
+      return { ...d, model: nextModel };
+    });
+  };
+
+  const addProviderProfile = () => {
+    const newId = makeUniqueProfileId(profiles);
+    const created: ProviderProfile = {
+      id: newId,
+      name: `自定义提供商 ${profiles.length + 1}`,
+      protocol: 'openai',
+      baseUrl: '',
+      models: [],
+    };
+    setDraft((d) => ({
+      ...d,
+      model: {
+        ...d.model,
+        providers: [...ensureProviderProfiles(d.model), created],
+      },
+    }));
+    setEditingProfileId(newId);
+  };
+
+  const removeProviderProfile = (profileId: string) => {
+    if (profiles.length <= 1) return;
+    setRemovedKeyScopes((prev) => (prev.includes(profileId) ? prev : [...prev, profileId]));
+    setDraft((d) => {
+      const nextProfiles = ensureProviderProfiles(d.model).filter((p) => p.id !== profileId);
+      const fallback = nextProfiles[0]!;
+      let nextModel: AppSettings['model'] = { ...d.model, providers: nextProfiles };
+      if (d.model.activeProfileId === profileId) {
+        const firstModel = fallback.models[0];
+        const fallbackCat = getProviderCatalog(fallback.protocol);
+        const fallbackModelId = firstModel?.modelId || fallbackCat.models[0] || '';
+        nextModel = {
+          ...nextModel,
+          activeProfileId: fallback.id,
+          activeModelId: firstModel?.id,
+          provider: fallback.protocol,
+          baseUrl: fallback.baseUrl,
+          translationModel: fallbackModelId,
+          layoutModel: fallbackModelId,
+          contextWindowTokens: firstModel?.contextWindowTokens ?? nextModel.contextWindowTokens,
+          effortPreset: firstModel?.effortPreset,
+          serviceTier: firstModel?.serviceTier,
+        };
+      }
+      return { ...d, model: nextModel };
+    });
+    if (editingProfileId === profileId) setEditingProfileId(null);
+  };
+
+  const handleFetchRemoteModels = async (profile: ProviderProfile) => {
+    if (!babel.fetchRemoteModels) {
+      setFetchModelsError('当前运行环境暂不支持在线拉取模型列表，请使用「+ 手动添加」。');
+      return;
+    }
+    setFetchingModels(true);
+    setFetchModelsError(null);
     try {
-      setKeyStatus(await babel.setApiKey(draft.model.provider, keyInput));
-      setKeyInput('');
+      const list = await babel.fetchRemoteModels({
+        provider: profile.protocol,
+        baseUrl: profile.baseUrl,
+        keyScope: profile.id,
+      });
+      setRemoteModels(list);
+      setRemoteFilter('');
+      if (list.length === 0) {
+        setFetchModelsError('该接口返回了空模型列表，请检查 Base URL 或手动添加模型。');
+      }
     } catch (error) {
-      setKeyError(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(error));
+      setFetchModelsError(
+        error instanceof Error
+          ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+          : String(error),
+      );
+    } finally {
+      setFetchingModels(false);
     }
   };
 
-  const apply = async () => {
-    const contextWindowTokens = normalizeContextWindowTokens(contextInput.trim() ? Number(contextInput) : undefined);
-    const executionLimits = normalizeModelExecutionLimits({ ...draft.model.executionLimits,
-      requestTimeoutMs: executionInput.requestMinutes.trim() ? Number(executionInput.requestMinutes) * 60000 : undefined,
-      reviewMaxTurns: executionInput.turns.trim() ? Number(executionInput.turns) : undefined,
-      reviewTimeoutMs: executionInput.reviewMinutes.trim() ? Number(executionInput.reviewMinutes) * 60000 : undefined,
-      translationMaxOutputTokens: executionInput.translationOutput.trim() ? Number(executionInput.translationOutput) : undefined,
-      reviewMaxOutputTokens: executionInput.reviewOutput.trim() ? Number(executionInput.reviewOutput) : undefined,
-      reviewMaxScreenshots: executionInput.screenshots.trim() ? Number(executionInput.screenshots) : undefined,
-      reviewMaxImageBytes: executionInput.imageMiB.trim() ? Number(executionInput.imageMiB) * 1024 * 1024 : undefined,
-      reasoningPolicy: executionInput.reasoningPolicy,
-      translationReasoningEffort: executionInput.translationEffort, reviewReasoningEffort: executionInput.reviewEffort });
-    await save({ ...draft, model: { ...draft.model, contextWindowTokens, executionLimits } });
-    onClose();
+  const addModelToProfileFromRemote = (profile: ProviderProfile, info: RemoteModelInfo) => {
+    updateProfile(profile.id, (prev) => {
+      if (prev.models.some((m) => m.modelId === info.id)) return prev;
+      const entry = buildSavedModelEntry(prev.protocol, info.id, {
+        id: makeUniqueSavedModelId(prev.models, prev.id, info.id),
+        profileId: prev.id,
+        label: info.displayName || info.id,
+        baseUrl: prev.baseUrl.trim() || undefined,
+        contextWindowTokens: info.contextWindowTokens,
+        effortPreset: info.effortPreset,
+      });
+      return { ...prev, models: [...prev.models, entry] };
+    });
   };
 
-  return (
-    <Modal title="设置" onClose={onClose} width={560}>
-      <div className="settings">
-        <UpdateSettings />
-        {hasEngineApi && <LibrarySettings />}
-        <section>
-          <h3>模型服务</h3>
-          <p className="muted small">使用你自己的 API Key 连接模型服务。Key 用系统钥匙串加密保存在本机，界面进程不会读取明文。</p>
-          <label className="field">
-            <span>服务商</span>
-            <select
-              value={draft.model.provider}
-              onChange={(e) => {
-                const next = PROVIDERS.find((p) => p.id === e.target.value)!;
-                setModel({
-                  provider: next.id,
-                  baseUrl: next.baseUrl ?? '',
-                  translationModel: next.models[0] ?? '',
-                  layoutModel: next.models[0] ?? '',
-                });
-                setKeyInput(''); setKeyError(null);
-              }}
-            >
-              {PROVIDERS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </label>
+  const addAllFilteredRemoteModels = (profile: ProviderProfile, items: RemoteModelInfo[]) => {
+    updateProfile(profile.id, (prev) => {
+      const next = [...prev.models];
+      for (const info of items) {
+        if (next.some((m) => m.modelId === info.id)) continue;
+        next.push(
+          buildSavedModelEntry(prev.protocol, info.id, {
+            id: makeUniqueSavedModelId(next, prev.id, info.id),
+            profileId: prev.id,
+            label: info.displayName || info.id,
+            baseUrl: prev.baseUrl.trim() || undefined,
+            contextWindowTokens: info.contextWindowTokens,
+            effortPreset: info.effortPreset,
+          }),
+        );
+      }
+      return { ...prev, models: next };
+    });
+  };
 
-          <div className="field">
-            <span>API Key</span>
-            <div className="key-row">
-              {keyStatus?.configured ? (
-                <>
-                  <span className="key-set">
-                    <IconKey size={14} /> 已保存 ••••{keyStatus.hint}
-                  </span>
-                  <button
-                    className="btn"
-                    onClick={() => void babel.clearApiKey(draft.model.provider).then(setKeyStatus)}
-                  >
-                    移除
-                  </button>
-                </>
+  const addBlankModelToProfile = (profile: ProviderProfile) => {
+    updateProfile(profile.id, (prev) => {
+      const cat = getProviderCatalog(prev.protocol);
+      const inferred = inferModelCapabilities(prev.protocol, cat.models[0] ?? '');
+      const entry: SavedModelEntry = {
+        id: makeUniqueSavedModelId(prev.models, prev.id, `custom-${prev.models.length + 1}`),
+        profileId: prev.id,
+        label: '',
+        provider: prev.protocol,
+        modelId: '',
+        ...(prev.baseUrl.trim() ? { baseUrl: prev.baseUrl.trim() } : {}),
+        contextWindowTokens: inferred.contextWindowTokens,
+        effortPreset: inferred.effortPreset,
+      };
+      return { ...prev, models: [...prev.models, entry] };
+    });
+  };
+
+  const importDefaultsToProfile = (profile: ProviderProfile) => {
+    updateProfile(profile.id, (prev) => {
+      const cat = getProviderCatalog(prev.protocol);
+      const next = [...prev.models];
+      for (const id of cat.models.slice(0, 6)) {
+        if (next.some((m) => m.modelId === id)) continue;
+        next.push(
+          buildSavedModelEntry(prev.protocol, id, {
+            id: makeUniqueSavedModelId(next, prev.id, id),
+            profileId: prev.id,
+            baseUrl: prev.baseUrl.trim() || cat.baseUrl || undefined,
+          }),
+        );
+      }
+      return { ...prev, models: next };
+    });
+  };
+
+  const updateModelInProfile = (profileId: string, modelEntryId: string, patch: Partial<SavedModelEntry>) => {
+    updateProfile(profileId, (prev) => ({
+      ...prev,
+      models: prev.models.map((m) => (m.id === modelEntryId ? { ...m, ...patch } : m)),
+    }));
+  };
+
+  const removeModelInProfile = (profileId: string, modelEntryId: string) => {
+    updateProfile(profileId, (prev) => ({
+      ...prev,
+      models: prev.models.filter((m) => m.id !== modelEntryId),
+    }));
+    if (draft.model.activeModelId === modelEntryId) {
+      setModel({ activeModelId: undefined });
+    }
+  };
+
+  const selectActiveModelEntry = (profile: ProviderProfile, entry: SavedModelEntry) => {
+    setContextInput(String(entry.contextWindowTokens));
+    setDraft((d) => applySelectedModelToSettings(d, profile, entry, true));
+  };
+
+  const saveProfileKey = async (profileId: string) => {
+    setKeyError(null);
+    try {
+      const status = await babel.setApiKey(profileId, keyInput);
+      setKeyStatuses((prev) => ({ ...prev, [profileId]: status }));
+      setKeyInput('');
+      await useSettingsStore.getState().refreshKeyStatus();
+    } catch (error) {
+      setKeyError(
+        error instanceof Error
+          ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+          : String(error),
+      );
+    }
+  };
+
+  const clearProfileKey = async (profileId: string) => {
+    const status = await babel.clearApiKey(profileId);
+    setKeyStatuses((prev) => ({ ...prev, [profileId]: status }));
+    await useSettingsStore.getState().refreshKeyStatus();
+  };
+
+  // Appearance (Theme & Paper Tone) applies immediately for instant live feedback.
+  const applyAppearanceNow = async (patch: Partial<Pick<AppSettings, 'theme' | 'paperTone'>>) => {
+    const nextDraft = { ...draft, ...patch };
+    setDraft(nextDraft);
+    await save({ ...stored, ...patch });
+  };
+
+  const normalizedNextModel = useMemo(() => {
+    const contextWindowTokens = normalizeContextWindowTokens(
+      contextInput.trim() ? Number(contextInput) : undefined,
+    );
+    const executionLimits = normalizeModelExecutionLimits({
+      ...draft.model.executionLimits,
+      requestTimeoutMs: executionInput.requestMinutes.trim()
+        ? Number(executionInput.requestMinutes) * 60000
+        : undefined,
+      reviewMaxTurns: executionInput.turns.trim() ? Number(executionInput.turns) : undefined,
+      reviewTimeoutMs: executionInput.reviewMinutes.trim()
+        ? Number(executionInput.reviewMinutes) * 60000
+        : undefined,
+      translationMaxOutputTokens: executionInput.translationOutput.trim()
+        ? Number(executionInput.translationOutput)
+        : undefined,
+      reviewMaxOutputTokens: executionInput.reviewOutput.trim()
+        ? Number(executionInput.reviewOutput)
+        : undefined,
+      reviewMaxScreenshots: executionInput.screenshots.trim()
+        ? Number(executionInput.screenshots)
+        : undefined,
+      reviewMaxImageBytes: executionInput.imageMiB.trim()
+        ? Number(executionInput.imageMiB) * 1024 * 1024
+        : undefined,
+      reasoningPolicy: executionInput.reasoningPolicy,
+      translationReasoningEffort: executionInput.translationEffort,
+      reviewReasoningEffort: executionInput.reviewEffort,
+    });
+    const cleanedProviders = sanitizeProviderProfiles(ensureProviderProfiles(draft.model));
+    const activeId =
+      draft.model.activeProfileId && cleanedProviders.some((p) => p.id === draft.model.activeProfileId)
+        ? draft.model.activeProfileId
+        : cleanedProviders[0]?.id;
+    return {
+      ...draft.model,
+      contextWindowTokens,
+      executionLimits,
+      providers: cleanedProviders,
+      activeProfileId: activeId,
+      savedModels: undefined,
+    };
+  }, [draft.model, contextInput, executionInput]);
+
+  const storedNormalizedModel = useMemo(() => {
+    const cleanedProviders = sanitizeProviderProfiles(ensureProviderProfiles(stored.model));
+    const activeId =
+      stored.model.activeProfileId && cleanedProviders.some((p) => p.id === stored.model.activeProfileId)
+        ? stored.model.activeProfileId
+        : cleanedProviders[0]?.id;
+    return {
+      ...stored.model,
+      contextWindowTokens: normalizeContextWindowTokens(stored.model.contextWindowTokens),
+      executionLimits: normalizeModelExecutionLimits(stored.model.executionLimits),
+      providers: cleanedProviders,
+      activeProfileId: activeId,
+      savedModels: undefined,
+    };
+  }, [stored.model]);
+
+  const modelDirty = useMemo(
+    () => JSON.stringify(normalizedNextModel) !== JSON.stringify(storedNormalizedModel),
+    [normalizedNextModel, storedNormalizedModel],
+  );
+
+  const applyModelChanges = async () => {
+    setSaving(true);
+    try {
+      await save({ ...stored, theme: draft.theme, paperTone: draft.paperTone, model: normalizedNextModel });
+      for (const scope of removedKeyScopes) {
+        if (!normalizedNextModel.providers.some((p) => p.id === scope)) {
+          await babel.clearApiKey(scope).catch(() => undefined);
+        }
+      }
+      setRemovedKeyScopes([]);
+      setSavedToast(true);
+      setTimeout(() => setSavedToast(false), 1800);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resetModelDraft = () => {
+    setDraft(initialDraftFromStored(stored));
+    setRemovedKeyScopes([]);
+    setEditingProfileId(null);
+    setContextInput(String(stored.model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS));
+    setExecutionInput(buildExecutionInput(stored));
+    setRemoteModels(null);
+    setFetchModelsError(null);
+  };
+
+  const navItems: Array<{ id: SettingsTab; label: string }> = [
+    { id: 'appearance', label: '外观与布局' },
+    { id: 'models', label: '模型服务' },
+    { id: 'translation', label: '翻译与排版' },
+    ...(hasEngineApi ? [{ id: 'library' as const, label: '文档库与存储' }] : []),
+    { id: 'shortcuts', label: '快捷键与关于' },
+  ];
+
+  return createPortal(
+    <div className="settings-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="settings-window liquid-glass liquid-sheet" role="dialog" aria-label="设置">
+        {/* Left Navigation Rail */}
+        <aside className="settings-nav">
+          <div className="settings-nav-section">设置</div>
+          <nav className="settings-nav-list" role="tablist" aria-orientation="vertical">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                className={`settings-nav-item tactile${tab === item.id ? ' on' : ''}`}
+                onClick={() => {
+                  setTab(item.id);
+                  setUi({ settingsTab: item.id });
+                }}
+              >
+                <span>{item.label}</span>
+                {item.id === 'models' && modelDirty && <span className="settings-nav-dot" aria-hidden="true" />}
+              </button>
+            ))}
+          </nav>
+
+          <div className="settings-nav-foot">
+            <div className="settings-foot-brand">
+              <span className="settings-foot-avatar">
+                <IconBrandFolio size={14} />
+              </span>
+              <div className="settings-foot-meta">
+                <span className="settings-foot-title">{stored.model.translationModel || 'BabelPaper'}</span>
+                <span className="settings-foot-sub">
+                  <span className={`dot ${storedKeyStatus.configured ? 'ok' : 'off'}`} />
+                  {storedKeyStatus.configured ? '密钥已加密就绪' : '尚未配置 API Key'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Detail Stage */}
+        <div className="settings-main">
+          <button type="button" className="settings-close-btn capsule-icon-btn tactile" aria-label="关闭设置" onClick={onClose}>
+            <IconClose size={15} />
+          </button>
+
+          <div className="settings-scroll">
+            <div className="settings-content">
+              {tab === 'appearance' && (
+                <section className="st-pane">
+                  <header className="st-header">
+                    <h2>外观与布局</h2>
+                    <p>调整护眼纸张色调、浅深色主题与默认阅读交互布局，所有更改即时生效。</p>
+                  </header>
+
+                  <div className="st-block">
+                    <div className="st-block-title">阅读工作台布局</div>
+                    <div className="st-layout-cards">
+                      <button
+                        type="button"
+                        className={`st-layout-card tactile${workspaceMode !== 'split' ? ' on' : ''}`}
+                        onClick={() => setUi({ workspaceMode: 'reader' })}
+                      >
+                        <span className="st-layout-icon">
+                          <IconBook size={18} />
+                        </span>
+                        <strong>沉浸对开 · 灵动胶囊</strong>
+                        <span>97% 全出血零中缝双栏纸面，底部悬浮提问胶囊按需展开为玻璃抽屉。</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`st-layout-card tactile${workspaceMode === 'split' ? ' on' : ''}`}
+                        onClick={() => setUi({ workspaceMode: 'split', agentSheetOpen: false })}
+                      >
+                        <span className="st-layout-icon">
+                          <IconColumns size={18} />
+                        </span>
+                        <strong>并排分栏 · 边读边问</strong>
+                        <span>双栏对开与右侧研读对话栏常驻并排，支持拖动中线自由调节比例。</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="st-block">
+                    <div className="st-block-title">主题模式</div>
+                    <div className="st-group">
+                      <div className="st-row">
+                        <div className="st-row-text">
+                          <strong>界面明暗主题</strong>
+                          <span>深色模式下左右 PDF 与译文同步低眩光暗灰纸面，保持插图原色不反相。</span>
+                        </div>
+                        <div className="st-seg-pills">
+                          {(
+                            [
+                              ['system', '跟随系统'],
+                              ['light', '浅色'],
+                              ['dark', '深色'],
+                            ] as const
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              className={`st-seg-btn tactile${draft.theme === id ? ' on' : ''}`}
+                              onClick={() => void applyAppearanceNow({ theme: id })}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="st-block">
+                    <div className="st-block-title">护眼纸张色调（浅色模式）</div>
+                    <div className="st-paper-grid">
+                      {PAPER_TONES.map((tone) => (
+                        <button
+                          key={tone.id}
+                          type="button"
+                          className={`st-paper-card tactile${draft.paperTone === tone.id ? ' on' : ''}`}
+                          onClick={() => void applyAppearanceNow({ paperTone: tone.id })}
+                        >
+                          <span className="st-paper-swatch" style={{ background: tone.swatch }} />
+                          <strong>{tone.label}</strong>
+                          <span>{tone.desc}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {tab === 'models' && (
+                <section className="st-pane">
+                  {!editingProfile ? (
+                    <>
+                      <header className="st-header">
+                        <h2>模型服务</h2>
+                        <p>支持添加多个官方或自定义模型提供商，各自独立保存加密 API Key 与模型列表，并在输入框中按分组自由切换。</p>
+                      </header>
+
+                      <div className="st-block">
+                        <div className="st-prov-list">
+                          {profiles.map((prof) => {
+                            const status = keyStatuses[prof.id];
+                            const isActive = prof.id === activeProfile.id;
+                            const monogram = (prof.name.trim()[0] ?? PROVIDER_SHORT_LABELS[prof.protocol][0] ?? 'M').toUpperCase();
+                            return (
+                              <div key={prof.id} className={`st-prov-card${isActive ? ' active' : ''}`}>
+                                <div className={`st-prov-avatar${isActive ? ' active' : ''}`} aria-hidden="true">
+                                  {monogram}
+                                </div>
+                                <div className="st-prov-info">
+                                  <div className="st-prov-title-row">
+                                    <strong>{prof.name.trim() || PROVIDER_SHORT_LABELS[prof.protocol]}</strong>
+                                    <span className="st-prov-badge">{PROVIDER_SHORT_LABELS[prof.protocol]}</span>
+                                    <span
+                                      className={`st-prov-dot ${status?.configured ? 'ok' : 'off'}`}
+                                      title={status?.configured ? `已加密保存 ••••${status.hint}` : '尚未配置 API Key'}
+                                    />
+                                    {isActive && <span className="st-prov-active-tag">使用中</span>}
+                                  </div>
+                                  <div className="st-prov-sub">
+                                    <span className="st-prov-url">{prof.baseUrl.trim() || '官方默认地址'}</span>
+                                    <span>·</span>
+                                    <span>{prof.models.length > 0 ? `${prof.models.length} 个模型` : '内置模型目录'}</span>
+                                  </div>
+                                </div>
+                                <div className="st-prov-actions">
+                                  <button
+                                    type="button"
+                                    className="st-pill-btn tactile"
+                                    onClick={() => setEditingProfileId(prof.id)}
+                                  >
+                                    编辑
+                                  </button>
+                                  {profiles.length > 1 && (
+                                    <button
+                                      type="button"
+                                      className="st-prov-del-btn tactile"
+                                      onClick={() => removeProviderProfile(prof.id)}
+                                    >
+                                      删除
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <button
+                          type="button"
+                          className="st-add-prov-btn tactile"
+                          onClick={addProviderProfile}
+                        >
+                          <IconPlus size={14} />
+                          <span>添加模型提供商</span>
+                        </button>
+                      </div>
+
+                      <div className="st-block">
+                        <div className="st-block-title">当前默认分配（{activeProfile.name.trim() || PROVIDER_SHORT_LABELS[activeProfile.protocol]}）</div>
+                        <div className="st-group">
+                          <ModelRow
+                            title="翻译与对话模型"
+                            desc="用于按页结构保持翻译与 Document Agent 溯源问答，也可在输入框右下角随时跨分组切换。"
+                            value={draft.model.translationModel}
+                            options={Array.from(
+                              new Set([
+                                ...activeProfile.models.map((m) => m.modelId).filter(Boolean),
+                                ...activeCatalog.models,
+                              ]),
+                            )}
+                            onChange={(v) => setModel({ translationModel: v })}
+                          />
+                          <ModelRow
+                            title="排版与视觉审校模型"
+                            desc="当前页优先；译后优化双栏排版并在开启时执行截图审校。"
+                            value={draft.model.layoutModel}
+                            options={Array.from(
+                              new Set([
+                                ...activeProfile.models.map((m) => m.modelId).filter(Boolean),
+                                ...activeCatalog.models,
+                              ]),
+                            )}
+                            onChange={(v) => setModel({ layoutModel: v })}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  ) : (() => {
+                    const editCat = getProviderCatalog(editingProfile.protocol);
+                    const editKeyStatus = keyStatuses[editingProfile.id] ?? null;
+                    const filteredRemote =
+                      remoteModels?.filter((m) =>
+                        !remoteFilter.trim()
+                          ? true
+                          : m.id.toLowerCase().includes(remoteFilter.trim().toLowerCase()),
+                      ) ?? [];
+                    return (
+                      <>
+                        <div className="st-editor-bar">
+                          <button
+                            type="button"
+                            className="st-back-link tactile"
+                            onClick={() => setEditingProfileId(null)}
+                          >
+                            <IconChevronLeft size={15} />
+                            <span>返回提供商列表</span>
+                          </button>
+                          <span className="st-editor-badge">{PROVIDER_SHORT_LABELS[editingProfile.protocol]}</span>
+                        </div>
+
+                        <header className="st-header st-header-compact">
+                          <h2>{editingProfile.name.trim() || '新建模型提供商'}</h2>
+                          <p>该提供商独立保存加密 API Key、端点地址与模型清单，并在模型选择菜单中作为一个独立分组显示。</p>
+                        </header>
+
+                        <div className="st-block">
+                          <div className="st-block-title">连接与认证</div>
+                          <div className="st-group">
+                            <div className="st-row">
+                              <div className="st-row-text">
+                                <strong>提供商名称（分组名）</strong>
+                                <span>显示在提供商卡片与输入框分组菜单顶部，便于区分官方与不同中转。</span>
+                              </div>
+                              <input
+                                className="st-input compact"
+                                placeholder="例如：OpenAI 官方 / 主力中转"
+                                value={editingProfile.name}
+                                onChange={(e) =>
+                                  updateProfile(editingProfile.id, (p) => ({ ...p, name: e.target.value }))
+                                }
+                                spellCheck={false}
+                              />
+                            </div>
+
+                            <div className="st-row">
+                              <div className="st-row-text">
+                                <strong>协议适配器</strong>
+                                <span>按该接口支持的底层协议选择（OpenAI Responses / Anthropic / Gemini / 兼容协议）。</span>
+                              </div>
+                              <select
+                                className="st-pill-select"
+                                value={editingProfile.protocol}
+                                onChange={(e) => {
+                                  const nextProtocol = e.target.value as ProviderId;
+                                  const nextCat = getProviderCatalog(nextProtocol);
+                                  setRemoteModels(null);
+                                  setFetchModelsError(null);
+                                  updateProfile(editingProfile.id, (p) => ({
+                                    ...p,
+                                    protocol: nextProtocol,
+                                    baseUrl: p.baseUrl || nextCat.baseUrl || '',
+                                    models: p.models.map((m) => ({ ...m, provider: nextProtocol })),
+                                  }));
+                                }}
+                              >
+                                {PROVIDERS.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="st-row">
+                              <div className="st-row-text">
+                                <strong>快速填充常用预设</strong>
+                                <span>一键设置常见国内/官方服务商协议与端点。</span>
+                              </div>
+                              <div className="st-inline-actions">
+                                {(
+                                  [
+                                    { label: 'DeepSeek', name: 'DeepSeek', protocol: 'deepseek' as const, baseUrl: 'https://api.deepseek.com' },
+                                    { label: 'StepFun', name: 'StepFun', protocol: 'stepfun' as const, baseUrl: 'https://api.stepfun.com/v1' },
+                                    { label: 'Anthropic', name: 'Anthropic', protocol: 'anthropic' as const, baseUrl: '' },
+                                    { label: 'Gemini', name: 'Gemini', protocol: 'gemini' as const, baseUrl: '' },
+                                  ] as const
+                                ).map((preset) => (
+                                  <button
+                                    key={preset.label}
+                                    type="button"
+                                    className="st-pill-btn compact tactile"
+                                    onClick={() =>
+                                      updateProfile(editingProfile.id, (p) => ({
+                                        ...p,
+                                        name: p.name.startsWith('自定义提供商') || !p.name.trim() ? preset.name : p.name,
+                                        protocol: preset.protocol,
+                                        baseUrl: preset.baseUrl,
+                                        models: p.models.map((m) => ({ ...m, provider: preset.protocol })),
+                                      }))
+                                    }
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="st-row st-row-stack">
+                              <div className="st-row-text">
+                                <strong>API Key（独立加密保存）</strong>
+                                <span>仅绑定当前提供商分组，保存在本机系统钥匙串中，界面进程不读取明文。</span>
+                              </div>
+                              <div className="st-key-bar">
+                                {editKeyStatus?.configured ? (
+                                  <>
+                                    <span className="key-set">
+                                      <IconKey size={13} /> 已加密保存 ••••{editKeyStatus.hint}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="st-pill-btn tactile"
+                                      onClick={() => void clearProfileKey(editingProfile.id)}
+                                    >
+                                      移除密钥
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <input
+                                      type="password"
+                                      className="st-input"
+                                      placeholder={editCat.hint}
+                                      value={keyInput}
+                                      onChange={(e) => setKeyInput(e.target.value)}
+                                      autoComplete="off"
+                                      spellCheck={false}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="st-pill-btn primary tactile"
+                                      disabled={!keyInput.trim()}
+                                      onClick={() => void saveProfileKey(editingProfile.id)}
+                                    >
+                                      保存密钥
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                              {keyError && <span className="field-error">{keyError}</span>}
+                              {editKeyStatus && !editKeyStatus.encryptionAvailable && (
+                                <span className="field-error">系统密钥存储不可用，无法安全保存 Key。</span>
+                              )}
+                            </div>
+
+                            <div className="st-row st-row-stack">
+                              <div className="st-row-text">
+                                <strong>Base URL</strong>
+                                <span>
+                                  {editingProfile.protocol === 'gemini'
+                                    ? 'Gemini 需包含版本路径（如 /v1beta），且中转须支持 Gemini 原生协议。'
+                                    : editingProfile.protocol === 'anthropic'
+                                      ? '填写服务根地址（不含 /v1/messages），须支持 Messages 协议。'
+                                      : '留空使用官方地址，也可填写兼容对应协议的自建/中转端点。'}
+                                </span>
+                              </div>
+                              <input
+                                className="st-input"
+                                placeholder={
+                                  editingProfile.protocol === 'openai-compatible'
+                                    ? '填写服务商 Base URL（如 https://.../v1）'
+                                    : '留空使用官方默认地址'
+                                }
+                                value={editingProfile.baseUrl}
+                                onChange={(e) =>
+                                  updateProfile(editingProfile.id, (p) => ({ ...p, baseUrl: e.target.value }))
+                                }
+                                spellCheck={false}
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="st-block">
+                          <div className="st-block-head">
+                            <div className="st-block-title">该分组下的模型列表</div>
+                            <div className="st-inline-actions">
+                              <button
+                                type="button"
+                                className="st-pill-btn tactile"
+                                disabled={fetchingModels}
+                                onClick={() => void handleFetchRemoteModels(editingProfile)}
+                                title="使用当前提供商的 API Key 与 Base URL 在线拉取可用模型 ID"
+                              >
+                                <IconDownload size={13} />
+                                <span>{fetchingModels ? '获取中…' : '获取模型列表'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="st-pill-btn tactile"
+                                onClick={() => addBlankModelToProfile(editingProfile)}
+                                title="手动添加一条自定义模型"
+                              >
+                                <IconPlus size={13} />
+                                <span>手动添加</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <p className="st-block-desc">
+                            此处配置的模型会归类在「{editingProfile.name.trim() || PROVIDER_SHORT_LABELS[editingProfile.protocol]}」分组下，并按各自的「思考等级」动态呈现滑块档位。
+                          </p>
+
+                          {fetchModelsError && <div className="st-fetch-error">{fetchModelsError}</div>}
+
+                          {remoteModels !== null && (
+                            <div className="st-remote-tray">
+                              <div className="st-remote-head">
+                                <input
+                                  className="st-input st-remote-search"
+                                  placeholder="筛选获取到的模型 ID（如 gpt / claude / deepseek / gemini）…"
+                                  value={remoteFilter}
+                                  onChange={(e) => setRemoteFilter(e.target.value)}
+                                  spellCheck={false}
+                                />
+                                <span className="st-remote-count">共 {filteredRemote.length} 个</span>
+                                {filteredRemote.length > 0 && filteredRemote.length <= 25 && (
+                                  <button
+                                    type="button"
+                                    className="st-pill-btn compact tactile"
+                                    onClick={() => addAllFilteredRemoteModels(editingProfile, filteredRemote)}
+                                  >
+                                    全部加入
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="st-pill-btn compact tactile"
+                                  onClick={() => setRemoteModels(null)}
+                                >
+                                  收起
+                                </button>
+                              </div>
+                              <div className="st-remote-list">
+                                {filteredRemote.slice(0, 80).map((info) => {
+                                  const alreadyAdded = editingProfile.models.some((m) => m.modelId === info.id);
+                                  return (
+                                    <div key={info.id} className="st-remote-item">
+                                      <div className="st-remote-meta">
+                                        <strong>{info.id}</strong>
+                                        <span>
+                                          {formatContextShort(info.contextWindowTokens)} ·{' '}
+                                          {EFFORT_PRESET_LABELS[info.effortPreset]}
+                                        </span>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className={`st-pill-btn compact tactile${alreadyAdded ? ' added' : ''}`}
+                                        disabled={alreadyAdded}
+                                        onClick={() => addModelToProfileFromRemote(editingProfile, info)}
+                                      >
+                                        {alreadyAdded ? (
+                                          <>
+                                            <IconCheck size={12} />
+                                            <span>已添加</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <IconPlus size={12} />
+                                            <span>添加</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="st-group st-model-list-card">
+                            {editingProfile.models.length === 0 ? (
+                              <div className="st-row">
+                                <div className="st-row-text">
+                                  <strong>尚未添加自定义模型</strong>
+                                  <span>留空时默认展示该协议内置模型；点击「获取模型列表」或「导入常用模型」即可自定义参数。</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="st-pill-btn tactile"
+                                  onClick={() => importDefaultsToProfile(editingProfile)}
+                                >
+                                  导入常用模型
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="st-model-table">
+                                <div className="st-model-table-head">
+                                  <span>菜单显示名</span>
+                                  <span>实际请求模型</span>
+                                  <span>上下文窗口</span>
+                                  <span>思考等级</span>
+                                  <span aria-hidden="true" />
+                                </div>
+                                {editingProfile.models.map((entry) => {
+                                  const isCurrent =
+                                    draft.model.activeProfileId === editingProfile.id &&
+                                    (draft.model.activeModelId === entry.id ||
+                                      (!draft.model.activeModelId && entry.modelId === draft.model.translationModel));
+                                  const showSpeed = entrySupportsServiceTier(entry);
+                                  return (
+                                    <div key={entry.id} className={`st-model-entry${isCurrent ? ' active' : ''}`}>
+                                      <div className="st-model-entry-grid">
+                                        <input
+                                          className="st-cell-input"
+                                          placeholder="显示名称"
+                                          value={entry.label}
+                                          onChange={(e) =>
+                                            updateModelInProfile(editingProfile.id, entry.id, { label: e.target.value })
+                                          }
+                                          spellCheck={false}
+                                        />
+                                        <input
+                                          className="st-cell-input mono"
+                                          placeholder="model-id"
+                                          value={entry.modelId}
+                                          onChange={(e) => {
+                                            const nextId = e.target.value;
+                                            const patch: Partial<SavedModelEntry> = { modelId: nextId };
+                                            if (!entry.label || entry.label === entry.modelId) {
+                                              patch.label = nextId;
+                                            }
+                                            updateModelInProfile(editingProfile.id, entry.id, patch);
+                                          }}
+                                          onBlur={() => {
+                                            if (!entry.modelId.trim()) return;
+                                            const inferred = inferModelCapabilities(editingProfile.protocol, entry.modelId);
+                                            if (!entry.label.trim()) {
+                                              updateModelInProfile(editingProfile.id, entry.id, {
+                                                label: entry.modelId.trim(),
+                                                contextWindowTokens: entry.contextWindowTokens || inferred.contextWindowTokens,
+                                              });
+                                            }
+                                          }}
+                                          spellCheck={false}
+                                        />
+                                        <input
+                                          type="number"
+                                          className="st-cell-input mono num"
+                                          min={32000}
+                                          max={DEFAULT_CONTEXT_WINDOW_TOKENS}
+                                          step={1000}
+                                          value={entry.contextWindowTokens}
+                                          onChange={(e) =>
+                                            updateModelInProfile(editingProfile.id, entry.id, {
+                                              contextWindowTokens: Number(e.target.value) || entry.contextWindowTokens,
+                                            })
+                                          }
+                                          onBlur={() =>
+                                            updateModelInProfile(editingProfile.id, entry.id, {
+                                              contextWindowTokens: normalizeContextWindowTokens(entry.contextWindowTokens),
+                                            })
+                                          }
+                                        />
+                                        <select
+                                          className="st-cell-select"
+                                          value={entry.effortPreset}
+                                          onChange={(e) =>
+                                            updateModelInProfile(editingProfile.id, entry.id, {
+                                              effortPreset: e.target.value as ModelEffortPreset,
+                                            })
+                                          }
+                                        >
+                                          {(Object.keys(EFFORT_PRESET_LABELS) as ModelEffortPreset[]).map((preset) => (
+                                            <option key={preset} value={preset}>
+                                              {EFFORT_PRESET_LABELS[preset]}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <button
+                                          type="button"
+                                          className="st-cell-del tactile"
+                                          title="删除该模型"
+                                          aria-label={`删除 ${entry.label || entry.modelId}`}
+                                          onClick={() => removeModelInProfile(editingProfile.id, entry.id)}
+                                        >
+                                          <IconTrash size={14} />
+                                        </button>
+                                      </div>
+
+                                      <div className="st-model-entry-meta">
+                                        {showSpeed && (
+                                          <label className="st-model-tier-ctl">
+                                            <span>速度档位</span>
+                                            <select
+                                              value={entry.serviceTier ?? 'default'}
+                                              onChange={(e) => {
+                                                const v = e.target.value as ModelServiceTier;
+                                                updateModelInProfile(editingProfile.id, entry.id, {
+                                                  serviceTier: v === 'default' ? undefined : v,
+                                                });
+                                              }}
+                                            >
+                                              <option value="default">标准</option>
+                                              <option value="priority">Fast（优先）</option>
+                                              <option value="flex">Flex（低价）</option>
+                                            </select>
+                                          </label>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className={`st-model-use-btn${isCurrent ? ' on' : ''}`}
+                                          disabled={isCurrent || !entry.modelId.trim()}
+                                          onClick={() => selectActiveModelEntry(editingProfile, entry)}
+                                        >
+                                          {isCurrent ? '当前启用' : '设为当前'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </section>
+              )}
+
+              {tab === 'translation' && (
+                <section className="st-pane">
+                  <header className="st-header">
+                    <h2>翻译与排版</h2>
+                    <p>控制按需并发翻译、版面结构修复、推理强度以及后台审校预算上限。</p>
+                  </header>
+
+                  <div className="st-block">
+                    <div className="st-block-title">排版与审校管道</div>
+                    <div className="st-group">
+                      <ToggleRow
+                        title="AI 辅助结构排版"
+                        desc="当前页优先优化中文换行与字号缩放，减少与插图或相邻栏的重叠。"
+                        checked={draft.model.modelLayout ?? true}
+                        onChange={(v) => setModel({ modelLayout: v })}
+                      />
+                      <ToggleRow
+                        title="首次解析时检查复杂源页"
+                        desc="仅针对原生 PDF 解析不确定的多栏复杂页调用多模态纠偏。"
+                        checked={draft.model.sourceLayoutRepair ?? false}
+                        onChange={(v) => setModel({ sourceLayoutRepair: v })}
+                      />
+                      <ToggleRow
+                        title="译后视觉截图审校"
+                        desc="按需将渲染后的页面与批注截图交给多模态模型抽检并局部修复。"
+                        checked={draft.model.visualReview ?? true}
+                        onChange={(v) => setModel({ visualReview: v })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="st-block">
+                    <div className="st-block-title">并发与推理策略</div>
+                    <div className="st-group">
+                      <div className="st-row">
+                        <div className="st-row-text">
+                          <strong>同时翻译并发块数</strong>
+                          <span>按顺序并行流式译出多个段落块（默认 4，范围 1–16）。</span>
+                        </div>
+                        <input
+                          type="number"
+                          className="st-num-input"
+                          min={1}
+                          max={16}
+                          value={draft.model.concurrency}
+                          onChange={(e) =>
+                            setModel({ concurrency: Math.max(1, Math.min(16, Number(e.target.value) || 1)) })
+                          }
+                        />
+                      </div>
+
+                      <div className="st-row">
+                        <div className="st-row-text">
+                          <strong>推理强度策略</strong>
+                          <span>自动策略按版面复杂度动态升档；固定策略始终使用下方所选档位。</span>
+                        </div>
+                        <div className="st-seg-pills">
+                          {(
+                            [
+                              ['adaptive', '自动调节'],
+                              ['fixed', '固定强度'],
+                            ] as const
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              className={`st-seg-btn tactile${executionInput.reasoningPolicy === id ? ' on' : ''}`}
+                              onClick={() => setExecutionInput((v) => ({ ...v, reasoningPolicy: id }))}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {(['translation', 'review'] as const).map((phase) => (
+                        <div className="st-row" key={phase}>
+                          <div className="st-row-text">
+                            <strong>
+                              {phase === 'translation' ? '翻译推理' : '审校推理'}
+                              {executionInput.reasoningPolicy === 'adaptive' ? '上限' : '强度'}
+                            </strong>
+                            <span>
+                              {phase === 'translation'
+                                ? '影响长难句术语对齐与公式上下文语义准确度。'
+                                : '影响复杂双栏页视觉排版审校的思考深度。'}
+                            </span>
+                          </div>
+                          <div className="st-seg-pills">
+                            {(
+                              [
+                                ['off', '关闭'],
+                                ['low', '低'],
+                                ['medium', '中'],
+                                ['high', '高'],
+                                ['xhigh', 'Max'],
+                              ] as const
+                            ).map(([id, label]) => (
+                              <button
+                                key={id}
+                                type="button"
+                                className={`st-seg-btn tactile${executionInput[`${phase}Effort`] === id ? ' on' : ''}`}
+                                onClick={() =>
+                                  setExecutionInput((v) => ({
+                                    ...v,
+                                    [`${phase}Effort`]: id,
+                                  }))
+                                }
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+
+                      {/* Collapsible Advanced Disclosure Row (matches reference `Advanced >`) */}
+                      <button
+                        type="button"
+                        className="st-disclosure-row"
+                        aria-expanded={advancedOpen}
+                        onClick={() => setAdvancedOpen((v) => !v)}
+                      >
+                        <span>高级预算与超时配置</span>
+                        {advancedOpen ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+                      </button>
+
+                      {advancedOpen && (
+                        <div className="st-advanced-grid">
+                          <NumberField
+                            label="上下文上限（token）"
+                            min={32000}
+                            max={DEFAULT_CONTEXT_WINDOW_TOKENS}
+                            step={1000}
+                            value={contextInput}
+                            onChange={setContextInput}
+                            onBlur={() =>
+                              setContextInput(
+                                String(normalizeContextWindowTokens(contextInput.trim() ? Number(contextInput) : undefined)),
+                              )
+                            }
+                          />
+                          <NumberField
+                            label="翻译输出上限（含思考）"
+                            min={1024}
+                            max={MAX_MODEL_OUTPUT_TOKENS}
+                            step={1024}
+                            value={executionInput.translationOutput}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, translationOutput: val }))}
+                          />
+                          <NumberField
+                            label="审校输出上限（含思考）"
+                            min={1024}
+                            max={MAX_MODEL_OUTPUT_TOKENS}
+                            step={1024}
+                            value={executionInput.reviewOutput}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, reviewOutput: val }))}
+                          />
+                          <NumberField
+                            label="单次请求超时（分钟）"
+                            min={0.5}
+                            max={30}
+                            step={0.5}
+                            value={executionInput.requestMinutes}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, requestMinutes: val }))}
+                          />
+                          <NumberField
+                            label="每批审校最大交互轮次"
+                            min={10}
+                            max={100}
+                            step={1}
+                            value={executionInput.turns}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, turns: val }))}
+                          />
+                          <NumberField
+                            label="每批审校最长等待（分钟）"
+                            min={15}
+                            max={480}
+                            step={5}
+                            value={executionInput.reviewMinutes}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, reviewMinutes: val }))}
+                          />
+                          <NumberField
+                            label="每批审校截图预算（张）"
+                            min={12}
+                            max={60}
+                            step={1}
+                            value={executionInput.screenshots}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, screenshots: val }))}
+                          />
+                          <NumberField
+                            label="累计截图预算（MiB）"
+                            min={16}
+                            max={128}
+                            step={4}
+                            value={executionInput.imageMiB}
+                            onChange={(val) => setExecutionInput((v) => ({ ...v, imageMiB: val }))}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {tab === 'library' && hasEngineApi && <LibrarySection />}
+
+              {tab === 'shortcuts' && (
+                <section className="st-pane">
+                  <header className="st-header">
+                    <h2>快捷键与关于</h2>
+                    <p>高频阅读与检索快捷键速查，以及当前版本更新状态。</p>
+                  </header>
+
+                  {SHORTCUT_GROUPS.map((group) => (
+                    <div className="st-block" key={group.title}>
+                      <div className="st-block-title">{group.title}</div>
+                      <div className="st-group">
+                        {group.items.map((item) => (
+                          <div className="st-row" key={item.label}>
+                            <div className="st-row-text">
+                              <strong>{item.label}</strong>
+                              <span>{item.desc}</span>
+                            </div>
+                            <div className="st-kbd-group">
+                              {item.keys.map((k) => (
+                                <kbd key={k} className="st-kbd">
+                                  {k}
+                                </kbd>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+
+                  <UpdateSection />
+                </section>
+              )}
+            </div>
+          </div>
+
+          {/* Floating Save Bar (appears smoothly whenever Model / Translation fields have unsaved edits) */}
+          {(modelDirty || savedToast) && (
+            <div className="settings-save-bar liquid-glass">
+              {savedToast && !modelDirty ? (
+                <span className="settings-save-ok">
+                  <IconCheck size={14} /> 配置已保存并立即生效
+                </span>
               ) : (
                 <>
-                  <input
-                    type="password"
-                    placeholder={provider.hint}
-                    value={keyInput}
-                    onChange={(e) => setKeyInput(e.target.value)}
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  <button className="btn" disabled={!keyInput.trim()} onClick={() => void saveKey()}>
-                    保存
-                  </button>
+                  <span className="settings-save-hint">你有尚未保存的模型或翻译参数更改</span>
+                  <div className="settings-save-actions">
+                    <button type="button" className="st-pill-btn tactile" disabled={saving} onClick={resetModelDraft}>
+                      还原
+                    </button>
+                    <button
+                      type="button"
+                      className="st-pill-btn primary tactile"
+                      disabled={saving}
+                      onClick={() => void applyModelChanges()}
+                    >
+                      {saving ? '保存中…' : '保存更改'}
+                    </button>
+                  </div>
                 </>
               )}
             </div>
-            {keyError && <span className="field-error">{keyError}</span>}
-            {keyStatus && !keyStatus.encryptionAvailable && (
-              <span className="field-error">系统密钥存储不可用，无法保存 Key。</span>
-            )}
-          </div>
-
-          {(draft.model.provider === 'openai-compatible' || draft.model.provider === 'deepseek' || draft.model.provider === 'stepfun') && (
-            <div className="key-row"><button className="btn" onClick={() => setModel({ provider: 'deepseek', baseUrl: 'https://api.deepseek.com', translationModel: 'deepseek-flash', layoutModel: 'deepseek-flash' })}>填入 DeepSeek</button>
-            <button className="btn" onClick={() => setModel({ provider: 'stepfun', baseUrl: 'https://api.stepfun.com/v1', translationModel: 'step-5-preview', layoutModel: 'step-5-preview' })}>填入 StepFun API</button>
-            <button className="btn" onClick={() => setModel({ provider: 'stepfun', baseUrl: 'https://api.stepfun.com/step_plan/v1', translationModel: 'step-5-preview', layoutModel: 'step-5-preview' })}>
-              填入 Step 5（Step Plan）
-            </button></div>
           )}
-          <label className="field">
-            <span>Base URL</span>
-            <input
-              placeholder={draft.model.provider === 'openai-compatible' ? '填写服务商的 Base URL' : '留空使用官方地址；可填写对应协议的中转地址'}
-              value={draft.model.baseUrl}
-              onChange={(e) => setModel({ baseUrl: e.target.value })}
-              spellCheck={false}
-            />
-          </label>
-          <p className="muted small">{draft.model.provider === 'gemini'
-            ? 'Gemini 地址需包含版本路径，如 /v1beta；中转站须支持 Gemini 原生协议。'
-            : draft.model.provider === 'anthropic'
-              ? 'Anthropic 地址填写服务根地址，不包含 /v1/messages；中转站须支持 Messages 协议。'
-              : '按服务商文档填写地址。DeepSeek 可用根地址；StepFun API 和 Step Plan 使用不同地址。'}</p>
-
-          <ModelField
-            label="翻译模型"
-            value={draft.model.translationModel}
-            options={provider.models}
-            onChange={(v) => setModel({ translationModel: v })}
-          />
-          <ModelField
-            label="排版模型"
-            hint="当前页优先；全文译完后自动优化全部页面的两种阅读布局"
-            value={draft.model.layoutModel}
-            options={provider.models}
-            onChange={(v) => setModel({ layoutModel: v })}
-          />
-          <label className="field inline"><input type="checkbox" checked={draft.model.modelLayout ?? true}
-            onChange={(e) => setModel({ modelLayout: e.target.checked })} /><span>启用 AI 排版与全文完成后的自动优化</span></label>
-          <label className="field inline"><input type="checkbox" checked={draft.model.sourceLayoutRepair ?? false}
-            onChange={(e) => setModel({ sourceLayoutRepair: e.target.checked })} /><span>首次解析时检查复杂源页</span></label>
-          <p className="muted small">需要支持图像输入的排版模型；仅检查原生解析不确定的页。已缓存的页面暂不自动重检。</p>
-          <label className="field inline"><input type="checkbox" checked={draft.model.visualReview ?? true}
-            onChange={(e) => setModel({ visualReview: e.target.checked })} /><span>全文译完后按需截图检查译文、批注和排版</span></label>
-          <p className="muted small">将文档页面及批注发给排版模型，需要图像输入和工具调用能力。模型可查看相邻页、提出修改并检查候选；失败时保留现有内容。</p>
-        </section>
-
-        <section>
-          <h3>翻译</h3>
-          <label className="field inline">
-            <span>同时翻译的块数</span>
-            <input
-              type="number"
-              min={1}
-              max={16}
-              value={draft.model.concurrency}
-              onChange={(e) => setModel({ concurrency: Math.max(1, Math.min(16, Number(e.target.value) || 1)) })}
-            />
-          </label>
-          <p className="muted small">按文档顺序启动多个块，各块独立流式显示。默认并发 4；增大并发需服务商允许相应请求量。</p>
-          <label className="field inline"><span>上下文上限（token）</span><input type="number" min={32000} max={DEFAULT_CONTEXT_WINDOW_TOKENS} step={1}
-            value={contextInput} onChange={(e) => setContextInput(e.target.value)}
-            onBlur={() => setContextInput(String(normalizeContextWindowTokens(contextInput.trim() ? Number(contextInput) : undefined)))} /></label>
-          <p className="muted small">应用上限 1M（{DEFAULT_CONTEXT_WINDOW_TOKENS}），实际取模型容量与此设置的较小值。输入、图片和输出预留共用上下文；当前按页复核，不自动压缩或截断会话。</p>
-          <label className="field inline"><span>翻译输出上限（含思考 token）</span><input type="number" min={1024} max={MAX_MODEL_OUTPUT_TOKENS} step={1024}
-            value={executionInput.translationOutput} onChange={e => setExecutionInput(v => ({ ...v, translationOutput: e.target.value }))} /></label>
-          <label className="field inline"><span>审校输出上限（含思考 token）</span><input type="number" min={1024} max={MAX_MODEL_OUTPUT_TOKENS} step={1024}
-            value={executionInput.reviewOutput} onChange={e => setExecutionInput(v => ({ ...v, reviewOutput: e.target.value }))} /></label>
-          <label className="field inline"><span>推理策略</span>
-            <select value={executionInput.reasoningPolicy} onChange={e => setExecutionInput(v => ({ ...v, reasoningPolicy: e.target.value as 'adaptive' | 'fixed' }))}>
-              <option value="adaptive">按任务自动选择</option><option value="fixed">固定强度</option>
-            </select></label>
-          {(['translation', 'review'] as const).map(phase => <label className="field inline" key={phase}>
-            <span>{phase === 'translation' ? '翻译推理' : '审校推理'}{executionInput.reasoningPolicy === 'adaptive' ? '上限' : '强度'}</span>
-            <select value={executionInput[`${phase}Effort`]} onChange={e => setExecutionInput(v => ({ ...v, [`${phase}Effort`]: e.target.value as 'low' | 'medium' | 'high' }))}>
-              <option value="low">低</option><option value="medium">中</option><option value="high">高</option>
-            </select></label>)}
-          <p className="muted small">自动策略让常规翻译和版面扫描从低推理开始，复杂修复按需提高，且不超过所选上限。固定策略使用所选强度。实际输出额度取所选模型支持的较小值。</p>
-          <label className="field inline"><span>模型请求最长等待（分钟）</span><input type="number" min={0.5} max={30} step={0.5}
-            value={executionInput.requestMinutes} onChange={e => setExecutionInput(v => ({ ...v, requestMinutes: e.target.value }))} /></label>
-          <label className="field inline"><span>每批审校最多交互次数</span><input type="number" min={10} max={100}
-            value={executionInput.turns} onChange={e => setExecutionInput(v => ({ ...v, turns: e.target.value }))} /></label>
-          <label className="field inline"><span>每批审校最长时间（分钟）</span><input type="number" min={15} max={480} step={5}
-            value={executionInput.reviewMinutes} onChange={e => setExecutionInput(v => ({ ...v, reviewMinutes: e.target.value }))} /></label>
-          <label className="field inline"><span>每批审校截图预算</span><input type="number" min={12} max={60}
-            value={executionInput.screenshots} onChange={e => setExecutionInput(v => ({ ...v, screenshots: e.target.value }))} /></label>
-          <label className="field inline"><span>累计截图预算（MiB）</span><input type="number" min={16} max={128}
-            value={executionInput.imageMiB} onChange={e => setExecutionInput(v => ({ ...v, imageMiB: e.target.value }))} /></label>
-          <p className="muted small">先扫描页面，再针对发现的问题局部修复和复核。整批任务共享以上预算；无法解决的问题会保留记录，其他任务继续。</p>
-        </section>
-
-        <section>
-          <h3>外观</h3>
-          <label className="field inline">
-            <span>主题</span>
-            <div className="segmented">
-              {(['system', 'light', 'dark'] as const).map((t) => (
-                <button key={t} className={draft.theme === t ? 'on' : ''} onClick={() => setDraft({ ...draft, theme: t })}>
-                  {{ system: '跟随系统', light: '浅色', dark: '深色' }[t]}
-                </button>
-              ))}
-            </div>
-          </label>
-          <label className="field inline">
-            <span>纸张</span>
-            <div className="segmented">
-              {(['white', 'sepia'] as const).map((t) => (
-                <button key={t} className={draft.paperTone === t ? 'on' : ''} onClick={() => setDraft({ ...draft, paperTone: t })}>
-                  {{ white: '白纸', sepia: '护眼' }[t]}
-                </button>
-              ))}
-            </div>
-          </label>
-        </section>
+        </div>
       </div>
-      <div className="modal-actions">
-        <span className="muted small">保存后立即生效；无需重启即可切换到新模型。</span>
-        <button type="button" className="btn" onClick={onClose}>
-          取消
-        </button>
-        <button type="button" className="btn primary" onClick={() => void apply()}>
-          保存
-        </button>
+    </div>,
+    document.body,
+  );
+}
+
+function ToggleRow({
+  title,
+  desc,
+  checked,
+  onChange,
+}: {
+  title: string;
+  desc: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="st-row">
+      <div className="st-row-text">
+        <strong>{title}</strong>
+        <span>{desc}</span>
       </div>
-    </Modal>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        className={`ios-switch${checked ? ' on' : ''}`}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="ios-switch-thumb" />
+      </button>
+    </div>
+  );
+}
+
+function ModelRow({
+  title,
+  desc,
+  value,
+  options,
+  onChange,
+}: {
+  title: string;
+  desc: string;
+  value: string;
+  options: string[];
+  onChange: (value: string) => void;
+}) {
+  const listId = `st-models-${title}`;
+  return (
+    <div className="st-row">
+      <div className="st-row-text">
+        <strong>{title}</strong>
+        <span>{desc}</span>
+      </div>
+      <div className="st-model-input-wrap">
+        <input
+          className="st-input compact"
+          list={listId}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          spellCheck={false}
+        />
+        <datalist id={listId}>
+          {options.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+      </div>
+    </div>
+  );
+}
+
+function NumberField({
+  label,
+  min,
+  max,
+  step,
+  value,
+  onChange,
+  onBlur,
+}: {
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  value: string;
+  onChange: (value: string) => void;
+  onBlur?: () => void;
+}) {
+  return (
+    <label className="st-adv-field">
+      <span>{label}</span>
+      <input
+        type="number"
+        className="st-num-input"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+      />
+    </label>
   );
 }
 
@@ -279,89 +1613,173 @@ function formatMb(bytes: number): string {
   return `${bytes} B`;
 }
 
-function LibrarySettings() {
+function LibrarySection() {
   const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [copied, setCopied] = useState(false);
+
   useEffect(() => {
     let active = true;
-    void fetchLibraryStats().then((s) => { if (active) setStats(s); });
-    return () => { active = false; };
+    void fetchLibraryStats().then((s) => {
+      if (active) setStats(s);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
-  if (!stats) return null;
+
+  const pdfPct = stats && stats.totalBytes > 0 ? Math.min(100, (stats.pdfBytes / stats.totalBytes) * 100) : 0;
+
   return (
-    <section className="library-settings">
-      <h3>托管文档库</h3>
-      <p className="muted small">
-        导入的论文与芯片手册按内容哈希去重托管在独立项目文件夹（<code>docs/&lt;docId&gt;/source.pdf</code>、<code>project.babel</code>、<code>artifacts/*.md</code>），原文件移位或改名不会断链。
-      </p>
-      <div className="lib-meta-card">
-        <div className="lib-meta-row">
-          <span>库目录</span>
-          <code className="lib-path" title={stats.rootDir}>{stats.rootDir}</code>
+    <section className="st-pane">
+      <header className="st-header">
+        <h2>文档库与存储</h2>
+        <p>导入的 PDF 按 SHA-256 哈希去重托管在本地项目目录，原文件移动或改名不会断链。</p>
+      </header>
+
+      {stats ? (
+        <>
+          <div className="st-kpi-grid">
+            <div className="st-kpi-card">
+              <span className="st-kpi-label">托管 PDF 文档</span>
+              <strong>{stats.documentCount} 篇</strong>
+            </div>
+            <div className="st-kpi-card">
+              <span className="st-kpi-label">持久化产物 (.md)</span>
+              <strong>{stats.artifactCount} 份</strong>
+            </div>
+            <div className="st-kpi-card">
+              <span className="st-kpi-label">本地总占用</span>
+              <strong>{formatMb(stats.totalBytes)}</strong>
+            </div>
+          </div>
+
+          <div className="st-block">
+            <div className="st-block-title">空间分布与目录</div>
+            <div className="st-group">
+              <div className="st-row st-row-stack">
+                <div className="st-storage-head">
+                  <span>原版 PDF：{formatMb(stats.pdfBytes)}</span>
+                  <span>SQLite 缓存与索引：{formatMb(stats.dbBytes)}</span>
+                </div>
+                <div className="st-storage-bar" aria-hidden="true">
+                  <span style={{ width: `${pdfPct}%` }} />
+                </div>
+              </div>
+
+              <div className="st-row">
+                <div className="st-row-text">
+                  <strong>本地托管目录</strong>
+                  <span className="st-mono-path" title={stats.rootDir}>
+                    {stats.rootDir}
+                  </span>
+                </div>
+                <div className="st-inline-actions">
+                  {babel.openFolder && (
+                    <button
+                      type="button"
+                      className="st-pill-btn tactile"
+                      onClick={() => void babel.openFolder?.(stats.rootDir)}
+                    >
+                      <IconFolder size={13} />
+                      <span>打开目录</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="st-pill-btn tactile"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(stats.rootDir);
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    }}
+                  >
+                    {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                    <span>{copied ? '已复制' : '复制路径'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="st-group">
+          <div className="st-row">
+            <div className="st-row-text">
+              <strong>正在读取托管库统计…</strong>
+              <span>统计原 PDF 与 SQLite FTS5 索引占用情况。</span>
+            </div>
+          </div>
         </div>
-        <div className="lib-meta-row">
-          <span>托管文档</span>
-          <strong>{stats.documentCount} 篇 · {stats.artifactCount} 份产物 (.md)</strong>
-        </div>
-        <div className="lib-meta-row">
-          <span>磁盘占用</span>
-          <span>
-            总计 <strong>{formatMb(stats.totalBytes)}</strong>（原 PDF {formatMb(stats.pdfBytes)} · 缓存 {formatMb(stats.dbBytes)}）
-          </span>
-        </div>
-      </div>
+      )}
     </section>
   );
 }
 
-function UpdateSettings() {
+function UpdateSection() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
   useEffect(() => {
     let active = true;
-    void babel.getUpdateStatus().then((s) => { if (active) setStatus(s); });
+    void babel.getUpdateStatus().then((s) => {
+      if (active) setStatus(s);
+    });
     const off = babel.onUpdateStatus(setStatus);
-    return () => { active = false; off(); };
+    return () => {
+      active = false;
+      off();
+    };
   }, []);
-  if (!status) return null;
-  const messages: Record<UpdateStatus['phase'], string> = {
-    disabled: '此构建尚未连接更新服务，可使用新版安装包升级。', idle: '可手动检查新版本。',
-    checking: '正在检查更新…', current: '已是最新版本。', available: `新版本 ${status.version} 可用。`,
-    downloading: `正在下载 ${Math.round(status.percent ?? 0)}%…`, downloaded: `版本 ${status.version} 已准备好。`,
-    error: status.message ?? '更新失败。',
-  };
-  return <section><h3>BabelPaper {status.currentVersion}</h3>
-    <p className="muted small" role="status">{messages[status.phase]}</p>
-    {['idle', 'current', 'error'].includes(status.phase) && <button className="btn" onClick={() => void babel.checkForUpdates().then(setStatus)}>检查更新</button>}
-    {status.phase === 'available' && <button className="btn" onClick={() => void babel.downloadUpdate().then(setStatus)}>下载更新</button>}
-    {status.phase === 'downloaded' && <button className="btn" onClick={() => void babel.installUpdate()}>重启并安装更新</button>}
-  </section>;
-}
 
-function ModelField({
-  label,
-  hint,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  hint?: string;
-  value: string;
-  options: string[];
-  onChange: (value: string) => void;
-}) {
-  const listId = `models-${label}`;
+  if (!status) return null;
+
+  const messages: Record<UpdateStatus['phase'], string> = {
+    disabled: '当前为独立构建，可直接使用新版安装包覆盖升级并保留全部项目数据。',
+    idle: '可手动检查是否有新版本可用。',
+    checking: '正在检查更新…',
+    current: '当前已是最新版本。',
+    available: `发现新版本 ${status.version}。`,
+    downloading: `正在下载更新 ${Math.round(status.percent ?? 0)}%…`,
+    downloaded: `版本 ${status.version} 已下载就绪。`,
+    error: status.message ?? '检查更新失败。',
+  };
+
   return (
-    <label className="field">
-      <span>
-        {label}
-        {hint && <em className="muted small"> · {hint}</em>}
-      </span>
-      <input list={listId} value={value} onChange={(e) => onChange(e.target.value)} spellCheck={false} />
-      <datalist id={listId}>
-        {options.map((m) => (
-          <option key={m} value={m} />
-        ))}
-      </datalist>
-    </label>
+    <div className="st-block">
+      <div className="st-block-title">版本与更新</div>
+      <div className="st-group">
+        <div className="st-row">
+          <div className="st-row-text">
+            <strong>BabelPaper v{status.currentVersion}</strong>
+            <span role="status">{messages[status.phase]}</span>
+          </div>
+          {['idle', 'current', 'error'].includes(status.phase) && (
+            <button
+              type="button"
+              className="st-pill-btn tactile"
+              onClick={() => void babel.checkForUpdates().then(setStatus)}
+            >
+              检查更新
+            </button>
+          )}
+          {status.phase === 'available' && (
+            <button
+              type="button"
+              className="st-pill-btn primary tactile"
+              onClick={() => void babel.downloadUpdate().then(setStatus)}
+            >
+              下载更新
+            </button>
+          )}
+          {status.phase === 'downloaded' && (
+            <button
+              type="button"
+              className="st-pill-btn primary tactile"
+              onClick={() => void babel.installUpdate()}
+            >
+              重启安装
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }

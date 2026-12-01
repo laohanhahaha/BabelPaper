@@ -1,80 +1,513 @@
-/** Inline SVG icons (Lucide-style strokes) so the app has no icon font dependency. */
+/**
+ * Bespoke "Optical-Folio" Hierarchical Duotone Icon System for BabelPaper.
+ *
+ * Inspired by Apple SF Symbols (Hierarchical rendering) and precision optical /
+ * editorial instruments: crisp 1.35px geometric strokes paired with 18%–22%
+ * translucent glass planes — zero AI-cliché four-point sparkles or cartoon bubbles.
+ */
 
-import type { SVGProps } from 'react';
+import type { ReactNode, SVGProps } from 'react';
 
-type IconProps = SVGProps<SVGSVGElement> & { size?: number };
+export type IconProps = SVGProps<SVGSVGElement> & { size?: number };
 
-function make(paths: string[], name: string) {
+function glyph(render: () => ReactNode, name: string, viewBox = '0 0 20 20') {
   const Icon = ({ size = 16, ...props }: IconProps) => (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox={viewBox}
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.75}
+      strokeWidth={1.35}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
       {...props}
     >
-      {paths.map((d, i) => (
-        <path key={i} d={d} />
-      ))}
+      {render()}
     </svg>
   );
   Icon.displayName = name;
   return Icon;
 }
 
-export const IconFile = make(['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5'], 'IconFile');
-export const IconSidebarLeft = make(['M4 4h16v16H4z', 'M9 4v16'], 'IconSidebarLeft');
-export const IconSidebarRight = make(['M4 4h16v16H4z', 'M15 4v16'], 'IconSidebarRight');
-export const IconZoomIn = make(['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M21 21l-4.35-4.35', 'M11 8v6', 'M8 11h6'], 'IconZoomIn');
-export const IconZoomOut = make(['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M21 21l-4.35-4.35', 'M8 11h6'], 'IconZoomOut');
-export const IconSettings = make(
-  [
-    'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
-    'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
-  ],
+/** Signature BabelPaper Brand Emblem: Left ink leaf + right translucent refracted folio leaf. */
+export const IconBrandFolio = glyph(
+  () => (
+    <>
+      <path
+        d="M3.2 5C3.2 4.34 3.74 3.8 4.4 3.8H9.65V16.2H4.4C3.74 16.2 3.2 15.66 3.2 15V5Z"
+        fill="currentColor"
+        fillOpacity={0.88}
+        stroke="none"
+      />
+      <path
+        d="M10.35 3.8H15.6C16.26 3.8 16.8 4.34 16.8 5V15C16.8 15.66 16.26 16.2 15.6 16.2H10.35V3.8Z"
+        fill="currentColor"
+        fillOpacity={0.2}
+      />
+    </>
+  ),
+  'IconBrandFolio',
+);
+
+/** Bespoke Bilingual Typographic Bridge (文 | A) — replaces cliché AI sparkles on translation actions. */
+export const IconTranslateBridge = glyph(
+  () => (
+    <>
+      <path d="M2.6 6.1H8.3M5.45 3.9V6.1M3.9 6.1C4.4 8.7 6 10.7 8.1 11.9M7.2 6.1C6.7 8.5 5.1 10.6 2.9 11.9" />
+      <rect x="9.55" y="3.5" width="0.9" height="13" rx="0.45" fill="currentColor" fillOpacity={0.26} stroke="none" />
+      <path d="M12 14.5L14.7 7L17.4 14.5M12.9 12.2H16.5" />
+    </>
+  ),
+  'IconTranslateBridge',
+);
+
+/** Precision Optical Reticle — scholarly provenance & Agent focus symbol (replaces AI four-point star). */
+export const IconReticle = glyph(
+  () => (
+    <>
+      <circle cx="10" cy="10" r="6.1" />
+      <circle cx="10" cy="10" r="2.3" fill="currentColor" fillOpacity={0.24} stroke="none" />
+      <path d="M10 2.1V4.3M10 15.7V17.9M2.1 10H4.3M15.7 10H17.9" />
+    </>
+  ),
+  'IconReticle',
+);
+
+/** Keep IconSparkle export aliased to IconReticle so zero ✦ stars appear anywhere. */
+export const IconSparkle = IconReticle;
+
+export const IconSidebarLeft = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="13" rx="3" />
+      <rect x="4" y="5" width="4.5" height="10" rx="1.5" fill="currentColor" fillOpacity={0.22} stroke="none" />
+    </>
+  ),
+  'IconSidebarLeft',
+);
+
+export const IconSidebarRight = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="13" rx="3" />
+      <rect x="11.5" y="5" width="4.5" height="10" rx="1.5" fill="currentColor" fillOpacity={0.22} stroke="none" />
+    </>
+  ),
+  'IconSidebarRight',
+);
+
+export const IconDockRight = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="13" rx="2.8" />
+      <path d="M11.2 3.8V16.2" />
+      <rect x="11.5" y="4.2" width="5.3" height="11.6" rx="1.6" fill="currentColor" fillOpacity={0.22} stroke="none" />
+    </>
+  ),
+  'IconDockRight',
+);
+
+export const IconFloatSheet = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="13.5" height="11.5" rx="2.6" strokeOpacity={0.45} />
+      <rect x="8.5" y="6.5" width="9" height="10" rx="2.4" fill="currentColor" fillOpacity={0.2} />
+      <rect x="8.5" y="6.5" width="9" height="10" rx="2.4" />
+    </>
+  ),
+  'IconFloatSheet',
+);
+
+export const IconMinimizeCapsule = glyph(
+  () => (
+    <>
+      <path d="M6 6L10 10L14 6" />
+      <rect x="4.5" y="13" width="11" height="3.2" rx="1.6" fill="currentColor" fillOpacity={0.24} />
+      <rect x="4.5" y="13" width="11" height="3.2" rx="1.6" />
+    </>
+  ),
+  'IconMinimizeCapsule',
+);
+
+export const IconBook = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="13" rx="2.6" />
+      <path d="M10 3.8V16.2" />
+      <rect x="10.2" y="4.2" width="6.6" height="11.6" rx="1.6" fill="currentColor" fillOpacity={0.2} stroke="none" />
+    </>
+  ),
+  'IconBook',
+);
+
+export const IconColumns = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="13" rx="2.6" />
+      <path d="M9.5 3.8V16.2" />
+      <rect x="11" y="5.5" width="5" height="9" rx="1.4" fill="currentColor" fillOpacity={0.22} stroke="none" />
+    </>
+  ),
+  'IconColumns',
+);
+
+export const IconRows = glyph(
+  () => (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="13" rx="2.6" />
+      <path d="M2.8 8H17.2M2.8 12.2H17.2" />
+    </>
+  ),
+  'IconRows',
+);
+
+/** Editorial Marginalia Index Stack — replaces cartoon speech bubble. */
+export const IconChat = glyph(
+  () => (
+    <>
+      <rect x="4.8" y="3" width="11.7" height="11.5" rx="2.4" fill="currentColor" fillOpacity={0.18} stroke="none" />
+      <rect x="3" y="5.2" width="12" height="11.5" rx="2.4" />
+      <path d="M6 9.2H12M6 12.4H10" />
+    </>
+  ),
+  'IconChat',
+);
+
+export const IconFile = glyph(
+  () => (
+    <>
+      <path d="M11.8 2.8H5.8C4.92 2.8 4.2 3.52 4.2 4.4V15.6C4.2 16.48 4.92 17.2 5.8 17.2H14.2C15.08 17.2 15.8 16.48 15.8 15.6V6.8L11.8 2.8Z" />
+      <path d="M11.6 3V6.9H15.6" fill="currentColor" fillOpacity={0.2} />
+    </>
+  ),
+  'IconFile',
+);
+
+export const IconArtifact = glyph(
+  () => (
+    <>
+      <rect x="3.8" y="2.8" width="12.4" height="14.4" rx="2.4" fill="currentColor" fillOpacity={0.14} />
+      <rect x="3.8" y="2.8" width="12.4" height="14.4" rx="2.4" />
+      <path d="M6.8 7.2H13.2M6.8 10.4H13.2M6.8 13.4H10.5" />
+    </>
+  ),
+  'IconArtifact',
+);
+
+export const IconFolder = glyph(
+  () => (
+    <>
+      <path
+        d="M2.8 6.2C2.8 5.32 3.52 4.6 4.4 4.6H7.9L9.4 6.4H15.6C16.48 6.4 17.2 7.12 17.2 8V14.8C17.2 15.68 16.48 16.4 15.6 16.4H4.4C3.52 16.4 2.8 15.68 2.8 14.8V6.2Z"
+        fill="currentColor"
+        fillOpacity={0.16}
+      />
+      <path d="M2.8 6.2C2.8 5.32 3.52 4.6 4.4 4.6H7.9L9.4 6.4H15.6C16.48 6.4 17.2 7.12 17.2 8V14.8C17.2 15.68 16.48 16.4 15.6 16.4H4.4C3.52 16.4 2.8 15.68 2.8 14.8V6.2Z" />
+    </>
+  ),
+  'IconFolder',
+);
+
+export const IconFolderPlus = glyph(
+  () => (
+    <>
+      <path d="M2.8 6.2C2.8 5.32 3.52 4.6 4.4 4.6H7.9L9.4 6.4H15.6C16.48 6.4 17.2 7.12 17.2 8V14.8C17.2 15.68 16.48 16.4 15.6 16.4H4.4C3.52 16.4 2.8 15.68 2.8 14.8V6.2Z" />
+      <path d="M10 9.4V13.8M7.8 11.6H12.2" />
+    </>
+  ),
+  'IconFolderPlus',
+);
+
+/** Precision Tuning Sliders — replaces heavy 16-tooth mechanical cogwheel. */
+export const IconSettings = glyph(
+  () => (
+    <>
+      <path d="M3.2 6.5H16.8M3.2 13.5H16.8" />
+      <circle cx="7.5" cy="6.5" r="2.1" fill="currentColor" fillOpacity={0.22} />
+      <circle cx="7.5" cy="6.5" r="2.1" />
+      <circle cx="12.8" cy="13.5" r="2.1" fill="currentColor" fillOpacity={0.22} />
+      <circle cx="12.8" cy="13.5" r="2.1" />
+    </>
+  ),
   'IconSettings',
 );
-export const IconLink = make(['M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71', 'M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'], 'IconLink');
-export const IconHighlight = make(['M9 11l-6 6v3h9l3-3', 'M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4'], 'IconHighlight');
-export const IconUnderline = make(['M6 4v6a6 6 0 0 0 12 0V4', 'M4 20h16'], 'IconUnderline');
-export const IconNote = make(['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'], 'IconNote');
-export const IconCopy = make(['M9 9h11v11H9z', 'M5 15H4V4h11v1'], 'IconCopy');
-export const IconRefresh = make(['M21 12a9 9 0 0 1-15.5 6.2L3 16', 'M3 12a9 9 0 0 1 15.5-6.2L21 8', 'M21 3v5h-5', 'M3 21v-5h5'], 'IconRefresh');
-export const IconTrash = make(['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6'], 'IconTrash');
-export const IconClose = make(['M18 6L6 18', 'M6 6l12 12'], 'IconClose');
-export const IconList = make(['M8 6h13', 'M8 12h13', 'M8 18h13', 'M3 6h.01', 'M3 12h.01', 'M3 18h.01'], 'IconList');
-export const IconGrid = make(['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M14 14h7v7h-7z', 'M3 14h7v7H3z'], 'IconGrid');
-export const IconBook = make(['M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z', 'M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5'], 'IconBook');
-export const IconSparkle = make(['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z', 'M19 17l.7 1.8 1.8.7-1.8.7L19 22l-.7-1.8-1.8-.7 1.8-.7z'], 'IconSparkle');
-export const IconPause = make(['M7 4h3v16H7z', 'M14 4h3v16h-3z'], 'IconPause');
-export const IconDownload = make(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'], 'IconDownload');
-export const IconAlert = make(['M12 9v4', 'M12 17h.01', 'M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'], 'IconAlert');
-export const IconKey = make(['M21 2l-2 2', 'M15.5 7.5l3 3L22 7l-3-3', 'M11.4 12.6a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78z', 'M11.4 12.6L19 5'], 'IconKey');
-export const IconColumns = make(['M3 4h18v16H3z', 'M12 4v16'], 'IconColumns');
-export const IconRows = make(['M3 4h18v16H3z', 'M3 10h18', 'M3 15h18'], 'IconRows');
-export const IconPlus = make(['M12 5v14', 'M5 12h14'], 'IconPlus');
-export const IconSearch = make(['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M21 21l-4.35-4.35'], 'IconSearch');
-export const IconSend = make(['M5 12h14', 'M13 5l7 7-7 7'], 'IconSend');
-export const IconStop = make(['M6 6h12v12H6z'], 'IconStop');
-export const IconChat = make(['M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z'], 'IconChat');
-export const IconArtifact = make(['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6', 'M8 13h8', 'M8 17h5'], 'IconArtifact');
-export const IconCheck = make(['M20 6L9 17l-5-5'], 'IconCheck');
-export const IconChevronDown = make(['M6 9l6 6 6-6'], 'IconChevronDown');
-export const IconChevronRight = make(['M9 18l6-6-6-6'], 'IconChevronRight');
-export const IconSun = make(['M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z', 'M12 1v2', 'M12 21v2', 'M4.22 4.22l1.42 1.42', 'M18.36 18.36l1.42 1.42', 'M1 12h2', 'M21 12h2', 'M4.22 19.78l1.42-1.42', 'M18.36 5.64l1.42-1.42'], 'IconSun');
-export const IconMoon = make(['M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z'], 'IconMoon');
-export const IconUpload = make(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M17 8l-5-5-5 5', 'M12 3v12'], 'IconUpload');
-export const IconCpu = make(['M6 6h12v12H6z', 'M9 9h6v6H9z', 'M9 1v3', 'M15 1v3', 'M9 20v3', 'M15 20v3', 'M20 9h3', 'M20 14h3', 'M1 9h3', 'M1 14h3'], 'IconCpu');
-export const IconFolder = make(['M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z'], 'IconFolder');
-export const IconFolderPlus = make(['M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z', 'M12 11v6', 'M9 14h6'], 'IconFolderPlus');
-export const IconFilter = make(['M3 6h18', 'M6 12h12', 'M10 18h4'], 'IconFilter');
-export const IconMore = make(['M12 5h.01', 'M12 12h.01', 'M12 19h.01'], 'IconMore');
-export const IconArrowUp = make(['M12 19V5', 'M5 12l7-7 7 7'], 'IconArrowUp');
-export const IconPaperclip = make(['M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48'], 'IconPaperclip');
-export const IconImage = make(['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z', 'M21 15l-5-5L5 21'], 'IconImage');
-export const IconTable = make(['M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5z', 'M3 10h18', 'M3 15h18', 'M9 3v18'], 'IconTable');
+
+export const IconSearch = glyph(
+  () => (
+    <>
+      <circle cx="9.2" cy="9.2" r="5.4" fill="currentColor" fillOpacity={0.12} />
+      <circle cx="9.2" cy="9.2" r="5.4" />
+      <path d="M13.2 13.2L17 17" />
+    </>
+  ),
+  'IconSearch',
+);
+
+export const IconZoomIn = glyph(
+  () => (
+    <>
+      <circle cx="9.2" cy="9.2" r="5.4" />
+      <path d="M13.2 13.2L17 17M9.2 6.9V11.5M6.9 9.2H11.5" />
+    </>
+  ),
+  'IconZoomIn',
+);
+
+export const IconZoomOut = glyph(
+  () => (
+    <>
+      <circle cx="9.2" cy="9.2" r="5.4" />
+      <path d="M13.2 13.2L17 17M6.9 9.2H11.5" />
+    </>
+  ),
+  'IconZoomOut',
+);
+
+export const IconUpload = glyph(
+  () => (
+    <>
+      <rect x="3.5" y="12.5" width="13" height="4.2" rx="1.8" fill="currentColor" fillOpacity={0.16} stroke="none" />
+      <path d="M10 13.2V3.8M6.5 7.2L10 3.7L13.5 7.2" />
+      <path d="M3.8 13.5V15C3.8 15.88 4.52 16.6 5.4 16.6H14.6C15.48 16.6 16.2 15.88 16.2 15V13.5" />
+    </>
+  ),
+  'IconUpload',
+);
+
+export const IconDownload = glyph(
+  () => (
+    <>
+      <path d="M10 3.6V12.8M6.5 9.5L10 13L13.5 9.5" />
+      <path d="M3.8 13.5V15C3.8 15.88 4.52 16.6 5.4 16.6H14.6C15.48 16.6 16.2 15.88 16.2 15V13.5" />
+    </>
+  ),
+  'IconDownload',
+);
+
+export const IconPaperclip = glyph(
+  () => (
+    <>
+      <rect x="5.6" y="2.8" width="10.2" height="11.6" rx="2.1" fill="currentColor" fillOpacity={0.18} stroke="none" />
+      <rect x="3.6" y="4.8" width="10.2" height="11.6" rx="2.1" />
+      <path d="M8.7 8.3V12.9M6.4 10.6H11" />
+    </>
+  ),
+  'IconPaperclip',
+);
+
+export const IconPlus = glyph(() => <path d="M10 4.2V15.8M4.2 10H15.8" />, 'IconPlus');
+export const IconClose = glyph(() => <path d="M14.8 5.2L5.2 14.8M5.2 5.2L14.8 14.8" />, 'IconClose');
+export const IconCheck = glyph(() => <path d="M16.2 5.5L8.1 14.2L3.8 10" />, 'IconCheck');
+export const IconChevronDown = glyph(() => <path d="M5.2 7.6L10 12.4L14.8 7.6" />, 'IconChevronDown');
+export const IconChevronLeft = glyph(() => <path d="M12.4 5.2L7.6 10L12.4 14.8" />, 'IconChevronLeft');
+export const IconChevronRight = glyph(() => <path d="M7.6 5.2L12.4 10L7.6 14.8" />, 'IconChevronRight');
+export const IconArrowUp = glyph(() => <path d="M10 15.6V4.4M5.2 9L10 4.2L14.8 9" strokeWidth={1.55} />, 'IconArrowUp');
+export const IconSend = glyph(() => <path d="M4.2 10H15.6M10.8 5.2L15.8 10L10.8 14.8" />, 'IconSend');
+
+export const IconStop = glyph(
+  () => <rect x="5.4" y="5.4" width="9.2" height="9.2" rx="2" fill="currentColor" stroke="none" />,
+  'IconStop',
+);
+
+export const IconPause = glyph(
+  () => (
+    <>
+      <rect x="5.6" y="4.2" width="2.8" height="11.6" rx="1" fill="currentColor" stroke="none" />
+      <rect x="11.6" y="4.2" width="2.8" height="11.6" rx="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  'IconPause',
+);
+
+export const IconList = glyph(
+  () => (
+    <>
+      <path d="M6.8 5.6H16.4M6.8 10H16.4M6.8 14.4H13.4" />
+      <circle cx="3.8" cy="5.6" r="1" fill="currentColor" stroke="none" />
+      <circle cx="3.8" cy="10" r="1" fill="currentColor" stroke="none" />
+      <circle cx="3.8" cy="14.4" r="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  'IconList',
+);
+
+export const IconGrid = glyph(
+  () => (
+    <>
+      <rect x="3.2" y="3.2" width="5.6" height="5.6" rx="1.4" fill="currentColor" fillOpacity={0.18} />
+      <rect x="3.2" y="3.2" width="5.6" height="5.6" rx="1.4" />
+      <rect x="11.2" y="3.2" width="5.6" height="5.6" rx="1.4" />
+      <rect x="3.2" y="11.2" width="5.6" height="5.6" rx="1.4" />
+      <rect x="11.2" y="11.2" width="5.6" height="5.6" rx="1.4" />
+    </>
+  ),
+  'IconGrid',
+);
+
+export const IconLink = glyph(
+  () => (
+    <>
+      <path d="M8.4 11.6L11.6 8.4" />
+      <path d="M11.2 13.6L14.4 10.4C15.73 9.07 15.73 6.93 14.4 5.6C13.07 4.27 10.93 4.27 9.6 5.6L6.4 8.8" />
+      <path d="M8.8 6.4L5.6 9.6C4.27 10.93 4.27 13.07 5.6 14.4C6.93 15.73 9.07 15.73 10.4 14.4L13.6 11.2" />
+    </>
+  ),
+  'IconLink',
+);
+
+export const IconHighlight = glyph(
+  () => (
+    <>
+      <path d="M7.6 9.4L3.2 13.8V16.6H10.4L12.8 14.2" />
+      <path d="M16.8 9.8L13 13.6L6.4 7L10.2 3.2L16.8 9.8Z" fill="currentColor" fillOpacity={0.18} />
+      <path d="M16.8 9.8L13 13.6L6.4 7L10.2 3.2L16.8 9.8Z" />
+    </>
+  ),
+  'IconHighlight',
+);
+
+export const IconUnderline = glyph(
+  () => (
+    <>
+      <path d="M5.5 3.8V9.2C5.5 11.69 7.51 13.7 10 13.7C12.49 13.7 14.5 11.69 14.5 9.2V3.8" />
+      <path d="M4 16.6H16" />
+    </>
+  ),
+  'IconUnderline',
+);
+
+export const IconNote = glyph(
+  () => (
+    <>
+      <rect x="3.2" y="3.2" width="13.6" height="12.2" rx="2.6" fill="currentColor" fillOpacity={0.14} />
+      <path d="M5.8 15.4L3.8 17.4V5.8C3.8 4.36 4.96 3.2 6.4 3.2H14.2C15.64 3.2 16.8 4.36 16.8 5.8V12.8C16.8 14.24 15.64 15.4 14.2 15.4H5.8Z" />
+    </>
+  ),
+  'IconNote',
+);
+
+export const IconCopy = glyph(
+  () => (
+    <>
+      <rect x="6.8" y="6.8" width="9.8" height="9.8" rx="2" fill="currentColor" fillOpacity={0.14} />
+      <rect x="6.8" y="6.8" width="9.8" height="9.8" rx="2" />
+      <path d="M4.6 12.8H4.2C3.54 12.8 3 12.26 3 11.6V4.6C3 3.94 3.54 3.4 4.2 3.4H11.2C11.86 3.4 12.4 3.94 12.4 4.6V5" />
+    </>
+  ),
+  'IconCopy',
+);
+
+export const IconRefresh = glyph(
+  () => (
+    <>
+      <path d="M16.5 10A6.5 6.5 0 0 1 5.1 14.3L3.5 12.8" />
+      <path d="M3.5 10A6.5 6.5 0 0 1 14.9 5.7L16.5 7.2" />
+      <path d="M16.6 3.8V7.3H13.1M3.4 16.2V12.7H6.9" />
+    </>
+  ),
+  'IconRefresh',
+);
+
+export const IconTrash = glyph(
+  () => (
+    <>
+      <path d="M3.5 5.4H16.5M7.4 5.4V3.8C7.4 3.36 7.76 3 8.2 3H11.8C12.24 3 12.6 3.36 12.6 3.8V5.4" />
+      <path d="M15 5.4L14.2 15.8C14.14 16.58 13.5 17.2 12.7 17.2H7.3C6.5 17.2 5.86 16.58 5.8 15.8L5 5.4" />
+    </>
+  ),
+  'IconTrash',
+);
+
+export const IconAlert = glyph(
+  () => (
+    <>
+      <path d="M10 7.6V11M10 13.8H10.01" />
+      <path d="M8.7 3.6L2.3 14.8C1.78 15.72 2.44 16.86 3.5 16.86H16.5C17.56 16.86 18.22 15.72 17.7 14.8L11.3 3.6C10.76 2.66 9.24 2.66 8.7 3.6Z" />
+    </>
+  ),
+  'IconAlert',
+);
+
+export const IconKey = glyph(
+  () => (
+    <>
+      <circle cx="6.8" cy="13.2" r="3.8" fill="currentColor" fillOpacity={0.16} />
+      <circle cx="6.8" cy="13.2" r="3.8" />
+      <path d="M9.5 10.5L16.4 3.6M13.6 6.4L15.8 8.6M15.6 4.4L17.4 6.2" />
+    </>
+  ),
+  'IconKey',
+);
+
+export const IconSun = glyph(
+  () => (
+    <>
+      <circle cx="10" cy="10" r="3.8" fill="currentColor" fillOpacity={0.2} />
+      <circle cx="10" cy="10" r="3.8" />
+      <path d="M10 2.2V3.8M10 16.2V17.8M4.48 4.48L5.62 5.62M14.38 14.38L15.52 15.52M2.2 10H3.8M16.2 10H17.8M4.48 15.52L5.62 14.38M14.38 5.62L15.52 4.48" />
+    </>
+  ),
+  'IconSun',
+);
+
+export const IconMoon = glyph(
+  () => (
+    <path
+      d="M16.4 11.2A6.6 6.6 0 1 1 8.8 3.6A5.2 5.2 0 0 0 16.4 11.2Z"
+      fill="currentColor"
+      fillOpacity={0.16}
+    />
+  ),
+  'IconMoon',
+);
+
+export const IconCpu = glyph(
+  () => (
+    <>
+      <rect x="5" y="5" width="10" height="10" rx="2" />
+      <rect x="7.6" y="7.6" width="4.8" height="4.8" rx="1" fill="currentColor" fillOpacity={0.22} stroke="none" />
+      <path d="M7.8 2.4V5M12.2 2.4V5M7.8 15V17.6M12.2 15V17.6M15 7.8H17.6M15 12.2H17.6M2.4 7.8H5M2.4 12.2H5" />
+    </>
+  ),
+  'IconCpu',
+);
+
+export const IconFilter = glyph(
+  () => <path d="M3.2 5.8H16.8M5.8 10H14.2M8.4 14.2H11.6" />,
+  'IconFilter',
+);
+
+export const IconMore = glyph(
+  () => (
+    <>
+      <circle cx="5.2" cy="10" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="10" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="14.8" cy="10" r="1.15" fill="currentColor" stroke="none" />
+    </>
+  ),
+  'IconMore',
+);
+
+export const IconImage = glyph(
+  () => (
+    <>
+      <rect x="3" y="3.4" width="14" height="13.2" rx="2.4" />
+      <circle cx="7.2" cy="7.6" r="1.4" fill="currentColor" fillOpacity={0.28} stroke="none" />
+      <path d="M16.8 13.2L12.6 9.4L5.2 16.4" />
+    </>
+  ),
+  'IconImage',
+);
+
+export const IconTable = glyph(
+  () => (
+    <>
+      <rect x="3" y="3.4" width="14" height="13.2" rx="2.4" />
+      <rect x="3.2" y="3.6" width="13.6" height="3.8" rx="1.8" fill="currentColor" fillOpacity={0.18} stroke="none" />
+      <path d="M3.2 7.6H16.8M3.2 12H16.8M8.2 3.6V16.4" />
+    </>
+  ),
+  'IconTable',
+);

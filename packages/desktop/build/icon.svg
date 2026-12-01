@@ -1,7 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="#f3f2ef"/>
-  <path d="M44 57 Q85 45 121 64 L121 206 Q86 188 44 196 Z" fill="#374c63"/>
-  <path d="M135 64 Q173 45 212 57 L212 196 Q172 188 135 206 Z" fill="#c96442"/>
-  <path d="M64 87 Q84 82 102 90 M64 111 Q84 106 102 114 M64 135 Q84 130 102 138" stroke="#fff" stroke-width="8" stroke-linecap="round" fill="none"/>
-  <path d="M154 90 Q174 82 193 87 M154 114 Q174 106 193 111 M154 138 Q174 130 193 135" stroke="#fff" stroke-width="8" stroke-linecap="round" fill="none"/>
+  <defs>
+    <linearGradient id="squircleBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F7F8FA"/>
+      <stop offset="100%" stop-color="#E4E7EE"/>
+    </linearGradient>
+    <linearGradient id="glassLeaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2128" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1E2128" stop-opacity="0.08"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#squircleBg)" stroke="#CFD4DF" stroke-width="2"/>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="2"/>
+  <!-- Left Solid Charcoal Folio Leaf -->
+  <path d="M52 68 C52 59.16 59.16 52 68 52 H123 V204 H68 C59.16 204 52 196.84 52 188 Z" fill="#1E2128"/>
+  <path d="M72 92 H104 M72 116 H104 M72 140 H94" stroke="#F4F5F7" stroke-width="7" stroke-linecap="round"/>
+  <!-- Right Refracted Optical-Crystal Folio Leaf -->
+  <path d="M133 52 H188 C196.84 52 204 59.16 204 68 V188 C204 196.84 196.84 204 188 204 H133 Z" fill="url(#glassLeaf)" stroke="#1E2128" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M150 92 H184 M150 116 H184 M150 140 H174" stroke="#1E2128" stroke-width="7" stroke-linecap="round" stroke-opacity="0.72"/>
 </svg>
