@@ -83,12 +83,12 @@ export function detectAgentAbstention(text: string): boolean {
   const clean = text.trim();
   if (!clean) return true;
   const patterns: RegExp[] = [
-    /文档(?:中)?(?:并)?未(?:说明|提及|包含|记载|给出|提供|找到)/,
-    /(?:原文|手册|论文|报告)(?:中)?(?:并)?未(?:说明|提及|包含|记载|出现|找到)/,
-    /未(?:在文档中)?找到(?:相关|该|对应|任何)/,
+    /文档(?:中)?(?:并)?未(?:说明|提及|包含|记载|给出|提供|找到|列出)/,
+    /(?:原文|手册|论文|报告|附带的?\s*PDF)(?:中)?(?:并)?(?:未|没有)(?:说明|提及|包含|记载|出现|找到|给出|提供|列出)/,
+    /(?:并)?(?:未|没有)(?:在文档中)?找到/,
     /(?:无法|不能)(?:从文档中)?(?:确定|回答|核实|找到)/,
-    /不存在(?:该|此)?(?:寄存器|章节|指标|数据|参数|表格|图)/,
-    /\b(?:not\s+(?:mentioned|stated|specified|found|included|provided|contained|disclosed)|does\s+not\s+(?:contain|mention|specify|include|provide|state)|cannot\s+be\s+determined|no\s+(?:information|evidence|data|mention|record)\s+(?:in\s+the\s+document|found|provided)|unanswerable)\b/i,
+    /不存在(?:该|此)?(?:寄存器|章节|指标|数据|参数|表格|图|表\s*\d+)/,
+    /\b(?:not\s+(?:mentioned|stated|specified|found|included|provided|contained|disclosed|listed|reported)|does\s+not\s+(?:contain|mention|specify|include|provide|state|list|report)|(?:contains|gives|has|lists|provides|reports)\s+no\b|cannot\s+be\s+determined|no\s+(?:information|evidence|data|mention|record|table|figure)\b|unanswerable)\b/i,
   ];
   return patterns.some((re) => re.test(clean));
 }
@@ -346,8 +346,8 @@ Reply ONLY with a single JSON object: {"score": 1 | 0.5 | 0, "verdict": "correct
   const res = await judgeDriver.call({
     system,
     user,
-    reasoningEffort: 'off',
-    maxOutputTokens: 256,
+    reasoningEffort: 'low',
+    maxOutputTokens: 512,
     timeoutMs: 60_000,
     signal: effectiveSignal,
     onText: (delta) => {

@@ -31,7 +31,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { PROTOCOL_VERSION, type CommandResult, type ModelReasoningEffort } from '../../packages/core/src';
+import { PROTOCOL_VERSION, type CommandResult, type ModelReasoningEffort, type ModelServiceTier } from '../../packages/core/src';
 import {
   AgentStore,
   DocumentAgent,
@@ -515,15 +515,14 @@ async function evaluateSingleAgenticQuestion(
       }
     }
 
-    const answerGrade =
-      opts.judgeDriver && !unanswerable
-        ? await gradeAnswerWithJudge(opts.judgeDriver, {
-            question: q.question,
-            goldAnswer: q.goldAnswer ?? '',
-            predictedAnswer: reply.content,
-            unanswerable,
-          })
-        : gradeDeterministicAnswer(q.goldAnswer, reply.content, unanswerable);
+    const answerGrade = opts.judgeDriver
+      ? await gradeAnswerWithJudge(opts.judgeDriver, {
+          question: q.question,
+          goldAnswer: q.goldAnswer ?? '',
+          predictedAnswer: reply.content,
+          unanswerable,
+        })
+      : gradeDeterministicAnswer(q.goldAnswer, reply.content, unanswerable);
 
     const traceSummary = [
       `turns=${reply.contextStats?.turns ?? 1}`,
@@ -653,11 +652,16 @@ export function resolveEvalModelProfile(args: Record<string, string>): ModelProf
     'openai-compatible': 'gpt-4o-mini',
   };
 
+  const rawTier = (args['service-tier'] ?? (args.fast === '1' ? 'priority' : process.env.BABEL_EVAL_SERVICE_TIER) ?? '').trim().toLowerCase();
+  const serviceTier: ModelServiceTier | undefined =
+    rawTier === 'priority' || rawTier === 'flex' || rawTier === 'default' ? rawTier : undefined;
+
   return {
     provider,
     model: model || defaultModelByProvider[provider],
     baseUrl,
     apiKey,
+    ...(serviceTier ? { serviceTier } : {}),
   };
 }
 

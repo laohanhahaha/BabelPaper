@@ -61,7 +61,7 @@ export function computeAdaptiveBudgets(contextWindowTokens = 128_000): AdaptiveC
     contextWindowTokens: safeWindow,
     historyBudgetTokens: Math.min(24_000, Math.max(8_000, Math.floor(safeWindow * 0.14))),
     loopSoftWatermarkTokens: Math.min(64_000, Math.max(24_000, Math.floor(safeWindow * 0.45))),
-    maxInlineToolChars: safeWindow >= 200_000 ? 4_000 : 3_200,
+    maxInlineToolChars: safeWindow >= 200_000 ? 9_000 : 7_500,
   };
 }
 

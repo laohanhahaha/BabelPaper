@@ -1214,6 +1214,7 @@ export class DocumentAgent {
       let totalPrunedToolOutputs = 0;
       let totalOffloadedObservations = 0;
       let executedTurns = 0;
+      let completedWithFinalAnswer = false;
       let latestContextStats: AgentContextStats | undefined;
       const effort = request.reasoningEffort ?? 'medium';
       const maxTurns = Math.max(1, Math.min(24, request.maxTurns ?? MAX_AGENT_TURNS));
@@ -1289,6 +1290,7 @@ export class DocumentAgent {
 
         if (toolCalls.length === 0) {
           finalText += turnText;
+          completedWithFinalAnswer = true;
           break;
         }
 
@@ -1375,9 +1377,48 @@ export class DocumentAgent {
         }
       }
 
+      // Mandatory Final Synthesis Turn: if the tool budget was exhausted right after
+      // executing tools (no text-only final turn yet), run one tool-free synthesis call
+      // so the user receives a grounded answer instead of a bare "已完成操作。".
+      if (!completedWithFinalAnswer && !controller.signal.aborted && toolTraces.length > 0) {
+        messages.push({
+          role: 'user',
+          timestamp: Date.now(),
+          content:
+            '工具调用轮次已达上限，无法继续调用工具。请立即基于以上工具返回的全部已核验原文、图表和证据，给出完整、准确的最终回答，并严格标注 [p.页码] 引用。',
+        });
+        let synthText = '';
+        const synthRes = await driver.call({
+          system: pinnedSystem,
+          user: '',
+          messages,
+          tools: [],
+          webSearch: false,
+          reasoningEffort: effort,
+          maxOutputTokens: 16_384,
+          timeoutMs: 120_000,
+          signal: controller.signal,
+          onText: (delta) => {
+            synthText += delta;
+            emit({ type: 'text_delta', runId, delta });
+          },
+        });
+        if (synthRes.stopReason !== 'error' && synthRes.stopReason !== 'aborted' && synthText.trim()) {
+          executedTurns += 1;
+          totalInputTokens += synthRes.inputTokens ?? 0;
+          totalOutputTokens += synthRes.outputTokens ?? 0;
+          totalCacheReadTokens += synthRes.cacheReadTokens ?? 0;
+          finalText = finalText.trim() ? `${finalText.trim()}\n\n${synthText.trim()}` : synthText.trim();
+        }
+      }
+
       if (latestContextStats) {
         latestContextStats = {
           ...latestContextStats,
+          cacheReadTokens: totalCacheReadTokens,
+          totalInputTokens,
+          totalOutputTokens,
+          turns: executedTurns,
           offloadedObservations: totalOffloadedObservations,
           prunedToolOutputs: totalPrunedToolOutputs,
         };
