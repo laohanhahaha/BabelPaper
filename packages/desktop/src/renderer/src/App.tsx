@@ -13,6 +13,7 @@ import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { RightPanel } from './components/RightPanel';
 import { SplitView } from './components/SplitView';
+import { ReadingView } from './components/ReadingView';
 import { AgentPane } from './components/AgentPane';
 import { ArtifactModal } from './components/ArtifactModal';
 import { SearchDialog } from './components/SearchDialog';
@@ -138,6 +139,9 @@ function useShortcuts(): void {
       } else if (mod && e.key.toLowerCase() === 'l') {
         e.preventDefault();
         ui.set({ syncScroll: !ui.syncScroll });
+      } else if (mod && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        ui.set({ layoutMode: ui.layoutMode === 'reading' ? 'faithful' : 'reading' });
       } else if (mod && ['1', '2', '3'].includes(e.key)) {
         e.preventDefault();
         ui.set({ viewMode: (['split', 'target', 'source'] as const)[Number(e.key) - 1] });
@@ -283,6 +287,15 @@ function MorphingAgent() {
   );
 }
 
+function ReaderSurface() {
+  const layoutMode = useUiStore((s) => s.layoutMode);
+  const viewMode = useUiStore((s) => s.viewMode);
+  if (layoutMode === 'reading' && viewMode !== 'source') {
+    return <ReadingView />;
+  }
+  return <SplitView />;
+}
+
 function CenterStage() {
   const workspaceMode = useUiStore((s) => s.workspaceMode);
   const splitRatio = useUiStore((s) => s.splitRatio);
@@ -319,7 +332,7 @@ function CenterStage() {
   if (workspaceMode === 'reader') {
     return (
       <section className="viewer">
-        <SplitView />
+        <ReaderSurface />
       </section>
     );
   }
@@ -339,7 +352,7 @@ function CenterStage() {
       style={{ gridTemplateColumns: `minmax(0, ${Math.round(splitRatio * 100)}%) 1px minmax(0, 1fr)` }}
     >
       <section className="viewer">
-        <SplitView />
+        <ReaderSurface />
       </section>
       <div
         className="split-handle"

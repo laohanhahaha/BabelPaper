@@ -39,6 +39,14 @@ const KIND_NOTES: Partial<Record<BlockKind, string>> = {
   footnote: 'This is a footnote.',
 };
 
+export interface CrossPagePromptInfo {
+  role: 'lead' | 'continuation';
+  /** Complete stitched English paragraph across the column/page break. */
+  stitchedSource: string;
+  /** Already-committed Chinese translation of the leading half (when `role === 'continuation'`). */
+  precedingTranslation?: string;
+}
+
 export interface PromptContext {
   title: string;
   section?: string;
@@ -46,6 +54,8 @@ export interface PromptContext {
   preceding?: string;
   /** Source immediately after the block, for interpretation only. */
   following?: string;
+  /** Stitched cross-page / cross-column sentence context for seamless human-manual flow. */
+  crossPage?: CrossPagePromptInfo;
   kind: BlockKind;
   /** The whole block, when only some of its sentences are requested. */
   paragraph?: string;
@@ -58,6 +68,20 @@ export function buildUserPrompt(context: PromptContext, sentences: readonly Plan
   if (context.section) lines.push(`Current section: ${JSON.stringify(context.section)}`);
   if (context.preceding) lines.push(`Preceding source context (do not translate): ${JSON.stringify(context.preceding)}`);
   if (context.following) lines.push(`Following source context (do not translate): ${JSON.stringify(context.following)}`);
+  if (context.crossPage) {
+    lines.push(
+      `Stitched cross-page/column full paragraph (read as one complete paragraph so the two halves concatenate into a single natural Chinese sentence without awkward split or repeated clauses): ${JSON.stringify(context.crossPage.stitchedSource)}`,
+    );
+    if (context.crossPage.role === 'lead') {
+      lines.push(
+        'Note: The final sentence of this block continues onto the next page/column. End it cleanly at a natural Chinese clause boundary (e.g. with "，" or unfinished predicate) without inventing the second half.',
+      );
+    } else if (context.crossPage.precedingTranslation) {
+      lines.push(
+        `Preceding half already translated into Chinese (continue seamlessly from this exact text without repeating any already-translated words): ${JSON.stringify(context.crossPage.precedingTranslation)}`,
+      );
+    }
+  }
   const note = KIND_NOTES[context.kind];
   if (note) lines.push(note);
   if (context.paragraph) lines.push(`Full paragraph, for context: ${JSON.stringify(context.paragraph)}`);

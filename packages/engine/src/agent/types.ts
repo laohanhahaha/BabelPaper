@@ -223,6 +223,12 @@ export interface AgentContextStats {
   compactedMessages: number;
   prunedToolOutputs: number;
   pinnedPrefixTokens: number;
+  /** Cumulative billed/reported input tokens across all LLM turns in this run. */
+  totalInputTokens?: number;
+  /** Cumulative billed/reported output tokens across all LLM turns in this run. */
+  totalOutputTokens?: number;
+  /** Number of LLM turns executed in this run. */
+  turns?: number;
 }
 
 export type AgentUiAction =
@@ -323,6 +329,10 @@ export interface AgentRunRequest {
   webSearch?: boolean;
   /** Optional Skill ID explicitly activated by the user (Progressive Disclosure Tier 1). */
   skillId?: string;
+  /** Optional cap on multi-step tool loop turns (defaults to 12). */
+  maxTurns?: number;
+  /** Disable `inspect_page_image` when running with a text-only LLM endpoint (e.g. `deepseek-chat`). */
+  disableVision?: boolean;
 }
 
 export type AgentEvent =

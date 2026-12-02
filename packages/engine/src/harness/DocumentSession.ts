@@ -10,6 +10,10 @@
 
 import {
   isTranslatable,
+  compareBlocksInDocumentOrder,
+  findCrossPageParagraphPair,
+  isMidSentenceContinuation,
+  joinStitchedSourceText,
   normalizeModelExecutionLimits,
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   reasoningForTask,
@@ -45,7 +49,7 @@ import { SearchIndex, type SearchHit, type SearchOptions, type SymbolHit } from 
 import { ModelUnavailableError, type ModelCall, type ModelDriver, type ModelError } from '../providers/ModelDriver';
 import { SegmentStreamDecoder } from '../translation/decoder';
 import { chunkSentences, planBlock, type PlannedSentence, type TranslationPlan } from '../translation/plan';
-import { buildUserPrompt, PROMPT_VERSION, SYSTEM_PROMPT } from '../translation/prompt';
+import { buildUserPrompt, PROMPT_VERSION, SYSTEM_PROMPT, type CrossPagePromptInfo } from '../translation/prompt';
 import { checkSentence } from '../translation/validate';
 import type { ProjectStore, RevisionRow } from '../store/ProjectStore';
 import { InvalidCommandError, validateAnnotation, validateGlossary, validSpan } from '../store/validation';
@@ -601,13 +605,23 @@ export class DocumentSession {
       translations.push({ nodeId: b.id, revisionId, text: segmentsText(this.store.getSegments(revisionId)) });
     }
     return makeTargetInput({ docId: this.docId, pageIndex, mode, width: page.width, height: page.height, blocks, translations,
-      plannerKey: hashOf([this.deps.settings().layoutModelKey, this.visualReady() ? `visual-review-v${REVIEW_PROMPT_VERSION}` : 'metrics',
+      plannerKey: hashOf([this.deps.settings().layoutModelKey, this.visualReady(pageIndex) ? `visual-review-v${REVIEW_PROMPT_VERSION}` : 'metrics',
         this.store.getAnnotations().filter((a) => blocks.some((b) => b.id === a.nodeId)), this.store.getGlossary()]) });
   }
 
-  private visualReady(): boolean {
-    return !!this.deps.settings().visualReviewEnabled && !!this.deps.renderEvidence && !!this.store.getProject()?.analyzed
-      && !this.queue.size && !this.inflight.size && !this.orphans.size
+  private visualReady(targetPageIndex?: number): boolean {
+    if (!this.deps.settings().visualReviewEnabled || !this.deps.renderEvidence) return false;
+    if (this.queue.size || this.inflight.size || this.orphans.size) return false;
+    const pages = this.store.getPages();
+    if (pages.length > LAZY_ANALYSIS_THRESHOLD && targetPageIndex !== undefined) {
+      const page = pages[targetPageIndex];
+      if (!page?.analyzed) return false;
+      const pageTranslatables = [...this.blocks.values()].filter(
+        (b) => b.pageIndex === targetPageIndex && isTranslatable(b.kind),
+      );
+      return pageTranslatables.length > 0 && pageTranslatables.every((b) => !!this.activeRevisions.get(b.id));
+    }
+    return !!this.store.getProject()?.analyzed
       && [...this.blocks.values()].filter((b) => isTranslatable(b.kind)).every((b) => !!this.activeRevisions.get(b.id));
   }
 
@@ -636,7 +650,26 @@ export class DocumentSession {
    * without a renderer. Revision hashes avoid repeating completed model work.
    */
   private enqueueCompletedDocumentLayouts(): void {
-    if (!this.deps.settings().layoutEnabled || this.queue.size || this.inflight.size || this.orphans.size || !this.store.getProject()?.analyzed) return;
+    if (!this.deps.settings().layoutEnabled || this.queue.size || this.inflight.size || this.orphans.size) return;
+    const allPages = this.store.getPages();
+    if (allPages.length > LAZY_ANALYSIS_THRESHOLD) {
+      // Page-autonomous AI layout for long on-demand manuals (>40p): schedule any analyzed page
+      // whose translatable blocks are 100% committed without waiting for the other 1,499 pages.
+      for (const page of allPages) {
+        if (!page.analyzed) continue;
+        const pageBlocks = [...this.blocks.values()].filter(
+          (b) => b.pageIndex === page.index && isTranslatable(b.kind),
+        );
+        if (!pageBlocks.length) continue;
+        if (pageBlocks.some((b) => !this.activeRevisions.get(b.id) || this.states.get(b.id) === 'failed')) continue;
+        for (const mode of ['faithful', 'reading'] as const) {
+          const input = this.targetInput(page.index, mode);
+          if (input) this.enqueueLayout(input);
+        }
+      }
+      return;
+    }
+    if (!this.store.getProject()?.analyzed) return;
     const blocks = [...this.blocks.values()].filter((b) => isTranslatable(b.kind));
     if (!blocks.length || blocks.some((b) => !this.activeRevisions.get(b.id) || this.states.get(b.id) === 'failed')) return;
     const revision = this.reviewFence();
@@ -657,7 +690,7 @@ export class DocumentSession {
     if (!this.deps.gate.tryAcquire()) return;
     const [key, input] = this.pendingLayouts.entries().next().value!;
     const inputs = [input];
-    if (this.visualReady()) {
+    if (this.visualReady(input.pageIndex)) {
       const limits = normalizeModelExecutionLimits(this.deps.settings().executionLimits);
       // Reserve initial source/two-view images plus two candidate views per page.
       // Actual image bytes are still accounted by the review recipe before each image is sent.
@@ -683,7 +716,7 @@ export class DocumentSession {
     const run = { controller, done: Promise.resolve() };
     this.layoutRun = run;
     this.layoutActivity = { pageIndex: input.pageIndex, mode: input.mode, pageIndices: [...new Set(inputs.map(entry => entry.pageIndex))],
-      modes: [...new Set(inputs.map(entry => entry.mode))], since: Date.now(), visual: this.visualReady() };
+      modes: [...new Set(inputs.map(entry => entry.mode))], since: Date.now(), visual: this.visualReady(input.pageIndex) };
     run.done = this.planTarget(input, controller.signal, inputs).finally(() => {
       if (this.layoutRun === run) this.layoutRun = null;
       this.layoutActivity = null;
@@ -697,7 +730,7 @@ export class DocumentSession {
       priority: 'background', origin: 'viewport', generation: 0 });
     try {
       if (signal.aborted) throw new Error('排版请求已取消');
-      if (this.visualReady()) {
+      if (this.visualReady(input.pageIndex)) {
         await this.reviewTarget(jobId, inputs, signal);
         return;
       }
@@ -984,7 +1017,7 @@ export class DocumentSession {
     if (project && project.outline.length > 0) return project.outline;
     const headings = [...this.blocks.values()]
       .filter((b) => b.kind === 'heading')
-      .sort((a, b) => a.order - b.order)
+      .sort(compareBlocksInDocumentOrder)
       .map((b) => ({ nodeId: b.id, title: b.sourceText, level: b.level ?? 1, pageIndex: b.pageIndex }));
     if (headings.length > 0) return headings;
     return this.getNativeOutline().map((entry, idx) => ({
@@ -993,6 +1026,38 @@ export class DocumentSession {
       level: entry.level,
       pageIndex: entry.pageIndex,
     }));
+  }
+
+  /**
+   * Builds a structural TOC from FTS5 inferred page-top headings when a PDF ships
+   * without native `/Outlines` bookmarks (e.g. many SEC 10-K/10-Q filings or arXiv PDFs).
+   */
+  async getInferredOutlineEntries(maxEntries = 180): Promise<OutlineEntry[]> {
+    const totalPages = this.store.getPages().length;
+    await this.ensureSearchIndexed(0, totalPages - 1, 8000);
+    const pageHeadings = this.searchIndex.getPageHeadings();
+    const out: OutlineEntry[] = [];
+    const seenTitle = new Set<string>();
+    const structuralPattern =
+      /\b(?:item\s+\d+|note\s+\d+|chapter\s+\d+|section\s+\d+|appendix\s+[a-z]|consolidated\s+statements?|balance\s+sheets?|statements?\s+of\s+(?:income|operations|cash\s+flows?|financial\s+position|equity|earnings)|results\s+of\s+operations|management['’]s\s+discussion|risk\s+factors|abstract|introduction|related\s+work|method|experiments?|ablation|conclusion|references)\b|^\d+(?:\.\d+){0,2}\s+[A-Z]/i;
+
+    for (const h of pageHeadings) {
+      const clean = h.heading.trim();
+      if (clean.length < 4) continue;
+      if (!structuralPattern.test(clean) && pageHeadings.length > 35) continue;
+      const dedupKey = clean.toLowerCase().slice(0, 72);
+      if (seenTitle.has(dedupKey)) continue;
+      seenTitle.add(dedupKey);
+      const isSub = /\bnote\s+\d+\b|^\d+\.\d+/i.test(clean);
+      out.push({
+        nodeId: `inferred-p${h.pageIndex}`,
+        title: clean.slice(0, 140),
+        level: isSub ? 2 : 1,
+        pageIndex: h.pageIndex,
+      });
+      if (out.length >= maxEntries) break;
+    }
+    return out;
   }
 
   getBlock(nodeId: NodeId): Block | undefined {
@@ -1270,8 +1335,32 @@ export class DocumentSession {
     this.paused = null;
     let queued = 0;
     let alreadyTranslated = 0;
+    const minPage = valid[0]!;
+    const maxPage = valid[valid.length - 1]!;
+
+    // ±1 Page Halo Boundary Lookahead (~15ms local pdf.js AST, zero extra LLM calls unless
+    // a sentence genuinely splits mid-clause across the requested page boundary!).
+    if (minPage > 0) await this.ensurePageAnalyzed(minPage - 1);
     for (const pageIndex of valid) {
-      const blocks = await this.ensurePageAnalyzed(pageIndex);
+      await this.ensurePageAnalyzed(pageIndex);
+    }
+    if (maxPage + 1 < totalPages) await this.ensurePageAnalyzed(maxPage + 1);
+
+    // If the first requested page starts mid-sentence from `minPage - 1`, translate the
+    // leading half first so the stitched paragraph is complete and grammatically natural.
+    if (minPage > 0 && !valid.includes(minPage - 1)) {
+      const prevLink = findCrossPageParagraphPair(
+        this.getPageBlocks(minPage - 1) ?? undefined,
+        this.getPageBlocks(minPage) ?? undefined,
+      );
+      if (prevLink && !this.activeRevisions.get(prevLink.lead.id)) {
+        this.enqueue(prevLink.lead.id, priority, 'explicit');
+        queued++;
+      }
+    }
+
+    for (const pageIndex of valid) {
+      const blocks = this.getPageBlocks(pageIndex) ?? [];
       for (const block of blocks) {
         if (!isTranslatable(block.kind)) continue;
         if (this.activeRevisions.get(block.id)) {
@@ -1279,6 +1368,19 @@ export class DocumentSession {
           continue;
         }
         this.enqueue(block.id, priority, 'explicit');
+        queued++;
+      }
+    }
+
+    // If the last requested page ends mid-sentence onto `maxPage + 1`, include the
+    // continuation half so Manual View renders the entire stitched paragraph seamlessly.
+    if (maxPage + 1 < totalPages && !valid.includes(maxPage + 1)) {
+      const nextLink = findCrossPageParagraphPair(
+        this.getPageBlocks(maxPage) ?? undefined,
+        this.getPageBlocks(maxPage + 1) ?? undefined,
+      );
+      if (nextLink && !this.activeRevisions.get(nextLink.continuation.id)) {
+        this.enqueue(nextLink.continuation.id, priority, 'explicit');
         queued++;
       }
     }
@@ -1328,16 +1430,26 @@ export class DocumentSession {
 
   private pumpWork(): void {
     if (this.closed || this.paused || this.userPaused) return;
+    const deferred: QueuedJob[] = [];
     while (this.queue.size > 0 && this.deps.gate.available > 0) {
       const job = this.queue.take();
-      if (!job) return;
+      if (!job) break;
       if (job.generation !== (this.generations.get(job.nodeId) ?? 0)) {
         this.finishQueuedJob(job, 'cancelled');
         continue;
       }
+      // Sequence cross-page / cross-column stitched continuations AFTER their inflight
+      // leading half finishes, so the continuation prompt receives the exact committed
+      // Chinese prefix (`precedingTranslation`) and completes the sentence seamlessly.
+      const block = this.blocks.get(job.nodeId);
+      const stitchedLead = block ? this.findStitchedNeighbors(block).lead : undefined;
+      if (stitchedLead && this.inflight.has(stitchedLead.id)) {
+        deferred.push(job);
+        continue;
+      }
       if (!this.deps.gate.tryAcquire()) {
         this.queue.add(job);
-        return;
+        break;
       }
       const controller = new AbortController();
       const run: Inflight = { job, controller, done: Promise.resolve(), activity: { nodeId: job.nodeId, phase: 'waiting', since: Date.now() } };
@@ -1349,6 +1461,7 @@ export class DocumentSession {
         this.deps.gate.release();
       });
     }
+    for (const d of deferred) this.queue.add(d);
     this.enqueueCompletedDocumentLayouts();
     this.pumpLayouts();
   }
@@ -1642,17 +1755,88 @@ export class DocumentSession {
     return committedHere > 0 ? { kind: 'progress' } : { kind: 'retry', problems: found.slice(0, 6), truncated };
   }
 
+  private findStitchedNeighbors(block: Block): { lead?: Block; continuation?: Block } {
+    if (block.kind !== 'paragraph') return {};
+    const skipKinds = new Set(['header', 'footer', 'footnote', 'reference', 'figure', 'table', 'caption', 'equation']);
+    const nearby = [...this.blocks.values()]
+      .filter((b) => Math.abs(b.pageIndex - block.pageIndex) <= 1 && !skipKinds.has(b.kind))
+      .sort(compareBlocksInDocumentOrder);
+    const idx = nearby.findIndex((b) => b.id === block.id);
+    if (idx < 0) return {};
+
+    let lead: Block | undefined;
+    if (idx > 0) {
+      const prev = nearby[idx - 1]!;
+      if (prev.kind === 'paragraph' && block.pageIndex - prev.pageIndex <= 1) {
+        const samePageDifferentCol =
+          prev.pageIndex === block.pageIndex && Math.abs(block.bbox[0] - prev.bbox[0]) > 40 && block.bbox[1] < prev.bbox[3];
+        if ((prev.pageIndex < block.pageIndex || samePageDifferentCol) && isMidSentenceContinuation(prev.sourceText, block.sourceText)) {
+          lead = prev;
+        }
+      }
+    }
+
+    let continuation: Block | undefined;
+    if (idx + 1 < nearby.length) {
+      const next = nearby[idx + 1]!;
+      if (next.kind === 'paragraph' && next.pageIndex - block.pageIndex <= 1) {
+        const samePageDifferentCol =
+          next.pageIndex === block.pageIndex && Math.abs(next.bbox[0] - block.bbox[0]) > 40 && next.bbox[1] < block.bbox[3];
+        if ((next.pageIndex > block.pageIndex || samePageDifferentCol) && isMidSentenceContinuation(block.sourceText, next.sourceText)) {
+          continuation = next;
+        }
+      }
+    }
+    return { lead, continuation };
+  }
+
   private promptContext(block: Block, chunk: PlannedSentence[], plan: TranslationPlan, problems: string[]) {
-    const ordered = [...this.blocks.values()].sort((a, b) => a.order - b.order);
-    const section = ordered.filter((b) => b.kind === 'heading' && b.order < block.order).pop()?.sourceText;
-    const previous = ordered.filter((b) => b.order < block.order && isTranslatable(b.kind) && b.kind !== 'heading').pop();
-    const following = ordered.find((b) => b.order > block.order && isTranslatable(b.kind) && b.kind !== 'heading');
+    // Sort by true `(pageIndex, order)` rather than raw `order` so out-of-order lazy
+    // jump-to-page analysis never mistakes Page 6 for Page 842's neighbor!
+    const ordered = [...this.blocks.values()].sort(compareBlocksInDocumentOrder);
+    const pos = ordered.findIndex((b) => b.id === block.id);
+    const before = pos > 0 ? ordered.slice(0, pos) : [];
+    const after = pos >= 0 ? ordered.slice(pos + 1) : [];
+
+    const section =
+      [...before].reverse().find((b) => b.kind === 'heading' && block.pageIndex - b.pageIndex <= 25)?.sourceText ??
+      [...this.getOutlineEntries()]
+        .filter((o) => o.pageIndex <= block.pageIndex)
+        .pop()?.title;
+
+    const previous = [...before]
+      .reverse()
+      .find((b) => block.pageIndex - b.pageIndex <= 1 && isTranslatable(b.kind) && b.kind !== 'heading');
+    const following = after.find(
+      (b) => b.pageIndex - block.pageIndex <= 1 && isTranslatable(b.kind) && b.kind !== 'heading',
+    );
+
+    const { lead: stitchedLead, continuation: stitchedCont } = this.findStitchedNeighbors(block);
+    let crossPage: CrossPagePromptInfo | undefined;
+    if (stitchedLead) {
+      const full = stitchedCont
+        ? joinStitchedSourceText(joinStitchedSourceText(stitchedLead.sourceText, block.sourceText), stitchedCont.sourceText)
+        : joinStitchedSourceText(stitchedLead.sourceText, block.sourceText);
+      const prevZh = this.getTranslationText(stitchedLead.id) ?? undefined;
+      crossPage = {
+        role: 'continuation',
+        stitchedSource: full.slice(0, 3200),
+        ...(prevZh ? { precedingTranslation: prevZh.slice(-600) } : {}),
+      };
+    } else if (stitchedCont) {
+      crossPage = {
+        role: 'lead',
+        stitchedSource: joinStitchedSourceText(block.sourceText, stitchedCont.sourceText).slice(0, 3200),
+      };
+    }
+
     const partial = chunk.length < plan.sentences.length;
     return {
       title: this.info.title,
       section,
       preceding: previous?.sourceText.slice(-400),
       following: following?.sourceText.slice(0, 400),
+      ...(crossPage ? { crossPage } : {}),
       kind: block.kind,
       paragraph: partial ? block.sourceText.slice(0, 4000) : undefined,
       problems,

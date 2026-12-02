@@ -10,6 +10,7 @@
     "test": "pnpm -r test",
     "benchmark": "node scripts/benchmark.mjs",
     "eval:rag": "node benchmarks/rag-eval/run.mjs",
+    "eval:rag:agentic": "node benchmarks/rag-eval/run.mjs --mode both",
     "experience": "node scripts/experience-preview.mjs",
     "quality": "node scripts/quality.mjs",
     "corpus:audit": "node scripts/corpus-audit.mjs",

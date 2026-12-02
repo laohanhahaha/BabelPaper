@@ -182,26 +182,49 @@ export function TitleBar() {
       {/* Center Segmented Glider */}
       <div className="tb-center-slot">
         {doc && (
-          <div className="tb-seg-track" role="tablist" aria-label="视图模式">
-            <div className="sliding-seg">
-              <span
-                className="sliding-glider"
-                style={{ transform: `translateX(${activeTabIdx * 52}px)` }}
-                aria-hidden="true"
-              />
-              {(['对开', '译文', '原文', '对话'] as const).map((label, idx) => (
-                <button
-                  key={label}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTabIdx === idx}
-                  className={`sliding-seg-btn${activeTabIdx === idx ? ' on' : ''}`}
-                  onClick={() => selectStageTab(idx as 0 | 1 | 2 | 3)}
-                >
-                  {label}
-                </button>
-              ))}
+          <div className="tb-center-controls">
+            <div className="tb-seg-track" role="tablist" aria-label="视图模式">
+              <div className="sliding-seg">
+                <span
+                  className="sliding-glider"
+                  style={{ transform: `translateX(${activeTabIdx * 52}px)` }}
+                  aria-hidden="true"
+                />
+                {(['对开', '译文', '原文', '对话'] as const).map((label, idx) => (
+                  <button
+                    key={label}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTabIdx === idx}
+                    className={`sliding-seg-btn${activeTabIdx === idx ? ' on' : ''}`}
+                    onClick={() => selectStageTab(idx as 0 | 1 | 2 | 3)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
+
+            {showReader && ui.viewMode !== 'source' && (
+              <div className="tb-layout-pill" role="group" aria-label="排版模式">
+                <button
+                  type="button"
+                  className={`tb-layout-opt${ui.layoutMode === 'reading' ? ' on' : ''}`}
+                  title="中文手册流式精排：自动合并跨页断段与续表，重排为原生中文书册版式 (Ctrl+M)"
+                  onClick={() => ui.set({ layoutMode: 'reading' })}
+                >
+                  手册
+                </button>
+                <button
+                  type="button"
+                  className={`tb-layout-opt${ui.layoutMode === 'faithful' ? ' on' : ''}`}
+                  title="原版 1:1 框线对照：严格保留英文原 PDF 坐标框位置 (Ctrl+M)"
+                  onClick={() => ui.set({ layoutMode: 'faithful' })}
+                >
+                  原版
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

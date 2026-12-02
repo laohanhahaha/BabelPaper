@@ -105,13 +105,13 @@ const AGENT_TOOLS: Tool[] = [
   ),
   toolDef(
     'search_document',
-    'Precision full-book FTS5 + BM25 search across the entire PDF (including 1000–5000 page chip manuals). Preserves technical identifiers (`SPI_CR1`, `0x40013000`, `28.5.1`) and supports prefix wildcards (`SPI_*`) and chapter page-range scoping. Returns 1-based page numbers, section headings, and highlighted snippets.',
+    'Precision full-book Hybrid RRF search (Dense Vector + Heading-Weighted FTS5 BM25 + Technical Symbol Index + L0 Outline/Heading) across the entire PDF (including 1000–5000 page manuals and SEC financial filings). Preserves technical identifiers (`SPI_CR1`, `0x40013000`, `28.5.1`), supports prefix wildcards (`SPI_*`), and chapter page-range scoping. Returns 1-based page numbers, section headings, and highlighted snippets.',
     {
-      query: { type: 'string', description: 'Keyword, register name, hex address, phrase, or prefix wildcard (e.g. "SPI_*").' },
+      query: { type: 'string', description: 'Keyword, canonical statement/section name, line item, register name, hex address, phrase, or prefix wildcard (e.g. "SPI_*", "Property, plant and equipment").' },
       mode: {
         type: 'string',
         enum: ['auto', 'exact', 'symbol'],
-        description: 'Search mode: "auto" (heading-weighted BM25), "exact" (verbatim phrase), or "symbol" (exact register/hex/anchor index). Default "auto".',
+        description: 'Search mode: "auto" (4-channel Hybrid RRF), "exact" (verbatim phrase), or "symbol" (exact register/hex/anchor index). Default "auto".',
       },
       startPage: { type: 'integer', minimum: 1, description: 'Optional 1-based start page to scope search to a single chapter/peripheral.' },
       endPage: { type: 'integer', minimum: 1, description: 'Optional 1-based end page (inclusive) to scope search.' },
@@ -536,13 +536,14 @@ const ONLINE_SEARCH_GUIDANCE = `
 const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻译 Agent（面向学术论文与 1000–5000 页超长芯片/工程技术手册）。你的使用者是严谨的工程师与研究者，任何编造的寄存器地址、位域偏移、引脚编号、电气极限或实验数据都会导致严重后果。
 
 强制执行四步抗幻觉检索闭环：
-1. **先定位，绝不凭记忆作答**：
-   - 面对长文档，先用 \`get_document_overview\` 查目录章节范围；查找寄存器/宏/十六进制地址/图表编号优先用 \`lookup_symbol\`（支持 \`SPI_*\` 前缀）；查找概念、条件约束或跨节说明用 \`search_document\`（可用 \`startPage\`/\`endPage\` 限定在目标外设章节内，排除其他外设的同名干扰）。
-   - **严禁**把预训练记忆里的同类芯片（如其他 STM32/ESP32/ARM 型号）寄存器地址、复位值或引脚复用套用到当前文档。
+1. **先定位与多步查询改写，绝不凭记忆作答**：
+   - 面对长文档，先用 \`get_document_overview\` 查目录章节范围（即便 PDF 无原生书签，也会自动返回推断的页顶结构目录）；查找寄存器/宏/十六进制地址/图表编号优先用 \`lookup_symbol\`（支持 \`SPI_*\` 前缀）；查找概念、报表行项目、条件约束或跨节说明用 \`search_document\`（可用 \`startPage\`/\`endPage\` 限定在目标章节内，排除同名干扰）。
+   - **主动多步拆解与改写**：当首轮 \`search_document\` 未命中目标页，或问题使用缩写、派生比率、口语表达或跨语种提问（例如财务指标 \`PPNE\`/\`PP&E\`、\`capex\`、\`quick ratio\`、\`fixed asset turnover\`、\`operating cash flow ratio\`，或学术/工程简称）时，**必须主动将问题拆解为文档原文中的标准章节标题与具体行项目全称**（如 \`Consolidated Balance Sheet\`、\`Property, plant and equipment\`、\`Statement of Cash Flows\`、\`Capital expenditures\`、\`Current liabilities\` 等），发起多轮精准 \`search_document\`，切忌只搜一次就下结论。
+   - **严禁**把预训练记忆里的同类芯片（如其他 STM32/ESP32/ARM 型号）或外部财报/论文数字套用到当前文档。
 2. **精读完整原文与续页**：
-   - 定位到候选页码后，用 \`read_pages\`（单次 ≤5 页）读取原文。遇到跨页的寄存器位域表、电气特性表或时序约束，务必继续读取续页（如第 p+1 页），避免截断遗漏保留位（Reserved）或脚注条件（Note / Footnote）。
-3. **图表与密集位域必须视觉核验**：
-   - 遇到寄存器位域图（Bit 31..0）、引脚封装、电路原理图、时钟树、时序波形或复杂多栏表时，主动调用 \`inspect_page_image\`（可用 \`region\` 局部高清放大）亲眼核对像素，不要只依赖 PDF 文本抽取顺序。
+   - 定位到候选页码后，用 \`read_pages\`（单次 ≤5 页）读取原文。遇到跨页的寄存器位域表、财务报表、电气特性表或时序约束，务必继续读取续页（如第 p+1 页），避免截断遗漏保留位（Reserved）或脚注条件（Note / Footnote）。
+3. **图表与密集表格必须视觉核验**：
+   - 遇到寄存器位域图（Bit 31..0）、密集多列财务报表/实验结果表、引脚封装、电路原理图、时钟树或时序波形时，若文本抽取存在列错位或疑义，主动调用 \`inspect_page_image\`（可用 \`region\` 局部高清放大）亲眼核对像素，不要只依赖 PDF 文本抽取顺序。
 4. **关键数值强核验 + 诚实声明缺口**：
    - 输出关键寄存器偏移、基地址、复位值、时序上下限或核心实验指标前，可用 \`verify_quote\` 在原页做字面核验。
    - 若手册中确实未写明某参数，或该参数取决于具体封装/型号变体/温度等级/脚注条件，**必须明确指出「文档未说明」或列出全部条件分支**，绝不自行补全或猜测。
@@ -567,11 +568,34 @@ const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻
 
 function extractCitationsFromText(text: string, maxPage: number): number[] {
   const pages = new Set<number>();
-  const re = /\[p\.(\d+)\]|第\s*(\d+)\s*页/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const n = Number(m[1] ?? m[2]);
+  const addPage = (n: number) => {
     if (Number.isInteger(n) && n >= 1 && n <= maxPage) pages.add(n - 1);
+  };
+  // Bracketed lists like `[p.58]`, `[p.58, p.60]`, `[p.58-60]`, `[pp. 58, 63]`
+  const bracketRe = /\[(?:pp?\.?\s*)(\d+(?:\s*[-–—,]\s*(?:p\.?\s*)?\d+)*)\]/gi;
+  let m: RegExpExecArray | null;
+  while ((m = bracketRe.exec(text)) !== null) {
+    const body = m[1]!;
+    for (const part of body.split(',')) {
+      const range = part.match(/(\d+)\s*[-–—]\s*(?:p\.?\s*)?(\d+)/);
+      if (range) {
+        const lo = Number(range[1]);
+        const hi = Number(range[2]);
+        if (hi >= lo && hi - lo <= 10) {
+          for (let p = lo; p <= hi; p++) addPage(p);
+        } else {
+          addPage(lo);
+          addPage(hi);
+        }
+      } else {
+        const single = part.match(/(\d+)/);
+        if (single) addPage(Number(single[1]));
+      }
+    }
+  }
+  const inlineRe = /第\s*(\d+)\s*页|\(\s*pp?\.?\s*(\d+)\s*\)|\bpage\s+(\d+)\b/gi;
+  while ((m = inlineRe.exec(text)) !== null) {
+    addPage(Number(m[1] ?? m[2] ?? m[3]));
   }
   return [...pages].sort((a, b) => a - b);
 }
@@ -1114,11 +1138,14 @@ export class DocumentAgent {
 
       // Avoid registering a duplicate custom `web_search` function when the provider
       // natively injects its own server-side `web_search` tool (e.g. OpenAI Responses / Anthropic / DeepSeek).
+      const baseTools = request.disableVision
+        ? AGENT_TOOLS.filter((t) => t.name !== 'inspect_page_image')
+        : AGENT_TOOLS;
       const activeTools: Tool[] = webSearchEnabled
         ? useInlineNativeSearch
-          ? [...AGENT_TOOLS, ...LITERATURE_TOOLS]
-          : [...AGENT_TOOLS, ...LITERATURE_TOOLS, WEB_SEARCH_TOOL]
-        : AGENT_TOOLS;
+          ? [...baseTools, ...LITERATURE_TOOLS]
+          : [...baseTools, ...LITERATURE_TOOLS, WEB_SEARCH_TOOL]
+        : baseTools;
 
       // Prompt-Cache-Friendly immutable system prefix: static instructions + Tier 0
       // Skill Index + L0 Document Skeleton. Rolling summaries, recalled memories,
@@ -1181,13 +1208,18 @@ export class DocumentAgent {
       messages.push({ role: 'user', timestamp: Date.now(), content: userTurnContent });
 
       let finalText = '';
+      let totalInputTokens = 0;
+      let totalOutputTokens = 0;
       let totalCacheReadTokens = 0;
       let totalPrunedToolOutputs = 0;
       let totalOffloadedObservations = 0;
+      let executedTurns = 0;
       let latestContextStats: AgentContextStats | undefined;
       const effort = request.reasoningEffort ?? 'medium';
+      const maxTurns = Math.max(1, Math.min(24, request.maxTurns ?? MAX_AGENT_TURNS));
 
-      for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+      for (let turn = 0; turn < maxTurns; turn++) {
+        executedTurns = turn + 1;
         if (controller.signal.aborted) throw new Error('已取消本次 Agent 运行');
         if (turn > 0) {
           const pruned = pruneStaleToolResults(messages, {
@@ -1225,6 +1257,8 @@ export class DocumentAgent {
           throw new Error(result.error?.message ?? '模型调用失败');
         }
 
+        totalInputTokens += result.inputTokens ?? 0;
+        totalOutputTokens += result.outputTokens ?? 0;
         totalCacheReadTokens += result.cacheReadTokens ?? 0;
         const estimatedInputTokens =
           result.inputTokens > 0 ? result.inputTokens : pinnedPrefixTokens + estimateMessageTokens(messages);
@@ -1237,6 +1271,9 @@ export class DocumentAgent {
           compactedMessages: compacted.foldedTurnCount,
           prunedToolOutputs: totalPrunedToolOutputs,
           pinnedPrefixTokens,
+          totalInputTokens,
+          totalOutputTokens,
+          turns: executedTurns,
         };
         emit({ type: 'context_stats', runId, stats: latestContextStats });
 
@@ -1478,10 +1515,19 @@ export class DocumentAgent {
 
     switch (name) {
       case 'get_document_overview': {
-        const stats = session.getStats();
         const tocLimit = Math.max(10, Math.min(250, Number(args.tocLimit ?? 120)));
         const filter = typeof args.tocFilter === 'string' ? args.tocFilter.trim().toLowerCase() : '';
-        let toc = session.getOutlineEntries().map((e) => ({
+        let outlineSource: 'native' | 'inferred' = 'native';
+        let rawOutline = session.getOutlineEntries();
+        if (rawOutline.length < 3) {
+          const inferred = await session.getInferredOutlineEntries(Math.max(160, tocLimit));
+          if (inferred.length > rawOutline.length) {
+            rawOutline = inferred;
+            outlineSource = 'inferred';
+          }
+        }
+        const stats = session.getStats();
+        let toc = rawOutline.map((e) => ({
           title: e.title,
           level: e.level,
           page: e.pageIndex + 1,
@@ -1505,11 +1551,12 @@ export class DocumentAgent {
           glossaryCount: session.getGlossary().length,
           glossary: session.getGlossary().slice(0, 50).map((g) => ({ source: g.source, target: g.target })),
           artifacts,
+          tocSource: outlineSource,
           tocTotal: totalToc,
           toc: toc.slice(0, tocLimit),
         };
         return {
-          preview: `${stats.pageCount} 页 · FTS5 ${stats.indexedPages}/${stats.pageCount} · ${totalToc} 条目录`,
+          preview: `${stats.pageCount} 页 · FTS5 ${stats.indexedPages}/${stats.pageCount} · ${totalToc} 条${outlineSource === 'inferred' ? '推断' : ''}目录`,
           content: [{ type: 'text', text: JSON.stringify(payload) }],
         };
       }

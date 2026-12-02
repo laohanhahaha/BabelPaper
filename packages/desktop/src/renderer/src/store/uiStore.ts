@@ -77,7 +77,7 @@ export interface UiState {
 export const useUiStore = create<UiState>((set, get) => ({
   zoom: 1,
   fitWidth: true,
-  layoutMode: 'faithful',
+  layoutMode: 'reading',
   viewMode: 'split',
   workspaceMode: 'reader',
   agentSheetOpen: false,

@@ -15,8 +15,18 @@ import {
   type EmbeddingProvider,
 } from '../src';
 import { loadFinanceBenchDataset, loadMMLongBenchDataset } from '../../../benchmarks/rag-eval/adapters';
+import {
+  formatAgenticMarkdownReport,
+  runAgenticEvaluation,
+} from '../../../benchmarks/rag-eval/agenticEval';
+import {
+  detectAgentAbstention,
+  extractOrderedCitations,
+  gradeDeterministicAnswer,
+} from '../../../benchmarks/rag-eval/answerGrading';
 import { buildRealPdfWithOutlines } from '../../../benchmarks/rag-eval/generate-corpus';
 import { aggregateMetrics, hitAtK, ndcgAtK, recallAtK, reciprocalRank } from '../../../benchmarks/rag-eval/metrics';
+import type { ModelDriver } from '../src';
 
 const tempDirs: string[] = [];
 function makeTmp(): string {
@@ -289,5 +299,256 @@ describe('RAG Evaluation Framework & SearchIndex Compound Identifier Indexing', 
     } finally {
       idx.close();
     }
+  });
+
+  it('extracts ordered multi-format citations and grades numeric/scale/symbol/abstention answers deterministically', () => {
+    expect(extractOrderedCitations('See [p.58, p.60] and [p.58-60] plus 第 4 页 and (p. 12).', 100)).toEqual([
+      58, 60, 59, 4, 12,
+    ]);
+    expect(detectAgentAbstention('经核查，该文档未提及 FY2035 收入数据。')).toBe(true);
+    expect(detectAgentAbstention('FY2018 net PP&E was $8.738 billion [p.58].')).toBe(false);
+
+    // Scale equivalence ($1577.00 in millions vs $1.58 billion) & citation-number immunity
+    expect(gradeDeterministicAnswer('$1577.00', 'FY2018 capital expenditure was $1.577 billion [p.60].', false).passed).toBe(
+      true,
+    );
+    expect(gradeDeterministicAnswer('$58.00', 'The answer is not 999 [p.58].', false).passed).toBe(false);
+    expect(gradeDeterministicAnswer('0x40013000', 'Base address of SPI2_CR1 is 0x40013000 [p.12].', false).passed).toBe(
+      true,
+    );
+    expect(gradeDeterministicAnswer('24.2%', 'Operating margin was 0.242 in 2022 [p.27].', false).passed).toBe(true);
+    expect(gradeDeterministicAnswer('', 'Not mentioned in the document.', true).passed).toBe(true);
+  });
+
+  it('runs end-to-end Layer B DocumentAgent evaluation with inferred TOC, multi-step query rewrite, vision inspect, and checkpoint resume', async () => {
+    const dir = makeTmp();
+    // Create a real PDF WITHOUT native /Outlines to exercise inferred structural TOC in get_document_overview!
+    const pdfBuf = buildRealPdfWithOutlines(
+      'ACME 2022 10-K',
+      [
+        {
+          header: 'ACME Corp 2022 Form 10-K',
+          title: 'Item 1 Business Overview',
+          paragraphs: ['ACME operates industrial manufacturing facilities worldwide.'],
+        },
+        {
+          header: 'ACME Corp 2022 Form 10-K',
+          title: 'Consolidated Balance Sheet',
+          paragraphs: [
+            'Property, plant and equipment, net at December 31, 2022: $8,738 million.',
+            'Total current assets: $14,200 million. Total current liabilities: $7,100 million.',
+          ],
+        },
+        {
+          header: 'ACME Corp 2022 Form 10-K',
+          title: 'Consolidated Statement of Cash Flows',
+          paragraphs: ['Purchases of property, plant and equipment (capital expenditures): $1,577 million.'],
+        },
+      ],
+      [], // ZERO native outlines!
+    );
+    const pdfPath = join(dir, 'ACME_2022_10K.pdf');
+    writeFileSync(pdfPath, pdfBuf);
+
+    // Scripted multi-step LLM verifying:
+    // Turn 1: get_document_overview (inferred TOC!) + initial abbreviation query "net PPNE"
+    // Turn 2: query rewrite "Property, plant and equipment" + read_pages(2) + inspect_page_image(2) + verify_quote(2, "8,738")
+    // Turn 3: grounded final answer citing [p.2]
+    const seenToolNames: string[] = [];
+    let inferredTocCount = 0;
+    let visionBytesReceived = 0;
+
+    const makeDriver = (): ModelDriver => {
+      const turnByPrompt = new Map<string, number>();
+      const zeroUsage = {
+        input: 100,
+        output: 40,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 140,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+      return {
+        provider: 'test-llm',
+        model: 'agentic-test-v1',
+        async call(req) {
+          const msgs = req.messages ?? [];
+          const firstUser = msgs.find((m) => m.role === 'user');
+          const pText = typeof firstUser?.content === 'string' ? firstUser.content : req.user;
+          const key = pText.slice(0, 100);
+          const turn = (turnByPrompt.get(key) ?? 0) + 1;
+          turnByPrompt.set(key, turn);
+          const isUnanswerable = pText.includes('quantum');
+
+          for (const m of msgs) {
+            if (m.role !== 'toolResult') continue;
+            seenToolNames.push(m.toolName);
+            if (m.toolName === 'get_document_overview') {
+              const txt = m.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
+              try {
+                const parsed = JSON.parse(txt) as { tocSource?: string; tocTotal?: number };
+                if (parsed.tocSource === 'inferred') inferredTocCount = parsed.tocTotal ?? 0;
+              } catch {
+                // ignore
+              }
+            }
+            if (m.toolName === 'inspect_page_image') {
+              for (const part of m.content) {
+                if (part.type === 'image') visionBytesReceived = part.data.length;
+              }
+            }
+          }
+
+          if (turn === 1) {
+            return {
+              stopReason: 'stop',
+              inputTokens: 200,
+              outputTokens: 50,
+              cacheReadTokens: 0,
+              assistant: {
+                role: 'assistant',
+                api: 'openai-responses',
+                provider: 'test-llm',
+                model: 'agentic-test-v1',
+                timestamp: Date.now(),
+                stopReason: 'toolUse',
+                content: [
+                  { type: 'toolCall', id: 'tc-1', name: 'get_document_overview', arguments: { tocLimit: 80 } as Record<string, string | number | boolean> },
+                  {
+                    type: 'toolCall',
+                    id: 'tc-2',
+                    name: 'search_document',
+                    arguments: { query: isUnanswerable ? 'quantum revenue' : 'net PPNE' } as Record<string, string | number | boolean>,
+                  },
+                ],
+                usage: zeroUsage,
+              },
+            };
+          }
+
+          if (turn === 2 && !isUnanswerable) {
+            return {
+              stopReason: 'stop',
+              inputTokens: 320,
+              outputTokens: 70,
+              cacheReadTokens: 150,
+              assistant: {
+                role: 'assistant',
+                api: 'openai-responses',
+                provider: 'test-llm',
+                model: 'agentic-test-v1',
+                timestamp: Date.now(),
+                stopReason: 'toolUse',
+                content: [
+                  {
+                    type: 'toolCall',
+                    id: 'tc-3',
+                    name: 'search_document',
+                    arguments: { query: 'Property, plant and equipment' } as Record<string, string | number | boolean>,
+                  },
+                  { type: 'toolCall', id: 'tc-4', name: 'read_pages', arguments: { startPage: 2, endPage: 2 } as Record<string, string | number | boolean> },
+                  { type: 'toolCall', id: 'tc-5', name: 'inspect_page_image', arguments: { page: 2 } as Record<string, string | number | boolean> },
+                  { type: 'toolCall', id: 'tc-6', name: 'verify_quote', arguments: { page: 2, phrase: '8,738' } as Record<string, string | number | boolean> },
+                ],
+                usage: zeroUsage,
+              },
+            };
+          }
+
+          const answer = isUnanswerable
+            ? '文档未提及 quantum 业务收入数据（not mentioned in the document）。'
+            : 'ACME 2022 year-end net PP&E is $8.738 billion ($8,738 million) per Consolidated Balance Sheet [p.2].';
+          req.onText(answer);
+          return {
+            stopReason: 'stop',
+            inputTokens: 400,
+            outputTokens: 60,
+            cacheReadTokens: 250,
+            assistant: {
+              role: 'assistant',
+              api: 'openai-responses',
+              provider: 'test-llm',
+              model: 'agentic-test-v1',
+              timestamp: Date.now(),
+              stopReason: 'stop',
+              content: [{ type: 'text', text: answer }],
+              usage: zeroUsage,
+            },
+          };
+        },
+      };
+    };
+
+    const dataset = {
+      name: 'Layer B Unit Verification',
+      source: 'custom' as const,
+      description: 'End-to-end Agentic RAG test',
+      documents: [
+        {
+          docId: 'acme-2022',
+          title: 'ACME 2022 10-K',
+          pdfPath,
+          tier: 'short' as const,
+          domain: 'finance' as const,
+        },
+      ],
+      questions: [
+        {
+          id: 'q-ppne',
+          docId: 'acme-2022',
+          tier: 'short' as const,
+          category: 'conceptual' as const,
+          question: 'What is year-end FY2022 net PPNE for ACME in USD billions?',
+          goldPages: [2],
+          goldAnswer: '$8.74 billion',
+        },
+        {
+          id: 'q-unans',
+          docId: 'acme-2022',
+          tier: 'short' as const,
+          category: 'unanswerable' as const,
+          question: 'What is ACME quantum division revenue?',
+          goldPages: [],
+          unanswerable: true,
+        },
+      ],
+    };
+
+    const checkpointPath = join(dir, 'ckpt.jsonl');
+    const report = await runAgenticEvaluation(dataset, {
+      driverFactory: async () => makeDriver(),
+      modelLabel: 'test-llm/agentic-test-v1',
+      concurrency: 1,
+      checkpointPath,
+    });
+
+    expect(inferredTocCount).toBeGreaterThanOrEqual(2);
+    expect(visionBytesReceived).toBeGreaterThan(100);
+    expect(seenToolNames).toContain('inspect_page_image');
+    expect(report.overall.hitAt1).toBe(1);
+    expect(report.overall.unanswerableRejectRate).toBe(1);
+    expect(report.telemetry.answerAccuracy).toBe(1);
+    expect(report.telemetry.evidenceRecall).toBe(1);
+    expect(report.telemetry.multiStepRewriteRate).toBe(0.5);
+    expect(report.telemetry.visionInspectRate).toBe(0.5);
+    expect(report.telemetry.verifyQuoteRate).toBe(0.5);
+
+    const md = formatAgenticMarkdownReport(report);
+    expect(md).toContain('Layer A (Single-Shot) vs Layer B (Multi-Step DocumentAgent)');
+    expect(md).toContain('Successful Multi-Step Query Rewrite Trajectories');
+
+    // Verify --resume skips completed checkpoint questions cleanly without calling driverFactory
+    let resumedDriverCalls = 0;
+    const resumed = await runAgenticEvaluation(dataset, {
+      driverFactory: async () => {
+        resumedDriverCalls++;
+        return makeDriver();
+      },
+      modelLabel: 'test-llm/agentic-test-v1',
+      checkpointPath,
+      resume: true,
+    });
+    expect(resumedDriverCalls).toBe(0);
+    expect(resumed.results).toHaveLength(2);
   });
 });

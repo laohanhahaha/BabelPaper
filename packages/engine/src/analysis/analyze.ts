@@ -37,6 +37,8 @@ export interface PageData {
 export interface AnalysisState {
   nextOrder: number;
   inReferences: boolean;
+  /** First 0-based page where References started, preventing out-of-order jump-back from misclassifying earlier body pages. */
+  referencesStartPage?: number;
   references: ReferenceEntry[];
 }
 
@@ -773,8 +775,11 @@ function mergeFragments(lines: Line[], layout: PageLayout): Line[] {
   return lines.filter((l) => !removed.has(l));
 }
 
-function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState): DraftBlock[] {
+function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState, pageIndex: number): DraftBlock[] {
   const drafts: DraftBlock[] = [];
+  const activeInRefs = () =>
+    state.inReferences && (state.referencesStartPage === undefined || pageIndex >= state.referencesStartPage);
+
   for (const column of ['full', 'left', 'right'] as const) {
     const colLines = lines.filter((l) => !l.consumed && l.column === column).sort((a, b) => a.top - b.top);
     if (colLines.length === 0) continue;
@@ -792,13 +797,13 @@ function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState): D
     for (const line of colLines) {
       const prev = current[current.length - 1];
       const heading = isHeadingLine(line, layout);
-      const startsRef = state.inReferences && REF_ENTRY_RE.test(line.text);
+      const startsRef = activeInRefs() && REF_ENTRY_RE.test(line.text);
       let split = !prev || heading || currentIsHeading || line.caption || startsRef;
       if (prev && !split) {
         const gap = line.top - prev.bottom;
         const indented = line.x0 > colLeft + 0.8 * line.size && prev.x0 <= colLeft + 0.5 * line.size;
         const prevShort = prev.x1 < colRight - 3 * line.size;
-        const inRefEntry = state.inReferences && current.length > 0 && REF_ENTRY_RE.test(current[0]!.text);
+        const inRefEntry = activeInRefs() && current.length > 0 && REF_ENTRY_RE.test(current[0]!.text);
         split =
           gap > 0.6 * Math.max(line.size, prev.size) ||
           Math.abs(line.size - prev.size) > 0.8 ||
@@ -809,8 +814,13 @@ function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState): D
       if (heading) {
         currentIsHeading = true;
         const lower = line.text.trim().toLowerCase().replace(/[.:]$/, '');
-        if (REFERENCE_HEADINGS.has(lower)) state.inReferences = true;
-        else if (state.inReferences && NUMBERED_HEADING_RE.test(line.text)) state.inReferences = false;
+        if (REFERENCE_HEADINGS.has(lower)) {
+          state.inReferences = true;
+          state.referencesStartPage =
+            state.referencesStartPage !== undefined ? Math.min(state.referencesStartPage, pageIndex) : pageIndex;
+        } else if (state.inReferences && NUMBERED_HEADING_RE.test(line.text)) {
+          state.inReferences = false;
+        }
       }
     }
     flush();
@@ -828,7 +838,7 @@ function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState): D
       if (caption) {
         draft.kind = 'caption';
         draft.label = `${/^tab/i.test(caption[1]!) ? 'Table' : 'Figure'} ${caption[2]}`;
-      } else if (state.inReferences) {
+      } else if (activeInRefs()) {
         draft.kind = 'reference';
         draft.refKey = REF_ENTRY_RE.exec(first.text)?.[1];
       }
@@ -1200,8 +1210,10 @@ export function analyzePage(page: PageData, state: AnalysisState): Block[] {
   const { visuals, protectedCaptions } =
     lines.length > 0 ? detectVisuals(lines, page.graphics, page, layout) : { visuals: [] as Visual[], protectedCaptions: new Set<Line>() };
   const merged = mergeFragments(lines, layout);
-  const equations = detectEquations(merged, page.graphics, page, layout, protectedCaptions, state.inReferences);
-  const drafts = [...equations, ...mergeEquationNumbers(groupBlocks(merged, layout, state))];
+  const pageInRefs =
+    state.inReferences && (state.referencesStartPage === undefined || page.index >= state.referencesStartPage);
+  const equations = detectEquations(merged, page.graphics, page, layout, protectedCaptions, pageInRefs);
+  const drafts = [...equations, ...mergeEquationNumbers(groupBlocks(merged, layout, state, page.index))];
   classify(drafts, page, layout);
 
   // Captions recognised during visual detection point at their visual.

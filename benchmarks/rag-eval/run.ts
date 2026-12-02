@@ -9,13 +9,21 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { pdfLoader } from '@babelpaper/engine';
+import type { ModelReasoningEffort } from '@babelpaper/core';
+import { pdfLoader, type ModelDriver } from '@babelpaper/engine';
 import {
   classifyLengthTier,
   loadFinanceBenchDataset,
   loadMMLongBenchDataset,
   loadUnifiedJsonDataset,
 } from './adapters';
+import {
+  createEvalModelDriver,
+  createOfflineScriptedAgentDriver,
+  formatAgenticMarkdownReport,
+  resolveEvalModelProfile,
+  runAgenticEvaluation,
+} from './agenticEval';
 import { ensureSyntheticThreeTierSuite } from './generate-corpus';
 import { aggregateMetrics, dedupePages, hitAtK, ndcgAtK, recallAtK, reciprocalRank } from './metrics';
 import { buildRetrieverSuite, createEvalEmbeddingProvider } from './retrievers';
@@ -340,6 +348,10 @@ async function main(): Promise<void> {
   const repoRoot = resolve(process.argv[2] ?? process.cwd());
   const args = parseCliArgs(process.argv.slice(3));
   const suite = args.suite ?? 'synthetic';
+  const mode = (args.mode ?? 'layer-a').toLowerCase();
+  if (!['layer-a', 'agentic', 'both'].includes(mode)) {
+    throw new Error(`Unknown --mode "${mode}". Supported: layer-a, agentic, both`);
+  }
   const topK = Math.max(5, Math.min(25, Number(args.topk ?? 10)));
   const dataDir = resolve(repoRoot, 'benchmarks/rag-eval/data');
   const resultsDir = resolve(args.out ?? join(repoRoot, 'benchmarks/rag-eval/results'));
@@ -400,26 +412,123 @@ async function main(): Promise<void> {
     throw new Error(`Unknown --suite "${suite}". Supported: all, synthetic, local-papers, financebench, mmlongbench, custom`);
   }
 
+  // Optional --limit N works uniformly across all suites (pruning unused PDFs)
+  if (args.limit) {
+    const limit = Math.max(1, Number(args.limit));
+    if (Number.isFinite(limit) && dataset.questions.length > limit) {
+      const slicedQs = dataset.questions.slice(0, limit);
+      const usedDocs = new Set(slicedQs.map((q) => q.docId));
+      dataset = {
+        ...dataset,
+        documents: dataset.documents.filter((d) => usedDocs.has(d.docId)),
+        questions: slicedQs,
+      };
+    }
+  }
+
   const embeddingProvider = createEvalEmbeddingProvider(args, dataDir);
   const vecCacheDir = join(dataDir, '.vec-cache');
-  const retrievers = buildRetrieverSuite({ embeddingProvider, vecCacheDir });
-
-  console.log(
-    `[rag-eval] Running "${dataset.name}" (${dataset.documents.length} PDFs, ${dataset.questions.length} questions, topK=${topK}, embedding=${embeddingProvider?.model ?? 'disabled'})...`,
-  );
-  const report = await runDatasetEvaluation(dataset, { topK, retrievers });
-  const md = formatMarkdownReport(report);
-
   mkdirSync(resultsDir, { recursive: true });
   const stamp = suite.replace(/[^a-z0-9_-]/gi, '-');
-  const jsonOut = join(resultsDir, `${stamp}-report.json`);
-  const mdOut = join(resultsDir, `${stamp}-report.md`);
-  writeFileSync(jsonOut, JSON.stringify(report, null, 2), 'utf8');
-  writeFileSync(mdOut, md, 'utf8');
 
-  console.log('\n' + md);
-  console.log(`[rag-eval] Saved JSON report -> ${jsonOut}`);
-  console.log(`[rag-eval] Saved Markdown report -> ${mdOut}`);
+  let layerAReport: FullEvalReport | undefined;
+  if (mode === 'layer-a' || mode === 'both') {
+    const retrievers = buildRetrieverSuite({ embeddingProvider, vecCacheDir });
+    console.log(
+      `[rag-eval] Running Layer A "${dataset.name}" (${dataset.documents.length} PDFs, ${dataset.questions.length} questions, topK=${topK}, embedding=${embeddingProvider?.model ?? 'disabled'})...`,
+    );
+    layerAReport = await runDatasetEvaluation(dataset, { topK, retrievers });
+    const md = formatMarkdownReport(layerAReport);
+
+    const jsonOut = join(resultsDir, `${stamp}-report.json`);
+    const mdOut = join(resultsDir, `${stamp}-report.md`);
+    writeFileSync(jsonOut, JSON.stringify(layerAReport, null, 2), 'utf8');
+    writeFileSync(mdOut, md, 'utf8');
+
+    console.log('\n' + md);
+    console.log(`[rag-eval] Saved Layer A JSON report -> ${jsonOut}`);
+    console.log(`[rag-eval] Saved Layer A Markdown report -> ${mdOut}`);
+  }
+
+  if (mode === 'agentic' || mode === 'both') {
+    const useMock = args['agent-mock'] === '1';
+    let driverFactory: () => Promise<ModelDriver>;
+    let modelLabel: string;
+    let judgeDriver: ModelDriver | null = null;
+
+    if (useMock) {
+      driverFactory = async () => createOfflineScriptedAgentDriver();
+      modelLabel = 'mock-agent/scripted-multistep-v1';
+    } else {
+      const profile = resolveEvalModelProfile(args);
+      if (!profile) {
+        throw new Error(
+          [
+            'Layer B Agentic eval requires an LLM provider + API key (or pass --agent-mock for offline smoke testing).',
+            'Examples:',
+            '  pnpm eval:rag:agentic -- --suite financebench --limit 10 --provider deepseek --model deepseek-chat --api-key <KEY>',
+            '  pnpm eval:rag:agentic -- --suite financebench --limit 10 --provider openai --model gpt-4o-mini --api-key <KEY>',
+            '  pnpm eval:rag:agentic -- --suite financebench --limit 10 --provider openai-compatible --base-url https://... --model <MODEL> --api-key <KEY>',
+            'Or set env vars: BABEL_EVAL_PROVIDER / BABEL_EVAL_MODEL / BABEL_EVAL_BASE_URL / BABEL_EVAL_API_KEY (or OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY).',
+          ].join('\n'),
+        );
+      }
+      modelLabel = `${profile.provider}/${profile.model}`;
+      let cachedDriver: Promise<ModelDriver> | null = null;
+      driverFactory = () => {
+        if (!cachedDriver) cachedDriver = createEvalModelDriver(profile);
+        return cachedDriver;
+      };
+      if (args.judge === '1') {
+        const judgeProfile = args['judge-model'] ? { ...profile, model: args['judge-model'] } : profile;
+        judgeDriver = await createEvalModelDriver(judgeProfile);
+      }
+    }
+
+    const maxTurns = Math.max(2, Math.min(20, Number(args['max-turns'] ?? 10)));
+    const concurrency = Math.max(1, Math.min(6, Number(args.concurrency ?? 2)));
+    const rawEffort = (args['reasoning-effort'] ?? 'low') as ModelReasoningEffort;
+    const isTextOnlyModel = /\bdeepseek-(?:chat|reasoner)\b/i.test(modelLabel);
+    const disableVision =
+      args['no-vision'] === '1' ? true : args['enable-vision'] === '1' ? false : isTextOnlyModel;
+    const checkpointPath = join(resultsDir, `${stamp}-agentic-checkpoint.jsonl`);
+
+    console.log(
+      `[rag-eval] Running Layer B Agentic "${dataset.name}" (${dataset.documents.length} PDFs, ${dataset.questions.length} questions, model=${modelLabel}, maxTurns=${maxTurns}, vision=${disableVision ? 'off' : 'on'}, concurrency=${concurrency}, judge=${judgeDriver ? 'on' : 'off'})...`,
+    );
+
+    const agenticReport = await runAgenticEvaluation(dataset, {
+      driverFactory,
+      modelLabel,
+      embeddingProvider,
+      vecCacheDir,
+      judgeDriver,
+      maxTurns,
+      reasoningEffort: rawEffort,
+      disableVision,
+      concurrency,
+      checkpointPath,
+      resume: args.resume === '1',
+      layerAReport,
+      onQuestionDone: (done, total, r) => {
+        const citeStr = r.citedPages.slice(0, 4).map((p) => `p.${p}`).join(',') || 'none';
+        const goldStr = r.goldPages.map((p) => `p.${p}`).join(',') || 'unans';
+        console.log(
+          `  [${done}/${total}] ${r.questionId} | gold=[${goldStr}] cited=[${citeStr}] | Hit@5=${r.hitAt5} QA=${r.answerGrade.passed ? 'PASS' : 'FAIL'}(${r.answerGrade.score}) | turns=${r.turns} tools=${r.toolCallsTotal} (${(r.latencyMs / 1000).toFixed(1)}s)`,
+        );
+      },
+    });
+
+    const mdB = formatAgenticMarkdownReport(agenticReport);
+    const jsonOutB = join(resultsDir, `${stamp}-agentic-report.json`);
+    const mdOutB = join(resultsDir, `${stamp}-agentic-report.md`);
+    writeFileSync(jsonOutB, JSON.stringify(agenticReport, null, 2), 'utf8');
+    writeFileSync(mdOutB, mdB, 'utf8');
+
+    console.log('\n' + mdB);
+    console.log(`[rag-eval] Saved Layer B JSON report -> ${jsonOutB}`);
+    console.log(`[rag-eval] Saved Layer B Markdown report -> ${mdOutB}`);
+  }
 }
 
 void main().catch((err) => {
