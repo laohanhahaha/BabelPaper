@@ -8,7 +8,7 @@ export type ViewMode = 'split' | 'target' | 'source';
 export type WorkspaceMode = 'reader' | 'split' | 'agent';
 export type LeftTab = 'workspace' | 'outline' | 'pages';
 export type RightTab = 'overview' | 'annotations' | 'details' | 'references' | 'glossary';
-export type SettingsTab = 'appearance' | 'models' | 'translation' | 'library' | 'shortcuts';
+export type SettingsTab = 'appearance' | 'models' | 'search' | 'translation' | 'library' | 'shortcuts';
 
 export const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 

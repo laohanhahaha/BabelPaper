@@ -97,10 +97,47 @@ export interface ModelSettings {
 
 export type PaperTone = 'matte' | 'mist' | 'stone' | 'white' | 'sepia';
 
+export type WebSearchProviderId = 'native' | 'tavily' | 'exa' | 'brave' | 'serper' | 'bocha';
+export type LiteratureSourceId = 'openalex' | 'arxiv' | 'semantic_scholar' | 'crossref' | 'pubmed';
+
+export interface SearchSettings {
+  /** Whether web & academic literature search is enabled by default in the composer. */
+  enabledByDefault: boolean;
+  /** Preferred general web search mode (`native` uses model provider server-side web search). */
+  webProvider: WebSearchProviderId;
+  /** Enabled open academic literature search backends. */
+  literatureSources: LiteratureSourceId[];
+  /** Maximum results returned per search tool invocation (default 8). */
+  maxResults: number;
+}
+
+export const DEFAULT_SEARCH_SETTINGS: SearchSettings = {
+  enabledByDefault: true,
+  webProvider: 'native',
+  literatureSources: ['openalex', 'arxiv', 'semantic_scholar', 'crossref', 'pubmed'],
+  maxResults: 8,
+};
+
+export const MIN_BRIGHTNESS = 45;
+export const MAX_BRIGHTNESS = 100;
+export const DEFAULT_LIGHT_BRIGHTNESS = 86;
+export const DEFAULT_DARK_BRIGHTNESS = 100;
+
+export function clampBrightness(value: unknown, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, Math.round(num)));
+}
+
 export interface AppSettings {
   model: ModelSettings;
+  search?: SearchSettings;
   theme: 'light' | 'dark' | 'system';
   paperTone: PaperTone;
+  /** Eye-care brightness percentage for Light mode (45–100, default 86). */
+  lightBrightness?: number;
+  /** Eye-care brightness percentage for Dark mode (45–100, default 100). */
+  darkBrightness?: number;
 }
 
 /** What the renderer is allowed to know about the stored API key. */
@@ -134,8 +171,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
     executionLimits: { ...DEFAULT_MODEL_EXECUTION_LIMITS, reasoningPolicy: 'fixed',
       translationReasoningEffort: 'high', reviewReasoningEffort: 'high', translationMaxOutputTokens: 128_000, reviewMaxOutputTokens: 128_000 },
   },
+  search: { ...DEFAULT_SEARCH_SETTINGS },
   theme: 'system',
   paperTone: 'matte',
+  lightBrightness: DEFAULT_LIGHT_BRIGHTNESS,
+  darkBrightness: DEFAULT_DARK_BRIGHTNESS,
 };
 
 export interface EngineApiInfo {
@@ -157,6 +197,8 @@ export interface BabelApi {
   fetchRemoteModels?(input: { provider: ProviderId; baseUrl: string; keyScope?: string }): Promise<RemoteModelInfo[]>;
   /** Opens a local app-managed folder (e.g. Managed Library) in the OS file explorer. */
   openFolder?(path: string): Promise<void>;
+  /** Synchronizes native Windows/Linux titleBarOverlay colors with the live eye-care dimmer veil. */
+  syncTitleBarOverlay?(input: { dark: boolean; paperTone: PaperTone; dimOpacity: number }): void;
   getUpdateStatus(): Promise<UpdateStatus>;
   checkForUpdates(): Promise<UpdateStatus>;
   downloadUpdate(): Promise<UpdateStatus>;

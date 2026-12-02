@@ -36,7 +36,13 @@ import {
   type HarnessClient,
   type ModelProfile,
 } from '@babelpaper/engine';
-import { DEFAULT_SETTINGS, type ApiKeyStatus, type AppSettings, type ProviderId } from '../src/shared/ipc';
+import {
+  DEFAULT_SEARCH_SETTINGS,
+  DEFAULT_SETTINGS,
+  type ApiKeyStatus,
+  type AppSettings,
+  type ProviderId,
+} from '../src/shared/ipc';
 import { isValidKeyScope, resolveActiveModelConfig } from '../src/shared/providerResolution';
 
 const PROVIDERS = new Set<ProviderId>(['anthropic', 'openai', 'gemini', 'openai-compatible', 'deepseek', 'stepfun']);
@@ -145,7 +151,12 @@ export function webDevPlugin(repoRoot: string): Plugin {
     const mergedModel = { ...DEFAULT_SETTINGS.model, ...stored.model };
     mergedModel.executionLimits = normalizeModelExecutionLimits(mergedModel.executionLimits);
     mergedModel.contextWindowTokens = normalizeContextWindowTokens(mergedModel.contextWindowTokens);
-    return { ...DEFAULT_SETTINGS, ...stored, model: mergedModel };
+    return {
+      ...DEFAULT_SETTINGS,
+      ...stored,
+      model: mergedModel,
+      search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
+    };
   };
 
   const loadSecrets = (): Record<string, string> => readJson(secretsPath, {});
@@ -163,9 +174,16 @@ export function webDevPlugin(repoRoot: string): Plugin {
   };
 
   const buildEngineConfig = (): EngineConfig => {
-    const { model } = loadSettings();
+    const { model, search } = loadSettings();
     const resolved = resolveActiveModelConfig(model);
-    const apiKey = forceFake ? undefined : loadSecrets()[resolved.keyScope];
+    const secrets = loadSecrets();
+    const apiKey = forceFake ? undefined : secrets[resolved.keyScope];
+    const mergedSearch = { ...DEFAULT_SEARCH_SETTINGS, ...search };
+    const searchApiKeys: NonNullable<NonNullable<EngineConfig['searchConfig']>['apiKeys']> = {};
+    for (const name of ['tavily', 'exa', 'brave', 'serper', 'bocha', 'semantic_scholar'] as const) {
+      const key = secrets[`search:${name}`];
+      if (key) searchApiKeys[name] = key;
+    }
     const profile: ModelProfile | null = apiKey
       ? {
           provider: resolved.provider,
@@ -197,6 +215,12 @@ export function webDevPlugin(repoRoot: string): Plugin {
       sourceRepairEnabled: !!model.sourceLayoutRepair,
       visualReviewEnabled: false,
       concurrency: model.concurrency,
+      searchConfig: {
+        webProvider: mergedSearch.webProvider,
+        literatureSources: mergedSearch.literatureSources,
+        maxResults: mergedSearch.maxResults,
+        apiKeys: searchApiKeys,
+      },
     };
   };
 
@@ -558,6 +582,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
                 selection: body.selection,
                 attachmentIds: body.attachmentIds,
                 reasoningEffort: body.reasoningEffort,
+                webSearch: Boolean(body.webSearch),
               },
               (event) => {
                 if (event.type === 'run_start') activeRunId = event.runId;

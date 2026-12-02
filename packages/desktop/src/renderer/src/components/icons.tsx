@@ -511,3 +511,39 @@ export const IconTable = glyph(
   ),
   'IconTable',
 );
+
+export const IconGlobe = glyph(
+  () => (
+    <>
+      <circle cx="10" cy="10" r="6.8" fill="currentColor" fillOpacity={0.14} />
+      <circle cx="10" cy="10" r="6.8" />
+      <ellipse cx="10" cy="10" rx="3.1" ry="6.8" />
+      <path d="M3.5 10H16.5M4.6 6.8H15.4M4.6 13.2H15.4" />
+    </>
+  ),
+  'IconGlobe',
+);
+
+export const IconExternalLink = glyph(
+  () => (
+    <>
+      <path d="M11.6 3.6H16.4V8.4" />
+      <path d="M9.4 10.6L16.2 3.8" />
+      <path d="M14.8 11.4V14.8C14.8 15.68 14.08 16.4 13.2 16.4H5.2C4.32 16.4 3.6 15.68 3.6 14.8V6.8C3.6 5.92 4.32 5.2 5.2 5.2H8.6" />
+    </>
+  ),
+  'IconExternalLink',
+);
+
+/** Half-lumen optical brightness dial (distinct from Sun/Moon theme icons). */
+export const IconBrightness = glyph(
+  () => (
+    <>
+      <circle cx="10" cy="10" r="6.6" />
+      <path d="M10 3.4A6.6 6.6 0 0 0 10 16.6Z" fill="currentColor" fillOpacity={0.28} stroke="none" />
+      <path d="M10 3.4V16.6" />
+      <path d="M10 7.2H13.4M10 10H14.2M10 12.8H13.4" strokeWidth={1.35} />
+    </>
+  ),
+  'IconBrightness',
+);

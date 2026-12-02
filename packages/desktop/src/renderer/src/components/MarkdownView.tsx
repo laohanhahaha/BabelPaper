@@ -11,8 +11,9 @@ import { IconCheck, IconCopy } from './icons';
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const out: ReactNode[] = [];
-  // Order matters: code spans -> citations -> bold -> italic -> links.
-  const tokenRe = /`([^`]+)`|\[p\.(\d+)\]|(?:\*\*([^*]+)\*\*)|(?:\*([^*\n]+)\*)/g;
+  // Order matters: code spans -> citations -> links (http/https only) -> bold -> italic.
+  const tokenRe =
+    /`([^`]+)`|\[p\.(\d+)\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(?:\*\*([^*]+)\*\*)|(?:\*([^*\n]+)\*)/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -36,10 +37,23 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
           p.{pageNum}
         </button>,
       );
-    } else if (match[3] !== undefined) {
-      out.push(<strong key={`${keyPrefix}-b-${idx++}`}>{renderInline(match[3], `${keyPrefix}-bi-${idx}`)}</strong>);
-    } else if (match[4] !== undefined) {
-      out.push(<em key={`${keyPrefix}-i-${idx++}`}>{match[4]}</em>);
+    } else if (match[3] !== undefined && match[4] !== undefined) {
+      out.push(
+        <a
+          key={`${keyPrefix}-a-${idx++}`}
+          href={match[4]}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="md-link"
+          title={match[4]}
+        >
+          {match[3]}
+        </a>,
+      );
+    } else if (match[5] !== undefined) {
+      out.push(<strong key={`${keyPrefix}-b-${idx++}`}>{renderInline(match[5], `${keyPrefix}-bi-${idx}`)}</strong>);
+    } else if (match[6] !== undefined) {
+      out.push(<em key={`${keyPrefix}-i-${idx++}`}>{match[6]}</em>);
     }
     last = match.index + match[0].length;
   }

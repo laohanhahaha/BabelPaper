@@ -3,7 +3,11 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { normalizeModelExecutionLimits, normalizeContextWindowTokens } from '@babelpaper/core';
 import {
+  DEFAULT_DARK_BRIGHTNESS,
+  DEFAULT_LIGHT_BRIGHTNESS,
+  DEFAULT_SEARCH_SETTINGS,
   DEFAULT_SETTINGS,
+  clampBrightness,
   type ApiKeyStatus,
   type AppSettings,
 } from '../shared/ipc';
@@ -40,11 +44,20 @@ export function loadSettings(): AppSettings {
     ...DEFAULT_SETTINGS,
     ...stored,
     model: withoutBudget({ ...DEFAULT_SETTINGS.model, ...stored.model }),
+    search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
+    lightBrightness: clampBrightness(stored.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS),
+    darkBrightness: clampBrightness(stored.darkBrightness, DEFAULT_DARK_BRIGHTNESS),
   };
 }
 
 export function saveSettings(settings: AppSettings): void {
-  writeJson(settingsPath(), { ...settings, model: withoutBudget(settings.model) });
+  writeJson(settingsPath(), {
+    ...settings,
+    model: withoutBudget(settings.model),
+    search: { ...DEFAULT_SEARCH_SETTINGS, ...settings.search },
+    lightBrightness: clampBrightness(settings.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS),
+    darkBrightness: clampBrightness(settings.darkBrightness, DEFAULT_DARK_BRIGHTNESS),
+  });
 }
 
 /**

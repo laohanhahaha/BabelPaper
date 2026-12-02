@@ -341,6 +341,7 @@ export async function startLocalApiServer(deps: {
                 selection: body.selection,
                 attachmentIds: body.attachmentIds,
                 reasoningEffort: body.reasoningEffort,
+                webSearch: Boolean(body.webSearch),
               },
               (event) => {
                 if (event.type === 'run_start') activeRunId = event.runId;

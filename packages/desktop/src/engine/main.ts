@@ -153,10 +153,21 @@ process.parentPort.on('message', (event) => {
         });
       break;
     }
-    case 'configure':
-      pendingConfig = message.config;
-      harness?.configure(message.config);
+    case 'configure': {
+      const electronFetch = net.fetch as unknown as typeof globalThis.fetch;
+      const cfg: EngineConfig = message.config.searchConfig
+        ? {
+            ...message.config,
+            searchConfig: {
+              ...message.config.searchConfig,
+              fetch: electronFetch,
+            },
+          }
+        : message.config;
+      pendingConfig = cfg;
+      harness?.configure(cfg);
       break;
+    }
     case 'connect': {
       const port = event.ports[0];
       if (port) connect(port);

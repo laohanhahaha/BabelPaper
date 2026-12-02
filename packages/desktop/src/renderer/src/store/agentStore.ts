@@ -60,6 +60,7 @@ export interface AgentWorkspaceState {
   composerDraft: string;
   attachedSelection: AttachedSelection | null;
   reasoningEffort: ModelReasoningEffort;
+  webSearchEnabled: boolean;
   searchQuery: string;
   searchMode: WebSearchMode;
   searchResult: WebSearchResult | null;
@@ -83,6 +84,7 @@ export interface AgentWorkspaceState {
   setComposerDraft(draft: string): void;
   setAttachedSelection(sel: AttachedSelection | null): void;
   setReasoningEffort(effort: ModelReasoningEffort): void;
+  setWebSearchEnabled(enabled: boolean): void;
   askAboutSelection(sel: AttachedSelection, defaultPrompt?: string): void;
   setSearchMode(mode: WebSearchMode): void;
   runSearch(query: string, mode?: WebSearchMode): Promise<void>;
@@ -107,6 +109,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
   composerDraft: '',
   attachedSelection: null,
   reasoningEffort: 'medium',
+  webSearchEnabled: true,
   searchQuery: '',
   searchMode: 'auto',
   searchResult: null,
@@ -332,6 +335,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
     const currentPage = useUiStore.getState().currentPage;
     const selection = get().attachedSelection ?? undefined;
     const reasoningEffort = get().reasoningEffort;
+    const webSearch = get().webSearchEnabled;
 
     set({ composerDraft: '', attachedSelection: null, stagedAttachmentIds: [], runError: null });
 
@@ -342,7 +346,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
       const res = await engineApiFetch(`/api/web/agent/sessions/${encodeURIComponent(sessionId)}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ docId, prompt, currentPage, selection, attachmentIds, reasoningEffort }),
+        body: JSON.stringify({ docId, prompt, currentPage, selection, attachmentIds, reasoningEffort, webSearch }),
         signal: abort.signal,
       });
       if (!res.ok || !res.body) {
@@ -478,6 +482,10 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
 
   setReasoningEffort(effort) {
     set({ reasoningEffort: effort });
+  },
+
+  setWebSearchEnabled(enabled) {
+    set({ webSearchEnabled: enabled });
   },
 
   askAboutSelection(sel, defaultPrompt = '') {

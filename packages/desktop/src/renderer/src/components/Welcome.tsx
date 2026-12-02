@@ -28,6 +28,7 @@ import {
   IconClose,
   IconFile,
   IconFolder,
+  IconGlobe,
   IconKey,
   IconPlus,
   IconUpload,
@@ -55,6 +56,8 @@ export function Welcome() {
   const keyConfigured = useSettingsStore((s) => s.keyStatus.configured);
   const projects = useAgentStore((s) => s.projects);
   const library = useAgentStore((s) => s.library);
+  const webSearch = useAgentStore((s) => s.webSearchEnabled);
+  const setWebSearch = useAgentStore((s) => s.setWebSearchEnabled);
 
   const [prompt, setPrompt] = useState('');
   const [selected, setSelected] = useState<SelectedTarget | null>(null);
@@ -284,6 +287,20 @@ export function Welcome() {
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <IconPlus size={16} />
+                </button>
+                <button
+                  type="button"
+                  className={`composer-web-btn tactile${webSearch ? ' on' : ''}`}
+                  aria-pressed={webSearch}
+                  title={
+                    webSearch
+                      ? '联网与学术文献检索已开启（支持厂商原生联网与 OpenAlex/arXiv/Semantic Scholar/Crossref/PubMed）'
+                      : '点击开启联网与学术文献检索'
+                  }
+                  onClick={() => setWebSearch(!webSearch)}
+                >
+                  <IconGlobe size={13} />
+                  <span>联网</span>
                 </button>
                 <span className="home-scope-hint">
                   {extraFiles.length > 0 ? `已附带 ${extraFiles.length} 个补充文件` : '按需精翻 · 零自动扣费'}

@@ -14,7 +14,7 @@ import { getApiKey, loadSettings } from './settings';
 import { renderEvidence } from './evidenceRenderer';
 import type { EvidenceRenderInput } from '@babelpaper/core';
 
-import type { EngineApiInfo } from '../shared/ipc';
+import { DEFAULT_SEARCH_SETTINGS, type EngineApiInfo } from '../shared/ipc';
 import { resolveActiveModelConfig } from '../shared/providerResolution';
 
 let child: UtilityProcess | null = null;
@@ -50,9 +50,15 @@ export function getEngineApiInfo(): Promise<EngineApiInfo | null> {
 export const fakeModel = !!process.env.BABEL_FAKE_MODEL && !app.isPackaged;
 
 function currentConfig(): EngineConfig {
-  const { model } = loadSettings();
+  const { model, search } = loadSettings();
   const resolved = resolveActiveModelConfig(model);
   const apiKey = getApiKey(resolved.keyScope);
+  const mergedSearch = { ...DEFAULT_SEARCH_SETTINGS, ...search };
+  const searchApiKeys: NonNullable<NonNullable<EngineConfig['searchConfig']>['apiKeys']> = {};
+  for (const name of ['tavily', 'exa', 'brave', 'serper', 'bocha', 'semantic_scholar'] as const) {
+    const key = getApiKey(`search:${name}`);
+    if (key) searchApiKeys[name] = key;
+  }
   return {
     profile: apiKey
       ? {
@@ -82,6 +88,12 @@ function currentConfig(): EngineConfig {
     sourceRepairEnabled: !!model.sourceLayoutRepair,
     visualReviewEnabled: model.visualReview ?? true,
     concurrency: model.concurrency,
+    searchConfig: {
+      webProvider: mergedSearch.webProvider,
+      literatureSources: mergedSearch.literatureSources,
+      maxResults: mergedSearch.maxResults,
+      apiKeys: searchApiKeys,
+    },
   };
 }
 

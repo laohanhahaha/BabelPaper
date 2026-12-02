@@ -23,8 +23,10 @@ import {
   IconClose,
   IconCopy,
   IconDockRight,
+  IconExternalLink,
   IconFile,
   IconFloatSheet,
+  IconGlobe,
   IconImage,
   IconMinimizeCapsule,
   IconPlus,
@@ -89,6 +91,8 @@ const EVIDENCE_METHOD_LABEL: Record<string, string> = {
   verify: '字面核验',
   sql: 'SQL查询',
   search: '检索',
+  web: '联网',
+  literature: '文献',
 };
 
 function MessageCard({
@@ -184,12 +188,27 @@ function MessageCard({
                 <span>{ev.methods.map((m) => EVIDENCE_METHOD_LABEL[m] ?? m).join('·')}</span>
               </button>
             ))}
-            {evidenceSources.slice(0, 6).map((src) => (
-              <span key={`s-${src.sourceId}`} className="agent-evidence-pill source" title={src.label}>
-                <strong>{src.label.slice(0, 24)}</strong>
-                <span>{src.methods.map((m) => EVIDENCE_METHOD_LABEL[m] ?? m).join('·')}</span>
-              </span>
-            ))}
+            {evidenceSources.slice(0, 8).map((src) =>
+              src.url ? (
+                <a
+                  key={`s-${src.sourceId}`}
+                  href={src.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`agent-evidence-pill source link kind-${src.kind}`}
+                  title={`${src.label}\n${src.url}`}
+                >
+                  <strong>{src.label.slice(0, 26)}</strong>
+                  <span>{src.methods.map((m) => EVIDENCE_METHOD_LABEL[m] ?? m).join('·')}</span>
+                  <IconExternalLink size={10} />
+                </a>
+              ) : (
+                <span key={`s-${src.sourceId}`} className="agent-evidence-pill source" title={src.label}>
+                  <strong>{src.label.slice(0, 24)}</strong>
+                  <span>{src.methods.map((m) => EVIDENCE_METHOD_LABEL[m] ?? m).join('·')}</span>
+                </span>
+              ),
+            )}
           </div>
         </div>
       )}
@@ -237,8 +256,10 @@ export function AgentPane({
   const runError = useAgentStore((s) => s.runError);
   const draft = useAgentStore((s) => s.composerDraft);
   const attached = useAgentStore((s) => s.attachedSelection);
+  const webSearch = useAgentStore((s) => s.webSearchEnabled);
   const setDraft = useAgentStore((s) => s.setComposerDraft);
   const setAttached = useAgentStore((s) => s.setAttachedSelection);
+  const setWebSearch = useAgentStore((s) => s.setWebSearchEnabled);
   const uploadAttachments = useAgentStore((s) => s.uploadAttachments);
   const unstageAttachment = useAgentStore((s) => s.unstageAttachment);
   const removeAttachment = useAgentStore((s) => s.removeAttachment);
@@ -559,6 +580,20 @@ export function AgentPane({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <IconPlus size={14} />
+              </button>
+              <button
+                type="button"
+                className={`composer-web-btn tactile${webSearch ? ' on' : ''}`}
+                aria-pressed={webSearch}
+                title={
+                  webSearch
+                    ? '联网与学术文献检索已开启（点击关闭）'
+                    : '点击开启联网与学术文献检索（厂商原生联网 + arXiv / OpenAlex / Semantic Scholar / Crossref / PubMed）'
+                }
+                onClick={() => setWebSearch(!webSearch)}
+              >
+                <IconGlobe size={13} />
+                <span>联网</span>
               </button>
               <ModelEffortPicker placement="up" align="left" />
             </div>
