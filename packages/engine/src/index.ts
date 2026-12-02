@@ -6,7 +6,38 @@ export { pdfLoader, ANALYZER_VERSION, type DocumentLoader, type NativeOutlineIte
 export { FakeModelDriver, fakeTranslation, type FakeModelOptions, type FakeResponse } from './providers/FakeModelDriver';
 export { PiModelDriver, type ModelProfile, type PiDriverOptions, type ProviderKind } from './providers/PiModelDriver';
 export { fetchProviderModels, type DiscoveredModel, type FetchModelsRequest } from './providers/fetchModels';
-export { classifyError, ModelUnavailableError, type ModelCall, type ModelCallResult, type ModelDriver, type ModelError } from './providers/ModelDriver';
+export {
+  classifyError,
+  ModelUnavailableError,
+  type ModelCall,
+  type ModelCallResult,
+  type ModelDriver,
+  type ModelError,
+  type NativeWebSearchCapability,
+  type WebSourceCitation,
+} from './providers/ModelDriver';
+export {
+  lookupPaper,
+  searchArxiv,
+  searchCrossref,
+  searchLiterature,
+  searchOpenAlex,
+  searchPubMed,
+  searchSemanticScholar,
+  type LiteratureClientOptions,
+} from './search/literatureSearch';
+export { runWebSearch, type WebSearchCallOptions } from './search/webSearch';
+export {
+  DEFAULT_LITERATURE_SOURCES,
+  type LiteraturePaper,
+  type LiteratureSearchResponse,
+  type LiteratureSourceId,
+  type PaperLookupResponse,
+  type SearchRuntimeConfig,
+  type WebSearchProviderId,
+  type WebSearchResponse,
+  type WebSearchResultItem,
+} from './search/types';
 export { AgentStore, type AgentStoreOptions } from './agent/AgentStore';
 export { DocumentAgent, type DocumentAgentOptions } from './agent/DocumentAgent';
 export {

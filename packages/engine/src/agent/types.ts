@@ -82,13 +82,15 @@ export interface AgentAttachment {
   createdAt: string;
 }
 
-export type SourceEvidenceMethod = 'read' | 'image' | 'verify' | 'sql' | 'search';
+export type SourceEvidenceMethod = 'read' | 'image' | 'verify' | 'sql' | 'search' | 'web' | 'literature';
 
 export interface SourceEvidenceRecord {
   sourceId: string;
   label: string;
-  kind: 'attachment' | 'document';
+  kind: 'attachment' | 'document' | 'web' | 'paper';
   methods: SourceEvidenceMethod[];
+  /** Optional clickable external URL for web search or academic paper citations. */
+  url?: string;
 }
 
 export interface AgentMessage {
@@ -158,6 +160,8 @@ export interface AgentRunRequest {
   attachmentIds?: string[];
   /** Optional override for interactive latency vs depth (`off` .. `xhigh`). */
   reasoningEffort?: ModelReasoningEffort;
+  /** Enable online web search & academic literature search tools for this turn. */
+  webSearch?: boolean;
 }
 
 export type AgentEvent =

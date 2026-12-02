@@ -18,8 +18,18 @@ import {
   type ModelReasoningEffort,
   type ModelServiceTier,
 } from '@babelpaper/core';
-import { classifyError, parseRetryAfter, type ModelCall, type ModelCallResult, type ModelDriver } from './ModelDriver';
+import {
+  classifyError,
+  parseRetryAfter,
+  type ModelCall,
+  type ModelCallResult,
+  type ModelDriver,
+  type NativeWebSearchCapability,
+  type WebSourceCitation,
+} from './ModelDriver';
 import { estimateInputTokens, IMAGE_INPUT_ALLOWANCE_TOKENS } from './tokens';
+import { runWebSearch } from '../search/webSearch';
+import type { WebSearchResponse } from '../search/types';
 
 export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'openai-compatible' | 'deepseek' | 'stepfun';
 
@@ -151,6 +161,98 @@ async function buildModels(profile: ModelProfile): Promise<{ models: Models; mod
   return { models, model };
 }
 
+function safeHostname(url?: string): string {
+  if (!url) return '';
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function addWebSource(sink: Map<string, WebSourceCitation>, url?: string, title?: string, snippet?: string): void {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const cleanUrl = url.trim();
+  const prev = sink.get(cleanUrl);
+  if (!prev) {
+    sink.set(cleanUrl, {
+      url: cleanUrl,
+      title: (title?.trim() || cleanUrl).slice(0, 160),
+      ...(snippet?.trim() ? { snippet: snippet.trim().slice(0, 300) } : {}),
+    });
+  } else if (title?.trim() && prev.title === prev.url) {
+    prev.title = title.trim().slice(0, 160);
+  }
+}
+
+/** Extracts grounded web URLs from raw provider SSE chunks (OpenAI Responses, Anthropic Messages, Gemini). */
+function extractWebSourcesFromEvent(api: string, event: unknown, sink: Map<string, WebSourceCitation>): void {
+  if (!event || typeof event !== 'object') return;
+  const ev = event as Record<string, any>;
+
+  if (api === 'openai-responses') {
+    if (ev.type === 'response.output_text.annotation.added' && ev.annotation?.type === 'url_citation') {
+      addWebSource(sink, ev.annotation.url, ev.annotation.title);
+    }
+    const items: any[] =
+      ev.type === 'response.output_item.done' && ev.item
+        ? [ev.item]
+        : ev.type === 'response.completed' && Array.isArray(ev.response?.output)
+          ? ev.response.output
+          : [];
+    for (const item of items) {
+      if (Array.isArray(item?.content)) {
+        for (const part of item.content) {
+          if (Array.isArray(part?.annotations)) {
+            for (const ann of part.annotations) {
+              if (ann?.type === 'url_citation') {
+                addWebSource(sink, ann.url, ann.title);
+              }
+            }
+          }
+        }
+      }
+      if (item?.type === 'web_search_call' && Array.isArray(item?.action?.sources)) {
+        for (const src of item.action.sources) {
+          addWebSource(sink, src?.url, src?.title);
+        }
+      }
+    }
+    return;
+  }
+
+  if (api === 'anthropic-messages') {
+    if (ev.type === 'content_block_start' && ev.content_block?.type === 'web_search_tool_result') {
+      const content = ev.content_block.content;
+      if (Array.isArray(content)) {
+        for (const entry of content) {
+          if (entry?.type === 'web_search_result') {
+            addWebSource(sink, entry.url, entry.title);
+          }
+        }
+      }
+    }
+    if (ev.type === 'content_block_delta' && ev.delta?.type === 'citations_delta') {
+      const cit = ev.delta.citation;
+      if (cit?.type === 'web_search_result_location') {
+        addWebSource(sink, cit.url, cit.title, cit.cited_text);
+      }
+    }
+    return;
+  }
+
+  if (api === 'google-generative-ai') {
+    const chunks = ev.candidates?.[0]?.groundingMetadata?.groundingChunks;
+    if (Array.isArray(chunks)) {
+      for (const chunk of chunks) {
+        if (chunk?.web?.uri) {
+          addWebSource(sink, chunk.web.uri, chunk.web.title);
+        }
+      }
+    }
+  }
+}
+
 export class PiModelDriver implements ModelDriver {
   private constructor(
     private readonly models: Models,
@@ -190,6 +292,41 @@ export class PiModelDriver implements ModelDriver {
     return this.piModel.id;
   }
 
+  nativeWebSearchCapability(): NativeWebSearchCapability {
+    if (this.piModel.api === 'openai-responses' || this.piModel.api === 'anthropic-messages') {
+      return 'inline';
+    }
+    if (this.piModel.api === 'google-generative-ai') {
+      return 'subcall';
+    }
+    if (this.isDeepSeekProvider()) {
+      return 'inline';
+    }
+    if (this.isStepFunProvider()) {
+      return this.isStep5() ? 'stepfun-api' : 'inline';
+    }
+    return 'none';
+  }
+
+  async runProviderWebSearch(
+    query: string,
+    maxResults = 8,
+    topic: 'general' | 'research' | 'news' = 'research',
+  ): Promise<WebSearchResponse> {
+    if (!this.isStepFunProvider()) {
+      throw new Error(`${this.piModel.provider} 不支持独立的搜索端点`);
+    }
+    return runWebSearch({
+      provider: 'stepfun',
+      query,
+      apiKey: this.apiKey,
+      baseUrl: this.piModel.baseUrl,
+      maxResults,
+      topic,
+      fetch: this.options.fetch,
+    });
+  }
+
   async call(request: ModelCall): Promise<ModelCallResult> {
     // Conservative local estimate; the provider's tokenizer/image accounting
     // remains authoritative. Never silently truncate a tool conversation.
@@ -217,19 +354,45 @@ export class PiModelDriver implements ModelDriver {
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), timeoutMs);
     try {
-      const result = await this.streamCall(request, AbortSignal.any([request.signal, deadline.signal]), timeoutMs);
+      const combinedSignal = AbortSignal.any([request.signal, deadline.signal]);
+      const attempt = await this.streamCall(request, combinedSignal, timeoutMs);
+      const httpStatus =
+        attempt.status ??
+        Number(/\b(400|422)\b/.exec(attempt.result.error?.message ?? '')?.[1] ?? NaN);
+      if (
+        request.webSearch === 'auto' &&
+        attempt.injectedNativeSearch &&
+        attempt.received === 0 &&
+        attempt.result.stopReason === 'error' &&
+        (httpStatus === 400 || httpStatus === 422) &&
+        !combinedSignal.aborted
+      ) {
+        // Third-party relays may reject server-side web_search tool schemas with HTTP 400/422;
+        // gracefully fall back once without the native search tool parameter so the turn succeeds.
+        const fallback = await this.streamCall({ ...request, webSearch: false }, combinedSignal, timeoutMs);
+        if (deadline.signal.aborted && !request.signal.aborted) {
+          return { ...fallback.result, stopReason: 'error', error: { code: 'network', retryable: true,
+            message: `模型请求在 ${timeoutMs} ms 内未完成` } };
+        }
+        return fallback.result;
+      }
       if (deadline.signal.aborted && !request.signal.aborted) {
-        return { ...result, stopReason: 'error', error: { code: 'network', retryable: true,
+        return { ...attempt.result, stopReason: 'error', error: { code: 'network', retryable: true,
           message: `模型请求在 ${timeoutMs} ms 内未完成` } };
       }
-      return result;
+      return attempt.result;
     } finally { clearTimeout(timer); }
   }
 
-  private async streamCall(request: ModelCall, signal: AbortSignal, timeoutMs: number): Promise<ModelCallResult> {
+  private async streamCall(
+    request: ModelCall,
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<{ result: ModelCallResult; status?: number; received: number; injectedNativeSearch: boolean }> {
     let status: number | undefined;
     let retryAfter: string | undefined;
     let received = 0;
+    const webSources = new Map<string, WebSourceCitation>();
     // Required SDK metadata only; BabelPaper does not calculate monetary usage.
     const model = { ...this.piModel, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     const preset = this.effortPreset ?? inferModelCapabilities(model.provider, model.id).effortPreset;
@@ -247,17 +410,28 @@ export class PiModelDriver implements ModelDriver {
         : undefined;
     const applyServiceTier =
       isOpenAiApi && !this.isStep5() && !this.isDeepSeekFlash() && !!this.serviceTier && this.serviceTier !== 'default';
+
+    const webSearchMode = request.webSearch || false;
+    const cap = this.nativeWebSearchCapability();
+    const shouldInjectNativeSearch =
+      webSearchMode === 'native-only'
+        ? cap === 'inline' || cap === 'subcall'
+        : webSearchMode === 'auto'
+          ? cap === 'inline' || (cap === 'subcall' && (!request.tools || request.tools.length === 0))
+          : false;
+
     const needsPayloadHook =
       this.isStep5() ||
       this.isDeepSeekFlash() ||
       applyServiceTier ||
+      shouldInjectNativeSearch ||
       (model.api === 'openai-responses' && model.input.includes('image'));
 
     const stream = this.models.streamSimple(
       model,
       {
         systemPrompt: request.system,
-        tools: request.tools,
+        tools: webSearchMode === 'native-only' ? undefined : request.tools,
         messages: request.messages ?? [{ role: 'user', content: request.images?.length
           ? [{ type: 'text', text: request.user }, ...request.images.map((i) => ({ type: 'image' as const, ...i }))]
           : request.user, timestamp: Date.now() }],
@@ -272,10 +446,10 @@ export class PiModelDriver implements ModelDriver {
         // The Google adapter rejects a custom fetch.
         fetch: model.api.startsWith('google') ? undefined : this.options.fetch,
         reasoning: piReasoning,
-        // Preserve document pixels on supported vision APIs; translate DeepSeek thinking
-        // and optional OpenAI service_tier cleanly without sending invalid vendor parameters.
+        // Preserve document pixels on supported vision APIs; translate DeepSeek thinking,
+        // optional OpenAI service_tier, and provider-native server-side web search parameters.
         onPayload: needsPayloadHook ? (payload) => {
-          const body = payload as { messages?: Array<{ content?: unknown }>; input?: Array<{ content?: unknown }> };
+          const body = payload as Record<string, any>;
           const deepSeekPatch = this.isDeepSeekFlash()
             ? clampedEffort === 'off'
               ? { thinking: { type: 'disabled' } }
@@ -284,21 +458,64 @@ export class PiModelDriver implements ModelDriver {
                   reasoning_effort: clampedEffort === 'high' || clampedEffort === 'xhigh' || rawEffort === 'medium' ? 'high' : 'low',
                 }
             : {};
-          return {
+          const next: Record<string, any> = {
             ...body,
             ...deepSeekPatch,
             ...(applyServiceTier ? { service_tier: this.serviceTier } : {}),
-            ...(Array.isArray(body.input) ? { input: body.input.map(item => ({ ...item, content: Array.isArray(item.content)
-              ? item.content.map(part => part.type === 'input_image' ? { ...part, detail: 'high' } : part) : item.content })) } : {}),
+            ...(Array.isArray(body.input) ? { input: body.input.map((item: any) => ({ ...item, content: Array.isArray(item.content)
+              ? item.content.map((part: any) => part.type === 'input_image' ? { ...part, detail: 'high' } : part) : item.content })) } : {}),
             ...(body.messages
               ? {
-                  messages: body.messages.map(message => ({ ...message,
-                    content: Array.isArray(message.content) ? message.content.map(part => part.type === 'image_url'
+                  messages: body.messages.map((message: any) => ({ ...message,
+                    content: Array.isArray(message.content) ? message.content.map((part: any) => part.type === 'image_url'
                       ? { ...part, image_url: { ...part.image_url, detail: 'high' } } : part) : message.content })),
                 }
               : {}),
           };
+
+          if (shouldInjectNativeSearch) {
+            if (model.api === 'openai-responses') {
+              const tools = Array.isArray(next.tools) ? [...next.tools] : [];
+              if (!tools.some((t: any) => t?.type === 'web_search' || t?.type === 'web_search_preview')) {
+                tools.push({ type: 'web_search' });
+              }
+              next.tools = tools;
+            } else if (model.api === 'anthropic-messages') {
+              const tools = Array.isArray(next.tools) ? [...next.tools] : [];
+              if (!tools.some((t: any) => typeof t?.type === 'string' && t.type.startsWith('web_search'))) {
+                tools.push({ type: 'web_search_20250305', name: 'web_search', max_uses: 5 });
+              }
+              next.tools = tools;
+            } else if (model.api === 'google-generative-ai') {
+              const cfg = (next.config && typeof next.config === 'object') ? { ...next.config } : {};
+              // Gemini generateContent disallows combining googleSearch with functionDeclarations.
+              cfg.tools = [{ googleSearch: {} }];
+              delete cfg.toolConfig;
+              next.config = cfg;
+            } else if (model.api === 'openai-completions') {
+              const tools = Array.isArray(next.tools) ? [...next.tools] : [];
+              if (this.isDeepSeekProvider()) {
+                if (!tools.some((t: any) => t?.type === 'deepseek_web_search')) {
+                  tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' });
+                }
+                next.tools = tools;
+              } else if (this.isStepFunProvider() && !this.isStep5()) {
+                if (!tools.some((t: any) => t?.type === 'web_search')) {
+                  tools.push({
+                    type: 'web_search',
+                    function: { description: 'Search the internet for up-to-date information.' },
+                  });
+                }
+                next.tools = tools;
+              }
+            }
+          }
+
+          return next;
         } : undefined,
+        onProviderStreamEvent: shouldInjectNativeSearch
+          ? (ev) => extractWebSourcesFromEvent(model.api, ev, webSources)
+          : undefined,
         onResponse: (response) => {
           status = response.status;
           retryAfter = response.headers['retry-after'];
@@ -312,17 +529,31 @@ export class PiModelDriver implements ModelDriver {
       }
     }
     const message = await stream.result();
-    return this.toResult(message, request, received, status, retryAfter);
+    const collectedSources = webSources.size > 0 ? [...webSources.values()] : undefined;
+    return {
+      result: this.toResult(message, request, received, status, retryAfter, collectedSources),
+      status,
+      received,
+      injectedNativeSearch: shouldInjectNativeSearch,
+    };
+  }
+
+  private isStepFunProvider(): boolean {
+    const host = safeHostname(this.piModel.baseUrl);
+    return this.piModel.provider === 'stepfun' || host === 'api.stepfun.com' || host === 'api.stepfun.ai';
+  }
+
+  private isDeepSeekProvider(): boolean {
+    const host = safeHostname(this.piModel.baseUrl);
+    return this.piModel.provider === 'deepseek' || host === 'api.deepseek.com';
   }
 
   private isStep5(): boolean {
-    return this.piModel.id === 'step-5-preview' && (this.piModel.provider === 'stepfun'
-      || ['api.stepfun.com', 'api.stepfun.ai'].includes(new URL(this.piModel.baseUrl).hostname));
+    return this.piModel.id === 'step-5-preview' && this.isStepFunProvider();
   }
 
   private isDeepSeekFlash(): boolean {
-    return this.piModel.id === 'deepseek-flash' && (this.piModel.provider === 'deepseek'
-      || new URL(this.piModel.baseUrl).hostname === 'api.deepseek.com');
+    return this.piModel.id === 'deepseek-flash' && this.isDeepSeekProvider();
   }
 
   private toResult(
@@ -331,6 +562,7 @@ export class PiModelDriver implements ModelDriver {
     receivedChars: number,
     status: number | undefined,
     retryAfter: string | undefined,
+    webSources?: WebSourceCitation[],
   ): ModelCallResult {
     const usage = message.usage;
     const reported = usage.input + usage.output > 0;
@@ -361,6 +593,7 @@ export class PiModelDriver implements ModelDriver {
       outputTokens,
       cacheReadTokens: usage.cacheRead,
       responseId: message.responseId,
+      ...(webSources?.length ? { webSources } : {}),
     };
     switch (message.stopReason) {
       case 'stop':

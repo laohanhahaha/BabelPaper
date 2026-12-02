@@ -26,6 +26,7 @@ import { ModelUnavailableError, type ModelDriver } from '../providers/ModelDrive
 import { PiModelDriver, type ModelProfile, type PiDriverOptions } from '../providers/PiModelDriver';
 import { ProjectBusyError, ProjectStore } from '../store/ProjectStore';
 import { InvalidCommandError } from '../store/validation';
+import type { SearchRuntimeConfig } from '../search/types';
 import { errorMessage, hashOf, sha256 } from '../util';
 import { DocumentSession, type SessionSettings } from './DocumentSession';
 import { RequestGate } from './scheduling';
@@ -38,6 +39,8 @@ export interface EngineConfig {
   layoutEnabled?: boolean;
   sourceRepairEnabled?: boolean;
   visualReviewEnabled?: boolean;
+  /** Runtime web & academic literature search settings + decrypted search API keys. */
+  searchConfig?: SearchRuntimeConfig;
 }
 
 export interface HarnessOptions {
@@ -92,6 +95,10 @@ export class DocumentHarness {
     // setLimit notifies sessions synchronously. Reset/cancel old configuration
     // before it can schedule the first page under the new configuration.
     this.gate.setLimit(config.concurrency);
+  }
+
+  getSearchConfig(): SearchRuntimeConfig | undefined {
+    return this.config.searchConfig;
   }
 
   private settings = (): SessionSettings => {

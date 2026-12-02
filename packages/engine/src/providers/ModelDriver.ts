@@ -7,6 +7,15 @@
 
 import type { ErrorCode, ModelReasoningEffort } from '@babelpaper/core';
 import type { AssistantMessage, Message, Tool } from '@earendil-works/pi-ai';
+import type { WebSearchResponse } from '../search/types';
+
+export interface WebSourceCitation {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
+export type NativeWebSearchCapability = 'inline' | 'subcall' | 'stepfun-api' | 'none';
 
 export interface ModelCall {
   system: string;
@@ -17,6 +26,12 @@ export interface ModelCall {
   tools?: Tool[];
   maxOutputTokens: number;
   reasoningEffort?: ModelReasoningEffort;
+  /**
+   * Provider-native server-side web search mode:
+   * - `'auto'`: inject native web search alongside custom tools where supported.
+   * - `'native-only'`: run native search with zero custom function declarations (e.g. Gemini `googleSearch`).
+   */
+  webSearch?: 'auto' | 'native-only' | false;
   /** Per-request deadline, also bounded by the model profile's configured ceiling. */
   timeoutMs?: number;
   signal: AbortSignal;
@@ -38,12 +53,18 @@ export interface ModelCallResult {
   cacheReadTokens: number;
   responseId?: string;
   assistant?: AssistantMessage;
+  /** Grounded web URLs emitted by provider-native server-side web search. */
+  webSources?: WebSourceCitation[];
 }
 
 export interface ModelDriver {
   readonly provider: string;
   readonly model: string;
   call(request: ModelCall): Promise<ModelCallResult>;
+  /** Reports how this driver supports provider-native web search with zero extra API key. */
+  nativeWebSearchCapability?(): NativeWebSearchCapability;
+  /** Executes provider-owned search endpoint (e.g. StepFun `/v1/search`) using the driver's own API key. */
+  runProviderWebSearch?(query: string, maxResults?: number, topic?: 'general' | 'research' | 'news'): Promise<WebSearchResponse>;
 }
 
 /** Maps a provider failure to an error code and retry decision. */

@@ -17,6 +17,10 @@ import { SearchIndex } from '../index/SearchIndex';
 import type { ManagedLibrary } from '../library/ManagedLibrary';
 import { pdfLoader as defaultPdfLoader, type DocumentLoader } from '../pdf/source';
 import { FakeModelDriver } from '../providers/FakeModelDriver';
+import type { ModelDriver } from '../providers/ModelDriver';
+import { lookupPaper, searchLiterature } from '../search/literatureSearch';
+import { runWebSearch } from '../search/webSearch';
+import type { LiteratureSourceId, WebSearchProviderId } from '../search/types';
 import { errorMessage, newId } from '../util';
 import type { AgentStore } from './AgentStore';
 import {
@@ -259,6 +263,57 @@ const AGENT_TOOLS: Tool[] = [
   ),
 ];
 
+const LITERATURE_TOOLS: Tool[] = [
+  toolDef(
+    'search_literature',
+    'Search authoritative academic literature databases online (OpenAlex, arXiv, Semantic Scholar, Crossref, PubMed) for related papers, latest follow-up works, benchmarks, baselines, and DOI/arXiv PDFs. Returns titles, authors, venues, years, citation counts, abstracts, and clickable URLs.',
+    {
+      query: { type: 'string', description: 'Academic search query (paper title, method name, keywords, or arXiv syntax).' },
+      source: {
+        type: 'string',
+        enum: ['auto', 'openalex', 'arxiv', 'semantic_scholar', 'crossref', 'pubmed'],
+        description: 'Target literature engine ("auto" searches OpenAlex + arXiv + Semantic Scholar in parallel and deduplicates). Default "auto".',
+      },
+      yearFrom: { type: 'integer', minimum: 1900, maximum: 2100, description: 'Optional lower publication year filter (e.g. 2023).' },
+      limit: { type: 'integer', minimum: 1, maximum: 15, description: 'Maximum papers to return (default 8).' },
+    },
+    ['query'],
+  ),
+  toolDef(
+    'lookup_paper',
+    'Look up an exact paper by DOI (e.g. "10.1109/ICCV51070.2023.01211"), arXiv ID (e.g. "2302.13800"), Semantic Scholar paperId, or exact title. Optionally retrieves top cited references and recent citing papers to trace lineage.',
+    {
+      identifier: { type: 'string', description: 'DOI, arXiv ID, Semantic Scholar ID, or exact paper title.' },
+      includeCitations: { type: 'boolean', description: 'Also retrieve top papers that cite this work (default false).' },
+      includeReferences: { type: 'boolean', description: 'Also retrieve key references cited by this work (default false).' },
+      limit: { type: 'integer', minimum: 1, maximum: 15, description: 'Max references/citations to return when enabled (default 8).' },
+    },
+    ['identifier'],
+  ),
+];
+
+const WEB_SEARCH_TOOL: Tool = toolDef(
+  'web_search',
+  'Search the live web for real-time technical documentation, official errata, GitHub repositories, software releases, benchmarks, or news beyond the current PDF. Returns titles, snippets, and clickable source URLs.',
+  {
+    query: { type: 'string', description: 'Search query string.' },
+    topic: {
+      type: 'string',
+      enum: ['general', 'research', 'news'],
+      description: 'Search focus: "research" (technical/academic), "general", or "news". Default "research".',
+    },
+    maxResults: { type: 'integer', minimum: 1, maximum: 12, description: 'Maximum web results to return (default 6).' },
+  },
+  ['query'],
+);
+
+const ONLINE_SEARCH_GUIDANCE = `
+
+联网与学术文献检索规范（当前轮次已开启联网）：
+- **严格区分「当前文档事实」与「外部联网/文献来源」**：主文档原文结论用 \`[p.页码]\` 标注；外部联网结果与检索到的论文必须使用 Markdown 链接 \`[标题](URL)\` 明确标注出处（附年份/会议/被引数）。
+- **优先使用学术文献工具查论文**：查相关论文、参考文献详情、DOI、arXiv 预印本、最新后续工作或被引图谱时，优先调用 \`search_literature\` / \`lookup_paper\`，绝不凭记忆编造论文标题、作者、年份、DOI 或 arXiv 编号。
+- **实时工程信息与代码仓库**：查开源代码仓库、最新固件/勘误公告或行业动态时，调用联网搜索并核验链接。`;
+
 const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻译 Agent（面向学术论文与 1000–5000 页超长芯片/工程技术手册）。你的使用者是严谨的工程师与研究者，任何编造的寄存器地址、位域偏移、引脚编号、电气极限或实验数据都会导致严重后果。
 
 强制执行四步抗幻觉检索闭环：
@@ -340,6 +395,14 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
       return args.sql ? 'SQL 精确查询上传表格' : `检索上传表格 “${String(args.search ?? '')}”`;
     case 'inspect_attachment':
       return args.page ? `高清查看参考 PDF 第 ${String(args.page)} 页` : '高清查看上传图片/附件';
+    case 'search_literature': {
+      const src = args.source && args.source !== 'auto' ? ` [${String(args.source)}]` : '';
+      return `文献检索${src} “${String(args.query ?? '')}”`;
+    }
+    case 'lookup_paper':
+      return `论文查证 “${String(args.identifier ?? '')}”`;
+    case 'web_search':
+      return `联网搜索 “${String(args.query ?? '')}”`;
     default:
       return name;
   }
@@ -355,14 +418,21 @@ function evidenceMapToRecords(map: Map<number, Set<EvidenceMethod>>): PageEviden
     }));
 }
 
-function sourceEvidenceMapToRecords(
-  map: Map<string, { label: string; kind: 'attachment' | 'document'; methods: Set<SourceEvidenceMethod> }>,
-): SourceEvidenceRecord[] {
-  const order: SourceEvidenceMethod[] = ['sql', 'read', 'image', 'search', 'verify'];
+type SourceEvidenceKind = 'attachment' | 'document' | 'web' | 'paper';
+type SourceEvidenceMapEntry = {
+  label: string;
+  kind: SourceEvidenceKind;
+  url?: string;
+  methods: Set<SourceEvidenceMethod>;
+};
+
+function sourceEvidenceMapToRecords(map: Map<string, SourceEvidenceMapEntry>): SourceEvidenceRecord[] {
+  const order: SourceEvidenceMethod[] = ['sql', 'read', 'image', 'search', 'verify', 'literature', 'web'];
   return [...map.entries()].map(([sourceId, entry]) => ({
     sourceId,
     label: entry.label,
     kind: entry.kind,
+    ...(entry.url ? { url: entry.url } : {}),
     methods: order.filter((m) => entry.methods.has(m)),
   }));
 }
@@ -421,7 +491,7 @@ export class DocumentAgent {
     const toolTraces: AgentToolTrace[] = [];
     const artifactIds: string[] = [];
     const evidenceMap = new Map<number, Set<EvidenceMethod>>();
-    const sourceEvidenceMap = new Map<string, { label: string; kind: 'attachment' | 'document'; methods: Set<SourceEvidenceMethod> }>();
+    const sourceEvidenceMap = new Map<string, SourceEvidenceMapEntry>();
 
     const recordEvidence = (pageIndex: number, method: EvidenceMethod) => {
       let set = evidenceMap.get(pageIndex);
@@ -432,11 +502,19 @@ export class DocumentAgent {
       set.add(method);
     };
 
-    const recordSourceEvidence = (sourceId: string, label: string, kind: 'attachment' | 'document', method: SourceEvidenceMethod) => {
+    const recordSourceEvidence = (
+      sourceId: string,
+      label: string,
+      kind: SourceEvidenceKind,
+      method: SourceEvidenceMethod,
+      url?: string,
+    ) => {
       let entry = sourceEvidenceMap.get(sourceId);
       if (!entry) {
-        entry = { label, kind, methods: new Set<SourceEvidenceMethod>() };
+        entry = { label, kind, ...(url ? { url } : {}), methods: new Set<SourceEvidenceMethod>() };
         sourceEvidenceMap.set(sourceId, entry);
+      } else if (url && !entry.url) {
+        entry.url = url;
       }
       entry.methods.add(method);
     };
@@ -463,9 +541,25 @@ export class DocumentAgent {
       const sessionAttachments = this.store.listAttachments(session.docId, agentSession.id);
       const contextBanner = this.buildUserTurnContext(session, request, sessionAttachments, turnAttachmentIds);
       const compacted = compactConversationHistory(history, 12_000);
+      const webSearchEnabled = Boolean(request.webSearch);
+      const searchConfig = this.harness.getSearchConfig();
+      const configuredWebProvider = searchConfig?.webProvider ?? 'native';
+      const nativeCapability = driver.nativeWebSearchCapability?.() ?? 'none';
+      const useInlineNativeSearch =
+        webSearchEnabled && configuredWebProvider === 'native' && nativeCapability === 'inline';
+
+      // Avoid registering a duplicate custom `web_search` function when the provider
+      // natively injects its own server-side `web_search` tool (e.g. OpenAI Responses / Anthropic / DeepSeek).
+      const activeTools: Tool[] = webSearchEnabled
+        ? useInlineNativeSearch
+          ? [...AGENT_TOOLS, ...LITERATURE_TOOLS]
+          : [...AGENT_TOOLS, ...LITERATURE_TOOLS, WEB_SEARCH_TOOL]
+        : AGENT_TOOLS;
+
+      const baseSystem = webSearchEnabled ? `${AGENT_SYSTEM_PROMPT}${ONLINE_SEARCH_GUIDANCE}` : AGENT_SYSTEM_PROMPT;
       const effectiveSystem = compacted.foldedSummary
-        ? `${AGENT_SYSTEM_PROMPT}\n\n## 早期会话上下文摘要\n${compacted.foldedSummary}`
-        : AGENT_SYSTEM_PROMPT;
+        ? `${baseSystem}\n\n## 早期会话上下文摘要\n${compacted.foldedSummary}`
+        : baseSystem;
 
       const messages: Message[] = [];
       for (const m of compacted.recentMessages) {
@@ -516,7 +610,8 @@ export class DocumentAgent {
           system: effectiveSystem,
           user: '',
           messages,
-          tools: AGENT_TOOLS,
+          tools: activeTools,
+          webSearch: useInlineNativeSearch ? 'auto' : false,
           reasoningEffort: effort,
           maxOutputTokens: 16_384,
           timeoutMs: 180_000,
@@ -532,6 +627,12 @@ export class DocumentAgent {
         }
         if (result.stopReason === 'error') {
           throw new Error(result.error?.message ?? '模型调用失败');
+        }
+
+        if (result.webSources?.length) {
+          for (const src of result.webSources.slice(0, 12)) {
+            recordSourceEvidence(src.url, src.title, 'web', 'web', src.url);
+          }
         }
 
         const assistantMsg = result.assistant;
@@ -575,6 +676,8 @@ export class DocumentAgent {
               artifactIds,
               recordEvidence,
               recordSourceEvidence,
+              driver,
+              controller.signal,
             );
             trace.status = 'done';
             trace.durationMs = Date.now() - started;
@@ -713,7 +816,15 @@ export class DocumentAgent {
     emit: (event: AgentEvent) => void,
     artifactIds: string[],
     recordEvidence: (pageIndex: number, method: EvidenceMethod) => void,
-    recordSourceEvidence: (sourceId: string, label: string, kind: 'attachment' | 'document', method: SourceEvidenceMethod) => void,
+    recordSourceEvidence: (
+      sourceId: string,
+      label: string,
+      kind: SourceEvidenceKind,
+      method: SourceEvidenceMethod,
+      url?: string,
+    ) => void,
+    driver?: ModelDriver,
+    signal?: AbortSignal,
   ): Promise<{ preview: string; content: ToolResultMessage['content'] }> {
     const pageCount = session.info.pageCount;
 
@@ -1322,6 +1433,200 @@ export class DocumentAgent {
         }
 
         throw new Error(`找不到指定附件或文档：${sourceId}`);
+      }
+
+      case 'search_literature': {
+        const query = String(args.query ?? '').trim();
+        if (!query) throw new Error('文献检索关键词不能为空');
+        const searchCfg = this.harness.getSearchConfig();
+        const rawSource = typeof args.source === 'string' ? args.source : 'auto';
+        const validSources = new Set(['auto', 'openalex', 'arxiv', 'semantic_scholar', 'crossref', 'pubmed']);
+        const source = (validSources.has(rawSource) ? rawSource : 'auto') as LiteratureSourceId | 'auto';
+        const limit = Math.max(1, Math.min(15, Number(args.limit ?? searchCfg?.maxResults ?? 8)));
+        const yearFrom = args.yearFrom !== undefined ? Math.trunc(Number(args.yearFrom)) : undefined;
+
+        const resp = await searchLiterature(
+          {
+            query,
+            source,
+            limit,
+            yearFrom,
+            enabledSources: searchCfg?.literatureSources,
+          },
+          {
+            fetch: searchCfg?.fetch,
+            semanticScholarApiKey: searchCfg?.apiKeys?.semantic_scholar,
+          },
+        );
+        for (const paper of resp.papers.slice(0, 6)) {
+          const shortTitle = paper.year ? `${paper.title.slice(0, 40)} (${paper.year})` : paper.title.slice(0, 44);
+          recordSourceEvidence(paper.id, shortTitle, 'paper', 'literature', paper.url || paper.pdfUrl);
+        }
+        return {
+          preview: `${resp.papers.length} 篇文献（${resp.sourcesQueried.join(' · ')}）`,
+          content: [{ type: 'text', text: JSON.stringify(resp) }],
+        };
+      }
+
+      case 'lookup_paper': {
+        const identifier = String(args.identifier ?? '').trim();
+        if (!identifier) throw new Error('请提供 DOI、arXiv 编号或论文标题');
+        const searchCfg = this.harness.getSearchConfig();
+        const limit = Math.max(1, Math.min(15, Number(args.limit ?? 8)));
+        const resp = await lookupPaper(
+          {
+            identifier,
+            includeCitations: Boolean(args.includeCitations),
+            includeReferences: Boolean(args.includeReferences),
+            limit,
+          },
+          {
+            fetch: searchCfg?.fetch,
+            semanticScholarApiKey: searchCfg?.apiKeys?.semantic_scholar,
+          },
+        );
+        if (resp.paper) {
+          const p = resp.paper;
+          const shortTitle = p.year ? `${p.title.slice(0, 40)} (${p.year})` : p.title.slice(0, 44);
+          recordSourceEvidence(p.id, shortTitle, 'paper', 'literature', p.url || p.pdfUrl);
+        }
+        return {
+          preview: resp.paper
+            ? `已定位《${resp.paper.title.slice(0, 32)}》${resp.paper.citationCount !== undefined ? ` · 被引 ${resp.paper.citationCount}` : ''}`
+            : '未查到精确匹配文献',
+          content: [{ type: 'text', text: JSON.stringify(resp) }],
+        };
+      }
+
+      case 'web_search': {
+        const query = String(args.query ?? '').trim();
+        if (!query) throw new Error('联网搜索关键词不能为空');
+        const searchCfg = this.harness.getSearchConfig();
+        const maxResults = Math.max(1, Math.min(12, Number(args.maxResults ?? searchCfg?.maxResults ?? 6)));
+        const topic = args.topic === 'general' || args.topic === 'news' ? args.topic : 'research';
+        const configuredProvider = searchCfg?.webProvider ?? 'native';
+        const keys = searchCfg?.apiKeys ?? {};
+
+        const pickConfiguredKeyProvider = (): Exclude<WebSearchProviderId, 'native'> | null => {
+          if (configuredProvider !== 'native' && keys[configuredProvider]) return configuredProvider;
+          for (const candidate of ['tavily', 'exa', 'serper', 'brave', 'bocha'] as const) {
+            if (keys[candidate]) return candidate;
+          }
+          return null;
+        };
+
+        const byokProvider =
+          configuredProvider !== 'native' && keys[configuredProvider] ? configuredProvider : null;
+
+        // 1. Explicit BYOK search provider takes precedence when chosen by the user.
+        if (byokProvider) {
+          const resp = await runWebSearch({
+            provider: byokProvider,
+            query,
+            apiKey: keys[byokProvider]!,
+            maxResults,
+            topic,
+            fetch: searchCfg?.fetch,
+          });
+          for (const item of resp.results.slice(0, 6)) {
+            recordSourceEvidence(item.url, item.title.slice(0, 44), 'web', 'web', item.url);
+          }
+          return {
+            preview: `${resp.provider} 返回 ${resp.results.length} 条网页结果`,
+            content: [{ type: 'text', text: JSON.stringify(resp) }],
+          };
+        }
+
+        // 2. StepFun `step-5-preview`: dedicated `/v1/search` using the user's StepFun key.
+        if (driver?.nativeWebSearchCapability?.() === 'stepfun-api' && driver.runProviderWebSearch) {
+          const resp = await driver.runProviderWebSearch(query, maxResults, topic);
+          for (const item of resp.results.slice(0, 6)) {
+            recordSourceEvidence(item.url, item.title.slice(0, 44), 'web', 'web', item.url);
+          }
+          return {
+            preview: `StepFun 搜索返回 ${resp.results.length} 条结果`,
+            content: [{ type: 'text', text: JSON.stringify(resp) }],
+          };
+        }
+
+        // 3. Google Gemini native Google Search grounding via zero-function-declaration sub-call.
+        if (driver?.nativeWebSearchCapability?.() === 'subcall') {
+          let groundedText = '';
+          const sub = await driver.call({
+            system: 'Use Google Search to answer the query concisely and factually with exact dates, numbers, and source references.',
+            user: query,
+            webSearch: 'native-only',
+            maxOutputTokens: 2048,
+            timeoutMs: 45_000,
+            signal: signal ?? new AbortController().signal,
+            onText: (d) => {
+              groundedText += d;
+            },
+          });
+          if (sub.stopReason === 'error') {
+            throw new Error(`Gemini 原生搜索失败：${sub.error?.message ?? '未知错误'}`);
+          }
+          const sources = sub.webSources ?? [];
+          for (const src of sources.slice(0, 8)) {
+            recordSourceEvidence(src.url, src.title.slice(0, 44), 'web', 'web', src.url);
+          }
+          return {
+            preview: `Google Search 返回 ${sources.length} 条核验来源`,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  provider: 'Google Search (Gemini Native)',
+                  query,
+                  answer: groundedText.trim(),
+                  results: sources.map((s) => ({ title: s.title, url: s.url, snippet: s.snippet ?? '' })),
+                }),
+              },
+            ],
+          };
+        }
+
+        // 4. Fallback to any configured BYOK search engine key.
+        const fallbackKeyProvider = pickConfiguredKeyProvider();
+        if (fallbackKeyProvider) {
+          const resp = await runWebSearch({
+            provider: fallbackKeyProvider,
+            query,
+            apiKey: keys[fallbackKeyProvider]!,
+            maxResults,
+            topic,
+            fetch: searchCfg?.fetch,
+          });
+          for (const item of resp.results.slice(0, 6)) {
+            recordSourceEvidence(item.url, item.title.slice(0, 44), 'web', 'web', item.url);
+          }
+          return {
+            preview: `${resp.provider} 返回 ${resp.results.length} 条网页结果`,
+            content: [{ type: 'text', text: JSON.stringify(resp) }],
+          };
+        }
+
+        // 5. No general search key configured on a relay/compatible endpoint: fall back cleanly to open academic literature search.
+        const lit = await searchLiterature(
+          { query, source: 'auto', limit: Math.min(6, maxResults), enabledSources: searchCfg?.literatureSources },
+          { fetch: searchCfg?.fetch, semanticScholarApiKey: keys.semantic_scholar },
+        );
+        for (const p of lit.papers.slice(0, 4)) {
+          recordSourceEvidence(p.id, p.title.slice(0, 44), 'paper', 'literature', p.url || p.pdfUrl);
+        }
+        return {
+          preview: `未配置通用搜索 Key，已回退开放学术文献检索（${lit.papers.length} 篇）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                notice:
+                  '当前自定义兼容模型未启用原生联网且未配置通用搜索 API Key，已自动回退到开放学术文献检索引擎；如需通用网页搜索，请在「设置 → 联网与文献」配置 Tavily / Exa / Brave / Serper / 博查 任一 API Key。',
+                papers: lit.papers,
+              }),
+            },
+          ],
+        };
       }
 
       default:
