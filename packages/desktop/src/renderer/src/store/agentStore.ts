@@ -15,6 +15,7 @@ import type {
   AgentSession,
   AgentToolTrace,
   AgentUiAction,
+  SkillDefinition,
   WorkspaceDocument,
 } from '@babelpaper/engine';
 import {
@@ -23,6 +24,7 @@ import {
   fetchManagedDocPdf,
   hasEngineApi,
   listAgentAttachments,
+  listAgentSkills,
   listWebPapers,
   searchDocText,
   uploadAgentAttachment,
@@ -66,6 +68,9 @@ export interface AgentWorkspaceState {
   attachedSelection: AttachedSelection | null;
   reasoningEffort: ModelReasoningEffort;
   webSearchEnabled: boolean;
+  skills: SkillDefinition[];
+  activeSkillId: string | null;
+  memoryRefreshToken: number;
   searchQuery: string;
   searchMode: WebSearchMode;
   searchResult: WebSearchResult | null;
@@ -90,6 +95,8 @@ export interface AgentWorkspaceState {
   setAttachedSelection(sel: AttachedSelection | null): void;
   setReasoningEffort(effort: ModelReasoningEffort): void;
   setWebSearchEnabled(enabled: boolean): void;
+  loadSkills(): Promise<void>;
+  setActiveSkillId(skillId: string | null): void;
   askAboutSelection(sel: AttachedSelection, defaultPrompt?: string): void;
   setSearchMode(mode: WebSearchMode): void;
   runSearch(query: string, mode?: WebSearchMode): Promise<void>;
@@ -115,6 +122,9 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
   attachedSelection: null,
   reasoningEffort: 'medium',
   webSearchEnabled: true,
+  skills: [],
+  activeSkillId: null,
+  memoryRefreshToken: 0,
   searchQuery: '',
   searchMode: 'auto',
   searchResult: null,
@@ -122,8 +132,22 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
 
   async loadLibrary() {
     if (!hasEngineApi) return;
-    const [papers] = await Promise.all([listWebPapers().catch(() => []), get().refreshWorkspace()]);
+    const [papers] = await Promise.all([listWebPapers().catch(() => []), get().refreshWorkspace(), get().loadSkills()]);
     set({ library: papers });
+  },
+
+  async loadSkills() {
+    if (!hasEngineApi) return;
+    const skills = await listAgentSkills().catch(() => []);
+    set((s) => ({
+      skills,
+      activeSkillId:
+        s.activeSkillId && skills.some((sk) => sk.id === s.activeSkillId && sk.enabled) ? s.activeSkillId : null,
+    }));
+  },
+
+  setActiveSkillId(skillId) {
+    set({ activeSkillId: skillId });
   },
 
   async refreshWorkspace() {
@@ -225,6 +249,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
       searchResult: null,
     });
     void get().refreshWorkspace();
+    if (get().skills.length === 0) void get().loadSkills();
   },
 
   async createSession(docId, title = '新对话') {
@@ -278,6 +303,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
       set({ sessions: remaining });
     }
     void get().refreshWorkspace();
+    if (get().skills.length === 0) void get().loadSkills();
   },
 
   async uploadAttachments(rawFiles) {
@@ -341,8 +367,9 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
     const selection = get().attachedSelection ?? undefined;
     const reasoningEffort = get().reasoningEffort;
     const webSearch = get().webSearchEnabled;
+    const skillId = get().activeSkillId ?? undefined;
 
-    set({ composerDraft: '', attachedSelection: null, stagedAttachmentIds: [], runError: null });
+    set({ composerDraft: '', attachedSelection: null, stagedAttachmentIds: [], activeSkillId: null, runError: null });
 
     const abort = new AbortController();
     activeAbort = abort;
@@ -351,7 +378,16 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
       const res = await engineApiFetch(`/api/web/agent/sessions/${encodeURIComponent(sessionId)}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ docId, prompt, currentPage, selection, attachmentIds, reasoningEffort, webSearch }),
+        body: JSON.stringify({
+          docId,
+          prompt,
+          currentPage,
+          selection,
+          attachmentIds,
+          reasoningEffort,
+          webSearch,
+          ...(skillId ? { skillId } : {}),
+        }),
         signal: abort.signal,
       });
       if (!res.ok || !res.body) {
@@ -466,6 +502,12 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
                 break;
               case 'control_view':
                 applyControlView(event.action);
+                break;
+              case 'open_artifact':
+                set({ openArtifactId: event.action.artifactId });
+                break;
+              case 'memories_updated':
+                set((s) => ({ memoryRefreshToken: s.memoryRefreshToken + 1 }));
                 break;
             }
             break;

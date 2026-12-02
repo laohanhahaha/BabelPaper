@@ -22,6 +22,10 @@ import {
   pdfLoader,
   summarizeAttachmentBytes,
   type AgentRunRequest,
+  type MemoryLayer,
+  type PresentationTheme,
+  type SaveCustomSkillInput,
+  type UpsertMemoryInput,
 } from '@babelpaper/engine';
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -279,6 +283,27 @@ export async function startLocalApiServer(deps: {
           sendJson(res, 200, session.getStats());
           return;
         }
+        if (req.method === 'GET' && action === 'crop') {
+          const pageIndex = Math.max(0, Math.min(Math.max(0, session.info.pageCount - 1), Math.trunc(Number(url.searchParams.get('page') ?? 0))));
+          const regionParam = url.searchParams.get('region');
+          let region: [number, number, number, number] | undefined;
+          if (regionParam) {
+            const parts = regionParam.split(',').map((s) => Number(s.trim()));
+            if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+              region = [parts[0]!, parts[1]!, parts[2]!, parts[3]!];
+            }
+          }
+          const rendered = await session.previewPageImage(pageIndex, region);
+          const png = Buffer.from(rendered.data, 'base64');
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': rendered.mimeType || 'image/png',
+            'Content-Length': String(png.byteLength),
+            'Cache-Control': 'private, max-age=300',
+          });
+          res.end(png);
+          return;
+        }
       }
 
       // ------------------------------------------------ Document Agent APIs
@@ -342,6 +367,7 @@ export async function startLocalApiServer(deps: {
                 attachmentIds: body.attachmentIds,
                 reasoningEffort: body.reasoningEffort,
                 webSearch: Boolean(body.webSearch),
+                ...(body.skillId ? { skillId: body.skillId } : {}),
               },
               (event) => {
                 if (event.type === 'run_start') activeRunId = event.runId;
@@ -369,11 +395,118 @@ export async function startLocalApiServer(deps: {
         return;
       }
 
-      if (req.method === 'DELETE' && path.startsWith('/api/web/agent/artifacts/')) {
-        const artifactId = decodeURIComponent(path.slice('/api/web/agent/artifacts/'.length));
-        store.deleteArtifact(artifactId);
-        sendJson(res, 200, { ok: true });
-        return;
+      if (path.startsWith('/api/web/agent/artifacts/')) {
+        const rest = path.slice('/api/web/agent/artifacts/'.length).split('/');
+        const artifactId = decodeURIComponent(rest[0] ?? '');
+        const sub = rest[1] ?? '';
+        if (req.method === 'GET' && sub === 'pptx') {
+          const rawTheme = url.searchParams.get('theme');
+          const themeOverride: PresentationTheme | undefined =
+            rawTheme === 'academic' || rawTheme === 'dark' || rawTheme === 'minimal' ? rawTheme : undefined;
+          const exported = await agent.exportArtifactToPptx(artifactId, themeOverride);
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(exported.fileName)}`,
+            'Content-Length': String(exported.buffer.byteLength),
+            'Cache-Control': 'no-store',
+          });
+          res.end(Buffer.from(exported.buffer));
+          return;
+        }
+        if (req.method === 'DELETE' && !sub) {
+          store.deleteArtifact(artifactId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // ------------------------------------------- 3-Layer Memory Engine APIs
+
+      if (path === '/api/web/agent/memories') {
+        if (req.method === 'GET') {
+          const docId = url.searchParams.get('docId') || undefined;
+          const rawLayer = url.searchParams.get('layer');
+          const layer: MemoryLayer | undefined =
+            rawLayer === 'profile' || rawLayer === 'episodic' || rawLayer === 'document' ? rawLayer : undefined;
+          const q = (url.searchParams.get('q') ?? '').trim();
+          const includeGlobal = url.searchParams.get('includeGlobal') !== '0';
+          const memories = q
+            ? store.memory.recall(q, { docId: docId ?? null, layers: layer ? [layer] : undefined, limit: 40 })
+            : store.memory.list({ docId, layer, includeGlobal, limit: 120 });
+          sendJson(res, 200, {
+            memories,
+            behaviorStats: store.memory.listBehaviorStats(12),
+          });
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as UpsertMemoryInput;
+          const memory = store.memory.upsert({
+            ...body,
+            source: body.source ?? 'user',
+          });
+          sendJson(res, 200, { memory });
+          return;
+        }
+      }
+
+      if (path.startsWith('/api/web/agent/memories/')) {
+        const memoryId = decodeURIComponent(path.slice('/api/web/agent/memories/'.length));
+        if (req.method === 'PATCH') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as Record<string, unknown>;
+          const updated = store.memory.update(memoryId, {
+            ...(typeof body.content === 'string' ? { content: body.content } : {}),
+            ...(typeof body.category === 'string' ? { category: body.category } : {}),
+            ...(Array.isArray(body.tags) ? { tags: body.tags.map(String) } : {}),
+            ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+            ...(typeof body.confidence === 'number' ? { confidence: body.confidence } : {}),
+          });
+          if (!updated) {
+            sendJson(res, 404, { error: 'Memory not found' });
+            return;
+          }
+          sendJson(res, 200, { memory: updated });
+          return;
+        }
+        if (req.method === 'DELETE') {
+          sendJson(res, 200, { deleted: store.memory.delete(memoryId) });
+          return;
+        }
+      }
+
+      // -------------------------------------- Progressive Disclosure Skills API
+
+      if (path === '/api/web/agent/skills') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, { skills: agent.skills.listDefinitions() });
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as SaveCustomSkillInput;
+          const skill = agent.skills.saveCustomSkill(body);
+          sendJson(res, 200, { skill, skills: agent.skills.listDefinitions() });
+          return;
+        }
+      }
+
+      if (path.startsWith('/api/web/agent/skills/')) {
+        const skillId = decodeURIComponent(path.slice('/api/web/agent/skills/'.length));
+        if (req.method === 'PATCH') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as { enabled?: boolean };
+          const updated = agent.skills.setSkillEnabled(skillId, Boolean(body.enabled));
+          if (!updated) {
+            sendJson(res, 404, { error: 'Skill not found' });
+            return;
+          }
+          sendJson(res, 200, { skill: updated, skills: agent.skills.listDefinitions() });
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const deleted = agent.skills.deleteCustomSkill(skillId);
+          sendJson(res, 200, { deleted, skills: agent.skills.listDefinitions() });
+          return;
+        }
       }
 
       if (path === '/api/web/agent/attachments') {

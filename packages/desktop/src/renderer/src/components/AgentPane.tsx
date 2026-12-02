@@ -31,6 +31,7 @@ import {
   IconMinimizeCapsule,
   IconPlus,
   IconReticle,
+  IconSparkle,
   IconStop,
   IconTable,
 } from './icons';
@@ -84,6 +85,16 @@ function ToolTraceList({ traces }: { traces: AgentToolTrace[] }) {
     </div>
   );
 }
+
+const ARTIFACT_KIND_LABELS: Record<string, string> = {
+  summary: '摘要',
+  table: '表格',
+  glossary: '术语表',
+  notes: '笔记',
+  analysis: '深度解析',
+  walkthrough: '交互导读',
+  presentation: '演示 PPT',
+};
 
 const EVIDENCE_METHOD_LABEL: Record<string, string> = {
   read: '精读',
@@ -164,9 +175,14 @@ function MessageCard({
               <IconArtifact size={15} />
               <div className="agent-artifact-meta">
                 <strong>{art.title}</strong>
-                <span>Artifact · {art.citations.length > 0 ? `引用 ${art.citations.length} 页` : art.kind}</span>
+                <span>
+                  {ARTIFACT_KIND_LABELS[art.kind] ?? art.kind}
+                  {art.citations.length > 0 ? ` · 引用 ${art.citations.length} 页` : ''}
+                </span>
               </div>
-              <span className="agent-artifact-open">查看</span>
+              <span className="agent-artifact-open">
+                {art.kind === 'walkthrough' ? '开始导读' : art.kind === 'presentation' ? '预览/下载 PPT' : '查看'}
+              </span>
             </button>
           ))}
         </div>
@@ -285,9 +301,13 @@ export function AgentPane({
   const draft = useAgentStore((s) => s.composerDraft);
   const attached = useAgentStore((s) => s.attachedSelection);
   const webSearch = useAgentStore((s) => s.webSearchEnabled);
+  const skills = useAgentStore((s) => s.skills);
+  const activeSkillId = useAgentStore((s) => s.activeSkillId);
   const setDraft = useAgentStore((s) => s.setComposerDraft);
   const setAttached = useAgentStore((s) => s.setAttachedSelection);
   const setWebSearch = useAgentStore((s) => s.setWebSearchEnabled);
+  const setActiveSkillId = useAgentStore((s) => s.setActiveSkillId);
+  const loadSkills = useAgentStore((s) => s.loadSkills);
   const uploadAttachments = useAgentStore((s) => s.uploadAttachments);
   const unstageAttachment = useAgentStore((s) => s.unstageAttachment);
   const removeAttachment = useAgentStore((s) => s.removeAttachment);
@@ -296,9 +316,41 @@ export function AgentPane({
 
   const [draggingComposer, setDraggingComposer] = useState(false);
   const [previewImg, setPreviewImg] = useState<AgentAttachment | null>(null);
+  const [skillMenuOpen, setSkillMenuOpen] = useState(false);
+  const [slashIdx, setSlashIdx] = useState(0);
   const streamRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const skillMenuRef = useRef<HTMLDivElement>(null);
+
+  const enabledSkills = skills.filter((sk) => sk.enabled);
+  const activeSkill = activeSkillId ? (enabledSkills.find((sk) => sk.id === activeSkillId) ?? null) : null;
+  const slashQueryMatch = /^\/([a-z0-9_-]*)$/i.exec(draft.trimStart());
+  const slashMatches = slashQueryMatch
+    ? enabledSkills.filter((sk) => {
+        const q = slashQueryMatch[1]!.toLowerCase();
+        return !q || sk.slashCommand.slice(1).toLowerCase().includes(q) || sk.name.toLowerCase().includes(q);
+      })
+    : [];
+
+  useEffect(() => {
+    if (skills.length === 0) void loadSkills();
+  }, [skills.length, loadSkills]);
+
+  useEffect(() => {
+    if (!skillMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (skillMenuRef.current && !skillMenuRef.current.contains(e.target as Node)) {
+        setSkillMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [skillMenuOpen]);
+
+  useEffect(() => {
+    setSlashIdx(0);
+  }, [draft]);
 
   const artifactsById = new Map(artifacts.map((a) => [a.id, a]));
   const attachmentsById = new Map(attachments.map((a) => [a.id, a]));
@@ -330,26 +382,29 @@ export function AgentPane({
     return () => clearTimeout(t);
   }, [autoFocusToken]);
 
-  const canSend = !!doc && !streaming && uploadingCount === 0 && (draft.trim().length > 0 || stagedIds.length > 0);
+  const canSend =
+    !!doc && !streaming && uploadingCount === 0 && (draft.trim().length > 0 || stagedIds.length > 0 || !!activeSkill);
   const submit = () => {
     if (!canSend) return;
-    void sendMessage(draft);
+    const effective =
+      draft.trim() || (activeSkill ? `请使用技能「${activeSkill.name}」为当前文档执行完整分析与产出。` : '');
+    void sendMessage(effective);
   };
 
   const pageNum = currentPage + 1;
   const isLongDoc = (doc?.pageCount ?? 0) > 40;
   const quickPrompts = isLongDoc
     ? [
-        `先浏览全书目录，帮我梳理这份 ${doc?.pageCount} 页手册的核心模块并生成概览产物`,
+        `/walkthrough 先带我做一份 ${doc?.pageCount} 页手册的交互式核心模块导读`,
+        `/register-audit 帮我核查当前第 ${pageNum} 页涉及的关键寄存器与初始化约束`,
+        `/ppt 为本手册核心架构和关键外设生成一份带原图裁剪的技术汇报 PPT`,
         `帮我翻译当前第 ${pageNum} 页，并提取本页关键专业术语存入术语表`,
-        `高清查看第 ${pageNum} 页里的框图/时序图/表格，详细拆解关键参数`,
-        `搜索手册中的时钟树、电源或通信外设（SPI/I2C/UART）章节并汇总页码`,
       ]
     : [
-        `先梳理这篇论文的核心方法、实验亮点并生成一份结构化阅读摘要产物`,
+        `/walkthrough 用交互式导读带我 5 分钟吃透这篇论文的核心脉络与关键图表`,
+        `/ppt 为这篇论文生成一份 16:9 组会汇报 PPT（自动裁剪嵌入原论文核心架构图与实验表）`,
+        `/deep-dive 用顶会三遍精读法深度拆解本文的方法与消融实验`,
         `翻译当前第 ${pageNum} 页（保留公式和图表原样）`,
-        `高清查看第 ${pageNum} 页的图表和实验结果，帮我核对核心数据`,
-        `提取本文的核心专业术语并写入术语表`,
       ];
 
   return (
@@ -514,6 +569,47 @@ export function AgentPane({
             }
           }}
         >
+          {activeSkill && (
+            <div className="composer-skill-banner">
+              <IconSparkle size={12} />
+              <code className="composer-skill-slash">{activeSkill.slashCommand}</code>
+              <span className="composer-skill-name">{activeSkill.name}</span>
+              <span className="composer-skill-desc">{activeSkill.description}</span>
+              <button
+                type="button"
+                className="icon-btn tiny"
+                title="取消本次技能"
+                onClick={() => setActiveSkillId(null)}
+              >
+                <IconClose size={12} />
+              </button>
+            </div>
+          )}
+
+          {slashMatches.length > 0 && (
+            <div className="composer-slash-menu" role="listbox" aria-label="技能快捷指令">
+              {slashMatches.map((sk, idx) => (
+                <button
+                  key={sk.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === slashIdx}
+                  className={`composer-slash-item${idx === slashIdx ? ' active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setActiveSkillId(sk.id);
+                    setDraft('');
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  <code className="composer-skill-slash">{sk.slashCommand}</code>
+                  <strong>{sk.name}</strong>
+                  <span>{sk.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           {attached && (
             <div className="composer-attachment">
               <span className="composer-attachment-tag">
@@ -567,7 +663,7 @@ export function AgentPane({
             className="composer-input"
             placeholder={
               doc
-                ? `向 Document Agent 提问，点 + 上传图片/CSV/XLSX/勘误表，或直接粘贴截图…`
+                ? `向 Document Agent 提问，输入 / 唤起技能（导读、PPT、精读…），或点 + 上传附件…`
                 : '请先打开一份 PDF 文档…'
             }
             disabled={!doc}
@@ -581,6 +677,32 @@ export function AgentPane({
               }
             }}
             onKeyDown={(e) => {
+              if (slashMatches.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i + 1) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault();
+                  const chosen = slashMatches[slashIdx] ?? slashMatches[0];
+                  if (chosen) {
+                    setActiveSkillId(chosen.id);
+                    setDraft('');
+                  }
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setDraft('');
+                  return;
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 submit();
@@ -623,6 +745,60 @@ export function AgentPane({
                 <IconGlobe size={13} />
                 <span>联网</span>
               </button>
+              <div className="composer-skill-wrap" ref={skillMenuRef}>
+                <button
+                  type="button"
+                  className={`composer-web-btn tactile${activeSkill || skillMenuOpen ? ' on' : ''}`}
+                  aria-expanded={skillMenuOpen}
+                  disabled={!doc}
+                  title="选择领域技能（导读、PPT 生成、三遍精读、审稿批判、寄存器核查…）"
+                  onClick={() => {
+                    if (skills.length === 0) void loadSkills();
+                    setSkillMenuOpen((v) => !v);
+                  }}
+                >
+                  <IconSparkle size={13} />
+                  <span>{activeSkill ? activeSkill.slashCommand : '技能'}</span>
+                </button>
+                {skillMenuOpen && (
+                  <div className="composer-skill-popover liquid-glass" role="menu">
+                    <div className="composer-skill-pop-head">
+                      <span>领域技能（Progressive Disclosure）</span>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => {
+                          setSkillMenuOpen(false);
+                          setUi({ settingsOpen: true, settingsTab: 'memory' });
+                        }}
+                      >
+                        记忆与技能设置
+                      </button>
+                    </div>
+                    <div className="composer-skill-pop-list">
+                      {enabledSkills.map((sk) => (
+                        <button
+                          key={sk.id}
+                          type="button"
+                          role="menuitem"
+                          className={`composer-skill-pop-item${activeSkillId === sk.id ? ' on' : ''}`}
+                          onClick={() => {
+                            setActiveSkillId(activeSkillId === sk.id ? null : sk.id);
+                            setSkillMenuOpen(false);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <div className="composer-skill-pop-title">
+                            <code className="composer-skill-slash">{sk.slashCommand}</code>
+                            <strong>{sk.name}</strong>
+                          </div>
+                          <span>{sk.description}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
               <ModelEffortPicker placement="up" align="left" />
             </div>
             <div className="composer-bar-right">

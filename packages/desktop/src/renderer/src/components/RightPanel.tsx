@@ -59,6 +59,8 @@ const ARTIFACT_KIND_TAG: Record<string, string> = {
   glossary: '术语',
   notes: '笔记',
   analysis: '解析',
+  walkthrough: '导读',
+  presentation: 'PPT',
 };
 
 function InspectorOverview() {

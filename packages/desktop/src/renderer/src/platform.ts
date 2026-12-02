@@ -12,7 +12,16 @@ import {
   type OpenedFile,
   type ProviderId,
 } from '../../shared/ipc';
-import type { AgentAttachment, LibraryStats } from '@babelpaper/engine';
+import type {
+  AgentAttachment,
+  LibraryStats,
+  MemoryLayer,
+  MemoryRecord,
+  PresentationTheme,
+  SaveCustomSkillInput,
+  SkillDefinition,
+  UpsertMemoryInput,
+} from '@babelpaper/engine';
 
 /** True when running inside the local Vite web dev server (`pnpm web`) without Electron. */
 export const isWebDevServer =
@@ -182,6 +191,116 @@ export function exportManagedDocUrl(docId: string): string {
 
 export function attachmentFileUrl(attachmentId: string): string {
   return engineApiUrl(`/api/web/agent/attachments/${encodeURIComponent(attachmentId)}/file`, true);
+}
+
+/** High-DPI cropped PNG preview of a specific PDF page / normalized region `[x0, y0, x1, y1]`. */
+export function docFigureCropUrl(
+  docId: string,
+  pageIndex: number,
+  region?: [number, number, number, number],
+): string {
+  const params = new URLSearchParams({ page: String(pageIndex) });
+  if (region) params.set('region', region.map((n) => Number(n).toFixed(4)).join(','));
+  return engineApiUrl(`/api/web/doc/${encodeURIComponent(docId)}/crop?${params.toString()}`, true);
+}
+
+/** Downloads a real 16:9 `.pptx` presentation (from a `presentation` or `walkthrough` artifact). */
+export function artifactPptxDownloadUrl(artifactId: string, theme?: PresentationTheme): string {
+  const qs = theme ? `?theme=${encodeURIComponent(theme)}` : '';
+  return engineApiUrl(`/api/web/agent/artifacts/${encodeURIComponent(artifactId)}/pptx${qs}`, true);
+}
+
+export interface AgentBehaviorStat {
+  metricKey: string;
+  count: number;
+  lastValue: string | null;
+  updatedAt: string;
+}
+
+export async function listAgentMemories(params: {
+  docId?: string;
+  layer?: MemoryLayer;
+  q?: string;
+  includeGlobal?: boolean;
+} = {}): Promise<{ memories: MemoryRecord[]; behaviorStats: AgentBehaviorStat[] }> {
+  if (!hasEngineApi) return { memories: [], behaviorStats: [] };
+  const qs = new URLSearchParams();
+  if (params.docId) qs.set('docId', params.docId);
+  if (params.layer) qs.set('layer', params.layer);
+  if (params.q?.trim()) qs.set('q', params.q.trim());
+  if (params.includeGlobal === false) qs.set('includeGlobal', '0');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await engineApiFetch(`/api/web/agent/memories${suffix}`);
+  if (!res.ok) return { memories: [], behaviorStats: [] };
+  const data = (await res.json()) as { memories?: MemoryRecord[]; behaviorStats?: AgentBehaviorStat[] };
+  return { memories: data.memories ?? [], behaviorStats: data.behaviorStats ?? [] };
+}
+
+export async function saveAgentMemory(input: UpsertMemoryInput): Promise<MemoryRecord> {
+  const res = await engineApiFetch('/api/web/agent/memories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error((await res.text().catch(() => '')) || `保存记忆失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { memory: MemoryRecord };
+  return data.memory;
+}
+
+export async function updateAgentMemory(
+  id: string,
+  patch: { content?: string; category?: string; tags?: string[]; pinned?: boolean; confidence?: number },
+): Promise<MemoryRecord> {
+  const res = await engineApiFetch(`/api/web/agent/memories/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`更新记忆失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { memory: MemoryRecord };
+  return data.memory;
+}
+
+export async function deleteAgentMemory(id: string): Promise<void> {
+  if (!hasEngineApi) return;
+  await engineApiFetch(`/api/web/agent/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+}
+
+export async function listAgentSkills(): Promise<SkillDefinition[]> {
+  if (!hasEngineApi) return [];
+  const res = await engineApiFetch('/api/web/agent/skills');
+  if (!res.ok) return [];
+  const data = (await res.json()) as { skills?: SkillDefinition[] };
+  return data.skills ?? [];
+}
+
+export async function saveCustomAgentSkill(input: SaveCustomSkillInput): Promise<SkillDefinition[]> {
+  const res = await engineApiFetch('/api/web/agent/skills', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error((await res.text().catch(() => '')) || `保存自定义技能失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { skills?: SkillDefinition[] };
+  return data.skills ?? [];
+}
+
+export async function setAgentSkillEnabled(skillId: string, enabled: boolean): Promise<SkillDefinition[]> {
+  const res = await engineApiFetch(`/api/web/agent/skills/${encodeURIComponent(skillId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) throw new Error(`切换技能状态失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { skills?: SkillDefinition[] };
+  return data.skills ?? [];
+}
+
+export async function deleteCustomAgentSkill(skillId: string): Promise<SkillDefinition[]> {
+  const res = await engineApiFetch(`/api/web/agent/skills/${encodeURIComponent(skillId)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`删除自定义技能失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { skills?: SkillDefinition[] };
+  return data.skills ?? [];
 }
 
 export async function listAgentAttachments(docId: string, sessionId?: string | null): Promise<AgentAttachment[]> {

@@ -62,6 +62,7 @@ import {
   IconTrash,
 } from './icons';
 import { GlassSelect, type GlassSelectOption } from './GlassSelect';
+import { MemorySkillsSection } from './MemorySkillsSection';
 
 const PROVIDERS = PROVIDER_CATALOG;
 
@@ -754,6 +755,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     { id: 'appearance', label: '外观与布局' },
     { id: 'models', label: '模型服务' },
     { id: 'search', label: '联网与文献' },
+    ...(hasEngineApi ? [{ id: 'memory' as const, label: '记忆与技能' }] : []),
     { id: 'translation', label: '翻译与排版' },
     ...(hasEngineApi ? [{ id: 'library' as const, label: '文档库与存储' }] : []),
     { id: 'shortcuts', label: '快捷键与关于' },
@@ -1727,6 +1729,8 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                   </div>
                 </section>
               )}
+
+              {tab === 'memory' && hasEngineApi && <MemorySkillsSection />}
 
               {tab === 'library' && hasEngineApi && <LibrarySection />}
 
