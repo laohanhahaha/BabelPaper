@@ -9,7 +9,8 @@
  */
 
 import { existsSync } from 'node:fs';
-import { extname } from 'node:path';
+import { extname, join } from 'node:path';
+import type { Annotation, AnnotationColor, AnnotationKind } from '@babelpaper/core';
 import type { ImageContent, Message, TextContent, Tool, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
 import type { DocumentHarness } from '../harness/DocumentHarness';
 import type { DocumentSession } from '../harness/DocumentSession';
@@ -21,7 +22,7 @@ import type { ModelDriver } from '../providers/ModelDriver';
 import { lookupPaper, searchLiterature } from '../search/literatureSearch';
 import { runWebSearch } from '../search/webSearch';
 import type { LiteratureSourceId, WebSearchProviderId } from '../search/types';
-import { errorMessage, newId } from '../util';
+import { errorMessage, newId, nowIso } from '../util';
 import type { AgentStore } from './AgentStore';
 import {
   classifyAttachment,
@@ -33,15 +34,25 @@ import {
   readZipEntries,
   searchTextLines,
 } from './attachmentParser';
-import { compactConversationHistory, pruneStaleToolResults } from './contextManager';
+import {
+  buildPinnedDocumentSkeleton,
+  compactConversationHistory,
+  computeAdaptiveBudgets,
+  estimateChars,
+  estimateMessageTokens,
+  pruneStaleToolResults,
+} from './contextManager';
+import { ObservationStore } from './observationStore';
 import type {
   AgentArtifact,
   AgentArtifactKind,
   AgentAttachment,
+  AgentContextStats,
   AgentEvent,
   AgentMessage,
   AgentRunRequest,
   AgentToolTrace,
+  AgentUiAction,
   EvidenceMethod,
   PageEvidenceRecord,
   SourceEvidenceMethod,
@@ -261,6 +272,61 @@ const AGENT_TOOLS: Tool[] = [
     },
     ['sourceId'],
   ),
+  toolDef(
+    'read_observation',
+    'Read an exact line slice or keyword-filtered window from a previously offloaded tool observation handle (`obs-NNN`) without re-running the original tool. Use this whenever a tool output was offloaded to save context tokens.',
+    {
+      refId: { type: 'string', description: 'Observation handle ID, e.g. "obs-001".' },
+      query: { type: 'string', description: 'Optional case-insensitive keyword to grep inside the offloaded observation (returns matching lines with ±2 context lines).' },
+      startLine: { type: 'integer', minimum: 1, description: 'Optional 1-based start line when slicing sequentially (default 1).' },
+      maxLines: { type: 'integer', minimum: 5, maximum: 120, description: 'Maximum lines to return (default 60).' },
+    },
+    ['refId'],
+  ),
+  toolDef(
+    'open_library_document',
+    'Switch the BabelPaper reader UI to open another PDF already stored in the user\'s Managed Library (discover docIds via `list_project_sources`). Optionally jumps directly to a specific 1-based page after opening.',
+    {
+      docId: { type: 'string', description: 'Target managed document ID (`doc-...`) or title/filename fragment from `list_project_sources`.' },
+      page: { type: 'integer', minimum: 1, description: 'Optional 1-based page to jump to after opening.' },
+    },
+    ['docId'],
+  ),
+  toolDef(
+    'import_paper_from_url',
+    'Download a public HTTPS PDF (supports direct PDF links as well as `https://arxiv.org/abs/<id>` which is normalized to `/pdf/<id>.pdf`), verify its PDF header, deduplicate by SHA-256 into the local Managed Library, and optionally open it in the reader immediately.',
+    {
+      url: { type: 'string', description: 'Public HTTPS URL of the paper PDF or arXiv abstract/PDF page.' },
+      title: { type: 'string', description: 'Optional clean title for the imported paper.' },
+      openAfterImport: { type: 'boolean', description: 'Whether to open the imported PDF in the reader right after this reply completes (default true).' },
+    },
+    ['url'],
+  ),
+  toolDef(
+    'add_reader_annotation',
+    'Create a real persisted highlight, underline, or note annotation anchored to an exact verbatim quote on a specific page of the current PDF. The annotation immediately appears in both the Original PDF and Chinese Translation columns.',
+    {
+      page: { type: 'integer', minimum: 1, description: '1-based page number where the quote appears.' },
+      quote: { type: 'string', description: 'Exact verbatim phrase from the original PDF page text (read via `read_pages` first).' },
+      kind: { type: 'string', enum: ['highlight', 'underline', 'note'], description: 'Annotation style (default "highlight").' },
+      color: { type: 'string', enum: ['yellow', 'green', 'blue', 'pink'], description: 'Highlight color (default "yellow").' },
+      note: { type: 'string', description: 'Optional concise note explaining the formula, register, or finding.' },
+    },
+    ['page', 'quote'],
+  ),
+  toolDef(
+    'control_reader_view',
+    'Directly adjust the BabelPaper reader workspace UI on behalf of the user: switch view mode (dual-pane / translation / original), layout (floating capsule vs side-by-side split), sync scroll, zoom, light/dark theme, or eye-care brightness (45–100%).',
+    {
+      viewMode: { type: 'string', enum: ['split', 'target', 'source'], description: 'Reader columns: "split" (dual-pane), "target" (Chinese only), or "source" (original PDF only).' },
+      workspaceMode: { type: 'string', enum: ['reader', 'split', 'agent'], description: 'Workspace layout: "reader" (immersive + capsule), "split" (side-by-side Agent), or "agent" (full conversation).' },
+      syncScroll: { type: 'boolean', description: 'Enable or disable dual-pane synchronized scrolling.' },
+      zoom: { type: 'number', minimum: 0.5, maximum: 2.5, description: 'Explicit zoom scale (e.g. 1.0, 1.25).' },
+      fitWidth: { type: 'boolean', description: 'Reset zoom to fit available pane width.' },
+      theme: { type: 'string', enum: ['light', 'dark', 'system'], description: 'Switch light/dark interface theme.' },
+      brightness: { type: 'integer', minimum: 45, maximum: 100, description: 'Adjust eye-care brightness percentage (45–100) for the active theme.' },
+    },
+  ),
 ];
 
 const LITERATURE_TOOLS: Tool[] = [
@@ -337,6 +403,9 @@ const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻
   - 若主文档、勘误表或用户本地配置文件之间存在数值/约束冲突，**必须并排列出各方原文出处并显式指出冲突**，绝不私自折中。
 - **定向翻译与术语锁定**：用户要求翻译某页/某章/某节时，先确定准确页码范围，再调用 \`translate_pages\` 触发结构化流式翻译（如有关键专业术语先用 \`upsert_glossary\` 锁定）。
 - **结构化产物（Artifacts）**：用户要求整理寄存器速查表、初始化流程、引脚复用表、参数对比或章节摘要时，调用 \`create_artifact\` 沉淀到右侧 Artifacts 面板，并在回复中给出精炼结论。
+- **软件内主动控制（App-Control）与上下文句柄**：
+  - 用户要求打开文档库中的其他论文/手册时，先用 \`list_project_sources\` 查明 \`docId\` 再调用 \`open_library_document\`；用户提供 arXiv 或 PDF 链接要求下载入库时，调用 \`import_paper_from_url\`；要求在原文标记重点/写批注时，先通过 \`read_pages\` 获取精确原文子串再调用 \`add_reader_annotation\`；要求切换视图、缩放、主题或护眼亮度时调用 \`control_reader_view\`。
+  - 当较长工具输出被卸载为观察句柄（如 \`obs-001\`）时，如需核查特定行段或关键词，直接调用 \`read_observation\`，无需重复执行耗时原工具。
 - **工程化表达**：使用简洁精准的简体中文，保留英文原名、寄存器符号、十六进制地址、位域范围 \`[bit_hi:bit_lo]\` 与物理单位。`;
 
 function extractCitationsFromText(text: string, maxPage: number): number[] {
@@ -403,6 +472,18 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
       return `论文查证 “${String(args.identifier ?? '')}”`;
     case 'web_search':
       return `联网搜索 “${String(args.query ?? '')}”`;
+    case 'read_observation':
+      return args.query
+        ? `从句柄 ${String(args.refId ?? '')} 筛选 “${String(args.query)}”`
+        : `读取观察句柄 ${String(args.refId ?? '')}`;
+    case 'open_library_document':
+      return args.page ? `切换打开库内文档并跳转第 ${String(args.page)} 页` : '切换打开文档库目标文献';
+    case 'import_paper_from_url':
+      return `下载导入外部 PDF 文献`;
+    case 'add_reader_annotation':
+      return `在第 ${String(args.page ?? '')} 页添加原文高亮批注`;
+    case 'control_reader_view':
+      return '调整阅读器视图与护眼显示参数';
     default:
       return name;
   }
@@ -437,8 +518,123 @@ function sourceEvidenceMapToRecords(map: Map<string, SourceEvidenceMapEntry>): S
   }));
 }
 
+const MAX_IMPORT_PDF_BYTES = 60 * 1024 * 1024;
+
+function findQuoteSpanInText(
+  sourceText: string,
+  rawQuote: string,
+): { start: number; end: number; exactQuote: string } | null {
+  const quote = rawQuote.trim();
+  if (!quote) return null;
+  let idx = sourceText.indexOf(quote);
+  if (idx !== -1) {
+    return { start: idx, end: idx + quote.length, exactQuote: sourceText.slice(idx, idx + quote.length) };
+  }
+  idx = sourceText.toLowerCase().indexOf(quote.toLowerCase());
+  if (idx !== -1) {
+    return { start: idx, end: idx + quote.length, exactQuote: sourceText.slice(idx, idx + quote.length) };
+  }
+  const tokens = quote
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (tokens.length === 0) return null;
+  const match = new RegExp(tokens.join('\\s+'), 'i').exec(sourceText);
+  if (!match) return null;
+  return { start: match.index, end: match.index + match[0].length, exactQuote: match[0] };
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
+    return true;
+  }
+  if (/^(fc|fd|fe80)/i.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+/** Normalizes arXiv abstract/HTML URLs to PDF download URLs and enforces HTTPS + anti-SSRF host rules. */
+export function normalizeAndValidatePaperPdfUrl(rawUrl: string, allowCustomFetchHost = false): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`无效的 PDF URL：${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:' && !(allowCustomFetchHost && parsed.protocol === 'http:')) {
+    throw new Error('仅允许通过 HTTPS 下载公开学术论文 PDF');
+  }
+  if (!allowCustomFetchHost && isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new Error(`安全策略禁止从内网/本机地址下载：${parsed.hostname}`);
+  }
+  // Auto-normalize arXiv abs/html links to direct PDF URLs.
+  if (parsed.hostname.toLowerCase() === 'arxiv.org') {
+    const absMatch = /^\/(?:abs|html)\/(.+?)\/?$/i.exec(parsed.pathname);
+    if (absMatch?.[1]) {
+      return `https://arxiv.org/pdf/${absMatch[1].replace(/\.pdf$/i, '')}.pdf`;
+    }
+    const pdfNoExt = /^\/pdf\/([^/]+)$/i.exec(parsed.pathname);
+    if (pdfNoExt?.[1] && !pdfNoExt[1].toLowerCase().endsWith('.pdf')) {
+      return `https://arxiv.org/pdf/${pdfNoExt[1]}.pdf`;
+    }
+  }
+  return parsed.toString();
+}
+
+function isPdfMagicHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 5) return false;
+  // Some PDFs carry leading whitespace/BOM before `%PDF-` within the first 1024 bytes.
+  const limit = Math.min(bytes.byteLength - 4, 1024);
+  for (let i = 0; i < limit; i++) {
+    if (
+      bytes[i] === 0x25 &&
+      bytes[i + 1] === 0x50 &&
+      bytes[i + 2] === 0x44 &&
+      bytes[i + 3] === 0x46 &&
+      bytes[i + 4] === 0x2d
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizePdfFileName(rawTitle: string | undefined, url: string): string {
+  const fromUrl = (() => {
+    try {
+      const seg = new URL(url).pathname.split('/').filter(Boolean).pop() ?? 'paper.pdf';
+      return decodeURIComponent(seg);
+    } catch {
+      return 'paper.pdf';
+    }
+  })();
+  const base = (rawTitle?.trim() || fromUrl)
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 72);
+  const clean = base || 'imported-paper';
+  return clean.toLowerCase().endsWith('.pdf') ? clean : `${clean}.pdf`;
+}
+
 export class DocumentAgent {
   private readonly activeRuns = new Map<string, AbortController>();
+  private readonly sessionObservations = new Map<string, ObservationStore>();
   private readonly library?: ManagedLibrary;
   private readonly pdfLoader: DocumentLoader;
 
@@ -449,6 +645,21 @@ export class DocumentAgent {
   ) {
     this.library = options?.library;
     this.pdfLoader = options?.pdfLoader ?? defaultPdfLoader;
+  }
+
+  private getObservationStore(docId: string, sessionId: string, maxInlineChars?: number): ObservationStore {
+    let obs = this.sessionObservations.get(sessionId);
+    if (!obs) {
+      const diskDir = this.library ? join(this.library.docDir(docId), 'observations', sessionId) : undefined;
+      obs = new ObservationStore({ diskDir, maxInlineChars });
+      this.sessionObservations.set(sessionId, obs);
+      while (this.sessionObservations.size > 24) {
+        const oldest = this.sessionObservations.keys().next().value;
+        if (!oldest) break;
+        this.sessionObservations.delete(oldest);
+      }
+    }
+    return obs;
   }
 
   cancelRun(runId: string): boolean {
@@ -538,9 +749,15 @@ export class DocumentAgent {
         return saved;
       }
 
+      const budgets = computeAdaptiveBudgets(this.harness.getContextWindowTokens());
+      const observationStore = this.getObservationStore(
+        session.docId,
+        agentSession.id,
+        budgets.maxInlineToolChars,
+      );
       const sessionAttachments = this.store.listAttachments(session.docId, agentSession.id);
       const contextBanner = this.buildUserTurnContext(session, request, sessionAttachments, turnAttachmentIds);
-      const compacted = compactConversationHistory(history, 12_000);
+      const compacted = compactConversationHistory(history, budgets.historyBudgetTokens);
       const webSearchEnabled = Boolean(request.webSearch);
       const searchConfig = this.harness.getSearchConfig();
       const configuredWebProvider = searchConfig?.webProvider ?? 'native';
@@ -556,12 +773,32 @@ export class DocumentAgent {
           : [...AGENT_TOOLS, ...LITERATURE_TOOLS, WEB_SEARCH_TOOL]
         : AGENT_TOOLS;
 
+      // Prompt-Cache-Friendly immutable system prefix: static instructions + L0 Document Skeleton.
+      // Rolling summaries and per-turn dynamic context are placed in `messages` so server-side
+      // Prefix Caching stays warm across turns on the same document.
       const baseSystem = webSearchEnabled ? `${AGENT_SYSTEM_PROMPT}${ONLINE_SEARCH_GUIDANCE}` : AGENT_SYSTEM_PROMPT;
-      const effectiveSystem = compacted.foldedSummary
-        ? `${baseSystem}\n\n## 早期会话上下文摘要\n${compacted.foldedSummary}`
-        : baseSystem;
+      const pinnedSkeleton = buildPinnedDocumentSkeleton(session.info, session.getOutlineEntries());
+      const pinnedSystem = `${baseSystem}\n\n${pinnedSkeleton}`;
+      const pinnedPrefixTokens = estimateChars(pinnedSystem) + estimateChars(JSON.stringify(activeTools));
 
       const messages: Message[] = [];
+      if (compacted.foldedSummary) {
+        messages.push({
+          role: 'user',
+          timestamp: Date.now() - 2,
+          content: `## 早期会话上下文滚动摘要\n${compacted.foldedSummary}`,
+        });
+        messages.push({
+          role: 'assistant',
+          api: 'openai-responses',
+          provider: driver.provider,
+          model: driver.model,
+          timestamp: Date.now() - 1,
+          stopReason: 'stop',
+          content: [{ type: 'text', text: '已载入早期对话的已核验页码、外部来源与产物锚点，将继续围绕后续问题严格查证。' }],
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        });
+      }
       for (const m of compacted.recentMessages) {
         if (m.role === 'user') {
           messages.push({ role: 'user', timestamp: Date.parse(m.createdAt) || Date.now(), content: m.content });
@@ -595,19 +832,29 @@ export class DocumentAgent {
       messages.push({ role: 'user', timestamp: Date.now(), content: userTurnContent });
 
       let finalText = '';
+      let totalCacheReadTokens = 0;
+      let totalPrunedToolOutputs = 0;
+      let totalOffloadedObservations = 0;
+      let latestContextStats: AgentContextStats | undefined;
       const effort = request.reasoningEffort ?? 'medium';
 
       for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
         if (controller.signal.aborted) throw new Error('已取消本次 Agent 运行');
         if (turn > 0) {
-          const pruned = pruneStaleToolResults(messages, { keepRecentToolResults: 4, softTokenBudget: 42_000 });
+          const pruned = pruneStaleToolResults(messages, {
+            keepRecentToolResults: 4,
+            softTokenBudget: budgets.loopSoftWatermarkTokens,
+            observationStore,
+          });
           if (pruned.prunedCount > 0) {
             messages.splice(0, messages.length, ...pruned.messages);
+            totalPrunedToolOutputs += pruned.prunedCount;
+            totalOffloadedObservations += pruned.offloadedCount;
           }
         }
         let turnText = '';
         const result = await driver.call({
-          system: effectiveSystem,
+          system: pinnedSystem,
           user: '',
           messages,
           tools: activeTools,
@@ -628,6 +875,21 @@ export class DocumentAgent {
         if (result.stopReason === 'error') {
           throw new Error(result.error?.message ?? '模型调用失败');
         }
+
+        totalCacheReadTokens += result.cacheReadTokens ?? 0;
+        const estimatedInputTokens =
+          result.inputTokens > 0 ? result.inputTokens : pinnedPrefixTokens + estimateMessageTokens(messages);
+        latestContextStats = {
+          estimatedInputTokens,
+          contextWindowTokens: budgets.contextWindowTokens,
+          utilizationPct: Math.min(100, Math.round((estimatedInputTokens / budgets.contextWindowTokens) * 1000) / 10),
+          cacheReadTokens: totalCacheReadTokens,
+          offloadedObservations: totalOffloadedObservations,
+          compactedMessages: compacted.foldedTurnCount,
+          prunedToolOutputs: totalPrunedToolOutputs,
+          pinnedPrefixTokens,
+        };
+        emit({ type: 'context_stats', runId, stats: latestContextStats });
 
         if (result.webSources?.length) {
           for (const src of result.webSources.slice(0, 12)) {
@@ -676,19 +938,37 @@ export class DocumentAgent {
               artifactIds,
               recordEvidence,
               recordSourceEvidence,
+              observationStore,
               driver,
               controller.signal,
             );
+            let finalContent = exec.content;
+            let finalPreview = exec.preview;
+            // Lossless offloading for oversized text tool outputs (excluding `read_observation` itself).
+            if (
+              call.name !== 'read_observation' &&
+              exec.content.length === 1 &&
+              exec.content[0]!.type === 'text'
+            ) {
+              const offloaded = observationStore.maybeOffload(call.name, exec.content[0]!.text, {
+                maxInlineChars: budgets.maxInlineToolChars,
+              });
+              if (offloaded.offloaded && offloaded.refId) {
+                totalOffloadedObservations++;
+                finalContent = [{ type: 'text', text: offloaded.text }];
+                finalPreview = `${exec.preview} · 已卸载至 ${offloaded.refId}`;
+              }
+            }
             trace.status = 'done';
             trace.durationMs = Date.now() - started;
-            trace.resultPreview = exec.preview;
+            trace.resultPreview = finalPreview;
             toolMessage = {
               role: 'toolResult',
               toolCallId: call.id,
               toolName: call.name,
               timestamp: Date.now(),
               isError: false,
-              content: exec.content,
+              content: finalContent,
             };
           } catch (error) {
             const msg = errorMessage(error);
@@ -709,6 +989,13 @@ export class DocumentAgent {
         }
       }
 
+      if (latestContextStats) {
+        latestContextStats = {
+          ...latestContextStats,
+          offloadedObservations: totalOffloadedObservations,
+          prunedToolOutputs: totalPrunedToolOutputs,
+        };
+      }
       const content = finalText.trim() || '已完成操作。';
       const citations = extractCitationsFromText(content, session.info.pageCount);
       const saved = this.store.appendMessage({
@@ -718,6 +1005,7 @@ export class DocumentAgent {
         citations,
         evidencePages: evidenceMapToRecords(evidenceMap),
         evidenceSources: sourceEvidenceMapToRecords(sourceEvidenceMap),
+        contextStats: latestContextStats,
         toolTraces,
         artifactIds,
       });
@@ -823,6 +1111,7 @@ export class DocumentAgent {
       method: SourceEvidenceMethod,
       url?: string,
     ) => void,
+    observationStore: ObservationStore,
     driver?: ModelDriver,
     signal?: AbortSignal,
   ): Promise<{ preview: string; content: ToolResultMessage['content'] }> {
@@ -1626,6 +1915,316 @@ export class DocumentAgent {
               }),
             },
           ],
+        };
+      }
+
+      case 'read_observation': {
+        const refId = String(args.refId ?? '').trim();
+        if (!refId) throw new Error('refId 不能为空');
+        const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+        const startLine = args.startLine !== undefined ? Number(args.startLine) : undefined;
+        const maxLines = args.maxLines !== undefined ? Number(args.maxLines) : undefined;
+        const readRes = observationStore.read(refId, { query, startLine, maxLines });
+        if (!readRes) {
+          const available = observationStore.list().map((o) => `${o.refId}(${o.toolName})`);
+          throw new Error(
+            available.length > 0
+              ? `未找到观察句柄 ${refId}；当前可用句柄：${available.join(', ')}`
+              : `未找到观察句柄 ${refId}（当前会话尚无已卸载的观察句柄）`,
+          );
+        }
+        return {
+          preview: query
+            ? `${refId} 筛选命中 ${readRes.matchCount ?? 0} 行`
+            : `已读取 ${refId} 第 L${readRes.startLine}–L${readRes.endLine} / ${readRes.totalLines} 行`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(readRes),
+            },
+          ],
+        };
+      }
+
+      case 'open_library_document': {
+        const rawTarget = String(args.docId ?? '').trim();
+        if (!rawTarget) throw new Error('docId 不能为空');
+        const docs = this.store.listWorkspaceTree();
+        const lower = rawTarget.toLowerCase();
+        const matched =
+          docs.find((d) => d.docId === rawTarget) ??
+          docs.find((d) => d.fileName.toLowerCase() === lower || d.title.toLowerCase() === lower) ??
+          docs.find((d) => d.title.toLowerCase().includes(lower) || d.fileName.toLowerCase().includes(lower));
+        if (!matched) {
+          throw new Error(`文档库中未找到目标文献 “${rawTarget}”，请先调用 list_project_sources 查看可用文档。`);
+        }
+        if (this.library && !this.library.hasSourcePdf(matched.docId)) {
+          throw new Error(`文档《${matched.title}》缺少本地 PDF 原件，无法直接打开。`);
+        }
+        const rawPage = args.page !== undefined ? Math.trunc(Number(args.page)) : undefined;
+        const pageIndex =
+          rawPage !== undefined && Number.isFinite(rawPage) && rawPage >= 1
+            ? Math.min(Math.max(0, (matched.pageCount || rawPage) - 1), rawPage - 1)
+            : undefined;
+        const action: AgentUiAction = {
+          kind: 'open_document',
+          docId: matched.docId,
+          fileName: matched.fileName,
+          title: matched.title,
+          ...(pageIndex !== undefined ? { pageIndex } : {}),
+        };
+        emit({ type: 'ui_action', runId, action });
+        recordSourceEvidence(matched.docId, matched.title.slice(0, 44), 'document', 'read');
+        return {
+          preview: pageIndex !== undefined ? `已调度打开《${matched.title}》第 ${pageIndex + 1} 页` : `已调度打开《${matched.title}》`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                scheduledOpen: true,
+                docId: matched.docId,
+                title: matched.title,
+                fileName: matched.fileName,
+                ...(pageIndex !== undefined ? { page: pageIndex + 1 } : {}),
+                note: 'The reader UI will switch to this document as soon as this reply completes.',
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'import_paper_from_url': {
+        if (!this.library) {
+          throw new Error('当前运行环境未启用本地托管文档库，无法下载导入外部 PDF。');
+        }
+        const rawUrl = String(args.url ?? '').trim();
+        if (!rawUrl) throw new Error('url 不能为空');
+        const searchCfg = this.harness.getSearchConfig();
+        const customFetch = searchCfg?.fetch;
+        const downloadUrl = normalizeAndValidatePaperPdfUrl(rawUrl, Boolean(customFetch));
+        const fetchImpl = customFetch ?? globalThis.fetch;
+
+        const dlController = new AbortController();
+        const dlTimer = setTimeout(() => dlController.abort(), 35_000);
+        const onAbort = () => dlController.abort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        let bytes: Uint8Array;
+        try {
+          const res = await fetchImpl(downloadUrl, {
+            method: 'GET',
+            redirect: 'follow',
+            headers: {
+              'User-Agent': 'BabelPaper/0.1 (Academic PDF Reader)',
+              Accept: 'application/pdf,application/octet-stream,*/*',
+            },
+            signal: dlController.signal,
+          });
+          if (!res.ok) {
+            throw new Error(`下载 PDF 失败：HTTP ${res.status}`);
+          }
+          const contentLen = Number(res.headers.get('content-length') ?? '0');
+          if (Number.isFinite(contentLen) && contentLen > MAX_IMPORT_PDF_BYTES) {
+            throw new Error(`目标文件过大（>${Math.round(MAX_IMPORT_PDF_BYTES / 1024 / 1024)} MiB），已拒绝下载`);
+          }
+          const ab = await res.arrayBuffer();
+          if (ab.byteLength === 0) throw new Error('下载内容为空');
+          if (ab.byteLength > MAX_IMPORT_PDF_BYTES) {
+            throw new Error(`目标文件超过 ${Math.round(MAX_IMPORT_PDF_BYTES / 1024 / 1024)} MiB 上限`);
+          }
+          bytes = new Uint8Array(ab);
+        } finally {
+          clearTimeout(dlTimer);
+          signal?.removeEventListener('abort', onAbort);
+        }
+
+        if (!isPdfMagicHeader(bytes)) {
+          throw new Error('下载的文件不是有效 PDF（缺少 %PDF- 文件头，可能是登录墙或 HTML 页面）。');
+        }
+
+        const imported = this.library.importPdfBytes(bytes);
+        const userTitle = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
+        const fileName = sanitizePdfFileName(userTitle, downloadUrl);
+        let importedPageCount = 0;
+        let detectedTitle = userTitle || fileName.replace(/\.pdf$/i, '');
+        try {
+          const probed = await this.pdfLoader.load(bytes, fileName);
+          try {
+            importedPageCount = probed.pages.length;
+            if (!userTitle && probed.title && probed.title.trim() && probed.title !== fileName) {
+              detectedTitle = probed.title.trim();
+            }
+          } finally {
+            await probed.close();
+          }
+        } catch {
+          // Non-fatal: still persist PDF into managed library so opening parses lazily.
+        }
+
+        const docRecord = this.store.upsertDocument({
+          docId: imported.docId,
+          fileName,
+          title: detectedTitle,
+          source: 'upload',
+          pageCount: importedPageCount,
+          sizeBytes: bytes.byteLength,
+        });
+        recordSourceEvidence(docRecord.docId, docRecord.title.slice(0, 44), 'paper', 'literature', downloadUrl);
+        emit({ type: 'ui_action', runId, action: { kind: 'library_updated' } });
+
+        const shouldOpen = args.openAfterImport !== false;
+        if (shouldOpen) {
+          emit({
+            type: 'ui_action',
+            runId,
+            action: {
+              kind: 'open_document',
+              docId: docRecord.docId,
+              fileName: docRecord.fileName,
+              title: docRecord.title,
+            },
+          });
+        }
+
+        return {
+          preview: imported.deduplicated
+            ? `文献已在库中（去重复用）：《${docRecord.title}》`
+            : `已下载入库《${docRecord.title}》（${Math.round(bytes.byteLength / 1024)} KB）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                docId: docRecord.docId,
+                title: docRecord.title,
+                fileName: docRecord.fileName,
+                pageCount: docRecord.pageCount,
+                sizeBytes: bytes.byteLength,
+                deduplicated: imported.deduplicated,
+                downloadUrl,
+                scheduledOpen: shouldOpen,
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'add_reader_annotation': {
+        const page = Math.max(1, Math.min(pageCount, Math.trunc(Number(args.page ?? 1))));
+        const pageIndex = page - 1;
+        const rawQuote = String(args.quote ?? '').trim();
+        if (!rawQuote) throw new Error('quote 不能为空，请提供该页上的精确原文片段');
+        const kind: AnnotationKind =
+          args.kind === 'underline' || args.kind === 'note' ? args.kind : 'highlight';
+        const color: AnnotationColor =
+          args.color === 'green' || args.color === 'blue' || args.color === 'pink' ? args.color : 'yellow';
+        const note = typeof args.note === 'string' && args.note.trim() ? args.note.trim().slice(0, 2000) : undefined;
+
+        const blocks = await session.ensurePageAnalyzed(pageIndex);
+        let matchedBlockId: string | null = null;
+        let matchedSpan: { start: number; end: number; exactQuote: string } | null = null;
+        for (const block of blocks) {
+          const hit = findQuoteSpanInText(block.sourceText, rawQuote);
+          if (hit) {
+            matchedBlockId = block.id;
+            matchedSpan = hit;
+            break;
+          }
+        }
+        if (!matchedBlockId || !matchedSpan) {
+          throw new Error(
+            `未在第 ${page} 页找到原文片段 “${rawQuote.slice(0, 80)}”。请先用 read_pages 读取第 ${page} 页并使用原文逐字子串。`,
+          );
+        }
+
+        const now = nowIso();
+        const annotation: Annotation = {
+          id: `ann-${newId()}`,
+          kind,
+          color,
+          side: 'source',
+          nodeId: matchedBlockId,
+          span: [matchedSpan.start, matchedSpan.end],
+          quote: matchedSpan.exactQuote.slice(0, 500),
+          ...(note ? { note } : {}),
+          createdAt: now,
+        };
+        session.saveAnnotation(annotation);
+        session.prioritizePage(pageIndex);
+        recordEvidence(pageIndex, 'verify');
+        emit({ type: 'navigate', runId, pageIndex });
+        emit({
+          type: 'ui_action',
+          runId,
+          action: {
+            kind: 'annotation_added',
+            docId: session.docId,
+            pageIndex,
+            annotationId: annotation.id,
+            quote: annotation.quote,
+            color,
+            ...(note ? { note } : {}),
+          },
+        });
+        return {
+          preview: `已在第 ${page} 页添加${kind === 'underline' ? '下划线' : kind === 'note' ? '笔记' : '高亮'}批注`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                annotationId: annotation.id,
+                page,
+                nodeId: matchedBlockId,
+                kind,
+                color,
+                quote: annotation.quote,
+                ...(note ? { note } : {}),
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'control_reader_view': {
+        const action: Extract<AgentUiAction, { kind: 'control_view' }> = { kind: 'control_view' };
+        const changed: string[] = [];
+        if (args.viewMode === 'split' || args.viewMode === 'target' || args.viewMode === 'source') {
+          action.viewMode = args.viewMode;
+          changed.push(`视图=${args.viewMode}`);
+        }
+        if (args.workspaceMode === 'reader' || args.workspaceMode === 'split' || args.workspaceMode === 'agent') {
+          action.workspaceMode = args.workspaceMode;
+          changed.push(`布局=${args.workspaceMode}`);
+        }
+        if (typeof args.syncScroll === 'boolean') {
+          action.syncScroll = args.syncScroll;
+          changed.push(args.syncScroll ? '开启同步滚动' : '关闭同步滚动');
+        }
+        if (typeof args.zoom === 'number' && Number.isFinite(args.zoom)) {
+          action.zoom = Math.max(0.5, Math.min(2.5, Math.round(args.zoom * 100) / 100));
+          changed.push(`缩放=${Math.round(action.zoom * 100)}%`);
+        }
+        if (typeof args.fitWidth === 'boolean') {
+          action.fitWidth = args.fitWidth;
+          if (args.fitWidth) changed.push('适应宽度');
+        }
+        if (args.theme === 'light' || args.theme === 'dark' || args.theme === 'system') {
+          action.theme = args.theme;
+          changed.push(`主题=${args.theme}`);
+        }
+        if (typeof args.brightness === 'number' && Number.isFinite(args.brightness)) {
+          action.brightness = Math.max(45, Math.min(100, Math.round(args.brightness)));
+          changed.push(`亮度=${action.brightness}%`);
+        }
+        if (changed.length === 0) {
+          throw new Error('请至少提供一项需要调整的阅读器参数（viewMode / workspaceMode / syncScroll / zoom / fitWidth / theme / brightness）。');
+        }
+        emit({ type: 'ui_action', runId, action });
+        return {
+          preview: `已调整阅读器：${changed.join(' · ')}`,
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, applied: action }) }],
         };
       }
 

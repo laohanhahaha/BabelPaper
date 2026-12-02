@@ -39,7 +39,11 @@ export {
   type WebSearchResultItem,
 } from './search/types';
 export { AgentStore, type AgentStoreOptions } from './agent/AgentStore';
-export { DocumentAgent, type DocumentAgentOptions } from './agent/DocumentAgent';
+export {
+  DocumentAgent,
+  normalizeAndValidatePaperPdfUrl,
+  type DocumentAgentOptions,
+} from './agent/DocumentAgent';
 export {
   classifyAttachment,
   extractAttachmentText,
@@ -58,7 +62,21 @@ export {
   type ParsedSheet,
   type TabularQueryResult,
 } from './agent/attachmentParser';
-export { compactConversationHistory, estimateMessageTokens, pruneStaleToolResults } from './agent/contextManager';
+export {
+  buildPinnedDocumentSkeleton,
+  compactConversationHistory,
+  computeAdaptiveBudgets,
+  estimateMessageTokens,
+  pruneStaleToolResults,
+  type AdaptiveContextBudgets,
+} from './agent/contextManager';
+export {
+  ObservationStore,
+  type ObservationReadResult,
+  type ObservationStoreOptions,
+  type ObservationSummaryEntry,
+  type OffloadOutcome,
+} from './agent/observationStore';
 export {
   SearchIndex,
   extractTechnicalSymbols,
@@ -72,11 +90,13 @@ export type {
   AgentArtifact,
   AgentArtifactKind,
   AgentAttachment,
+  AgentContextStats,
   AgentEvent,
   AgentMessage,
   AgentRunRequest,
   AgentSession,
   AgentToolTrace,
+  AgentUiAction,
   AttachmentColumnSchema,
   AttachmentKind,
   AttachmentSummary,

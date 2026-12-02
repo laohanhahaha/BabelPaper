@@ -101,6 +101,10 @@ export class DocumentHarness {
     return this.config.searchConfig;
   }
 
+  getContextWindowTokens(): number {
+    return this.config.profile?.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+  }
+
   private settings = (): SessionSettings => {
     const profile = this.config.layoutProfile ?? this.config.profile;
     return { layoutEnabled: !!this.config.layoutEnabled,

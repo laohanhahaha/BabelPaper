@@ -1,20 +1,32 @@
 /**
- * Context window management for long multi-turn Document Agent sessions.
+ * Context Engineering primitives for long multi-turn Document Agent sessions
+ * on 1,000–5,000 page technical manuals and academic papers:
  *
- * Prevents "lost-in-the-middle" degradation, runaway token bloat, and image
- * accumulation when developers investigate 1,000–5,000 page chip manuals over
- * dozens of turns:
- * 1. Conversation History Budgeting: keeps recent turns verbatim within a token
- *    ceiling and folds older turns into a compact structured factual digest
- *    preserving cited pages and created artifact titles.
- * 2. Tool-Result Pruning (within an active agentic loop): keeps the latest tool
- *    evidence verbatim while compacting stale large `read_pages` dumps and old
- *    base64 `inspect_page_image` payloads into lossless re-fetchable stubs.
+ * 1. Prompt-Cache-Friendly L0 Document Skeleton: deterministic, immutable doc
+ *    metadata + compressed TOC map placed inside the static `system` prefix so
+ *    provider Prefix Caching stays warm across turns (never mutated by rolling
+ *    summaries or current-page changes).
+ * 2. Adaptive Watermark Rolling Compaction: calibrates history budget to the
+ *    active model's real `contextWindowTokens`, folds older exchanges while
+ *    strictly preserving `[p.N]` page citations, verified evidence sources
+ *    (paper DOIs/URLs, attachments), and artifact IDs.
+ * 3. Lossless Tool-Result Offloading & Stale Pruning: delegates stale verbose
+ *    tool outputs into `ObservationStore` (`obs-NNN`) so pruned stubs remain
+ *    re-readable via `read_observation` without re-running tools, and drops
+ *    stale multi-megabyte base64 page images outside the recent window.
  */
 
+import type { DocumentInfo } from '@babelpaper/core';
 import type { Message, ToolResultMessage } from '@earendil-works/pi-ai';
 import { IMAGE_INPUT_ALLOWANCE_TOKENS } from '../providers/tokens';
+import type { ObservationStore } from './observationStore';
 import type { AgentMessage } from './types';
+
+export interface SkeletonOutlineEntry {
+  title: string;
+  pageIndex: number;
+  level?: number;
+}
 
 export function estimateChars(text: string): number {
   return Math.ceil(text.length / 1.6);
@@ -36,6 +48,53 @@ export function estimateMessageTokens(messages: readonly Message[]): number {
   return tokens;
 }
 
+export interface AdaptiveContextBudgets {
+  contextWindowTokens: number;
+  historyBudgetTokens: number;
+  loopSoftWatermarkTokens: number;
+  maxInlineToolChars: number;
+}
+
+export function computeAdaptiveBudgets(contextWindowTokens = 128_000): AdaptiveContextBudgets {
+  const safeWindow = Math.max(32_000, Math.round(contextWindowTokens));
+  return {
+    contextWindowTokens: safeWindow,
+    historyBudgetTokens: Math.min(24_000, Math.max(8_000, Math.floor(safeWindow * 0.14))),
+    loopSoftWatermarkTokens: Math.min(64_000, Math.max(24_000, Math.floor(safeWindow * 0.45))),
+    maxInlineToolChars: safeWindow >= 200_000 ? 4_000 : 3_200,
+  };
+}
+
+/**
+ * Builds a deterministic, compact L0 Document Skeleton (< ~480 tokens) for the
+ * immutable Prompt-Cache-pinned system prefix so the Agent knows the document
+ * map from Turn 0 without spending a round-trip on `get_document_overview`.
+ */
+export function buildPinnedDocumentSkeleton(
+  info: Pick<DocumentInfo, 'docId' | 'title' | 'pageCount'>,
+  outline: readonly SkeletonOutlineEntry[],
+): string {
+  const lines: string[] = [
+    '## 当前主文档 L0 骨架（缓存前缀固定段）',
+    `- 文档 ID：\`${info.docId}\``,
+    `- 文档标题：${info.title}`,
+    `- 总页数：${info.pageCount} 页`,
+  ];
+  if (outline.length > 0) {
+    const shown = outline.slice(0, 28);
+    lines.push(`- 目录结构（共 ${outline.length} 项，展示前 ${shown.length} 项）：`);
+    for (const item of shown) {
+      const depth = Math.max(0, Math.min(2, (item.level ?? 1) - 1));
+      const indent = '  '.repeat(depth);
+      const cleanTitle = item.title.replace(/\s+/g, ' ').trim().slice(0, 68);
+      lines.push(`${indent}- [p.${item.pageIndex + 1}] ${cleanTitle}`);
+    }
+  } else {
+    lines.push('- 目录结构：无原生 PDF 书签（可通过 `search_document` / `lookup_symbol` 精准定位）。');
+  }
+  return lines.join('\n');
+}
+
 export interface HistoryCompactionResult {
   /** Compacted prior turns ready to prepend before the new user turn. */
   recentMessages: AgentMessage[];
@@ -46,8 +105,9 @@ export interface HistoryCompactionResult {
 
 /**
  * Keeps the most recent turns verbatim up to `budgetTokens` (always keeping at
- * least the last 4 messages) and summarizes older turns into a concise, citation-
- * preserving digest so long manual-debugging sessions stay sharp.
+ * least the last 4 messages) and summarizes older turns into a concise,
+ * evidence-preserving digest (keeping `[p.N]`, verified URLs/papers, and
+ * artifacts intact) so long manual-debugging sessions stay sharp.
  */
 export function compactConversationHistory(
   history: readonly AgentMessage[],
@@ -75,18 +135,36 @@ export function compactConversationHistory(
 
   const older = history.slice(0, foldedCount);
   const digestLines: string[] = [
-    `[早期对话摘要：已折叠更早的 ${foldedCount} 条消息，仅保留核验过的页码与要点；如需细节请用工具重读原页]`,
+    `[早期对话摘要：已折叠更早的 ${foldedCount} 条消息，强制保留全部已核验页码、外部文献与产物锚点；如需逐字核对请重读原页]`,
   ];
   const citedPages = new Set<number>();
+  const verifiedSources = new Map<string, string>();
+  const createdArtifacts = new Set<string>();
+
   for (const m of older) {
     for (const p of m.citations) citedPages.add(p);
+    for (const ev of m.evidencePages ?? []) citedPages.add(ev.pageIndex);
+    for (const src of m.evidenceSources ?? []) {
+      verifiedSources.set(src.sourceId, src.url ? `${src.label} (${src.url})` : src.label);
+    }
+    for (const artId of m.artifactIds ?? []) createdArtifacts.add(artId);
+
     const snippet = m.content.replace(/\s+/g, ' ').trim().slice(0, 140);
     const roleLabel = m.role === 'user' ? '用户问' : 'Agent 结论';
-    const citeTag = m.citations.length > 0 ? ` (${m.citations.slice(0, 4).map((p) => `[p.${p + 1}]`).join(' ')})` : '';
+    const citeTag =
+      m.citations.length > 0 ? ` (${m.citations.slice(0, 4).map((p) => `[p.${p + 1}]`).join(' ')})` : '';
     digestLines.push(`- ${roleLabel}：${snippet}${m.content.length > 140 ? '…' : ''}${citeTag}`);
   }
   if (citedPages.size > 0) {
-    digestLines.push(`- 早期已核验页码：${[...citedPages].sort((a, b) => a - b).map((p) => `[p.${p + 1}]`).join(', ')}`);
+    digestLines.push(
+      `- 早期已核验页码锚点：${[...citedPages].sort((a, b) => a - b).map((p) => `[p.${p + 1}]`).join(', ')}`,
+    );
+  }
+  if (verifiedSources.size > 0) {
+    digestLines.push(`- 早期已核验外部/附件来源：${[...verifiedSources.values()].slice(0, 8).join('；')}`);
+  }
+  if (createdArtifacts.size > 0) {
+    digestLines.push(`- 已沉淀产物 ID：${[...createdArtifacts].slice(0, 6).join(', ')}`);
   }
 
   return {
@@ -99,21 +177,29 @@ export function compactConversationHistory(
 export interface PruneToolResultsOutput {
   messages: Message[];
   prunedCount: number;
+  offloadedCount: number;
   estimatedTokens: number;
 }
 
 /**
  * Compacts stale large tool results and earlier base64 images inside an active
- * multi-turn Agent loop so the model stays focused on current evidence without
- * blowing context limits or re-paying for stale 2MB page images every turn.
+ * multi-turn Agent loop. When an `ObservationStore` is supplied, verbose stale
+ * text results are offloaded losslessly to `obs-NNN` handles so the model can
+ * re-read any exact slice via `read_observation` without re-calling the tool.
  */
 export function pruneStaleToolResults(
   messages: readonly Message[],
-  options: { keepRecentToolResults?: number; softTokenBudget?: number; staleTextThreshold?: number } = {},
+  options: {
+    keepRecentToolResults?: number;
+    softTokenBudget?: number;
+    staleTextThreshold?: number;
+    observationStore?: ObservationStore;
+  } = {},
 ): PruneToolResultsOutput {
   const keepRecent = options.keepRecentToolResults ?? 4;
   const softBudget = options.softTokenBudget ?? 42_000;
   const staleTextThreshold = options.staleTextThreshold ?? 1400;
+  const store = options.observationStore;
 
   const toolIndices: number[] = [];
   for (let i = 0; i < messages.length; i++) {
@@ -123,20 +209,34 @@ export function pruneStaleToolResults(
   const currentTokens = estimateMessageTokens(messages);
 
   let prunedCount = 0;
+  let offloadedCount = 0;
   const result = messages.map((msg, idx) => {
     if (msg.role !== 'toolResult' || protectedIndices.has(idx)) return msg;
     const tr = msg as ToolResultMessage;
     const hasImage = tr.content.some((p) => p.type === 'image');
-    const textLen = tr.content.reduce((sum, p) => sum + (p.type === 'text' ? p.text.length : 0), 0);
+    const fullText = tr.content
+      .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+      .map((p) => p.text)
+      .join('\n');
+    const textLen = fullText.length;
 
+    // Skip already-archived stubs.
+    if (!hasImage && fullText.startsWith('[Archived ')) return msg;
     // Always prune stale base64 images outside the recent window; prune verbose text dumps when over soft budget or >threshold.
     if (!hasImage && textLen <= staleTextThreshold && currentTokens <= softBudget) return msg;
 
-    const firstText = tr.content.find((p) => p.type === 'text');
-    const head = firstText && firstText.type === 'text' ? firstText.text.slice(0, 180).replace(/\s+/g, ' ').trim() : '';
-    const stub = hasImage
-      ? `[Archived image tool output (${tr.toolName}): ${head}. Call inspect_page_image again if you need to re-inspect pixels.]`
-      : `[Archived ${tr.toolName} output (${textLen} chars): ${head}… Call ${tr.toolName} again if you need exact verbatim text.]`;
+    const head = fullText.slice(0, 180).replace(/\s+/g, ' ').trim();
+    let stub: string;
+    if (hasImage) {
+      stub = `[Archived image tool output (${tr.toolName}): ${head}. Call inspect_page_image again if you need to re-inspect pixels.]`;
+    } else if (store && !fullText.startsWith('[Observation Offloaded:')) {
+      const meta = store.put(tr.toolName, fullText);
+      offloadedCount++;
+      const anchorHint = meta.anchors.length > 0 ? ` | anchors: ${meta.anchors.slice(0, 6).join(', ')}` : '';
+      stub = `[Archived ${tr.toolName} output -> handle ${meta.refId} (${meta.lineCount} lines, ${meta.charCount} chars${anchorHint}): ${head}… Call read_observation({ refId: "${meta.refId}", query / startLine }) if you need exact verbatim lines.]`;
+    } else {
+      stub = `[Archived ${tr.toolName} output (${textLen} chars): ${head}… Call ${tr.toolName} again if you need exact verbatim text.]`;
+    }
 
     prunedCount++;
     return {
@@ -148,6 +248,7 @@ export function pruneStaleToolResults(
   return {
     messages: result,
     prunedCount,
+    offloadedCount,
     estimatedTokens: estimateMessageTokens(result),
   };
 }

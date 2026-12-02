@@ -93,6 +93,40 @@ export interface SourceEvidenceRecord {
   url?: string;
 }
 
+export interface AgentContextStats {
+  estimatedInputTokens: number;
+  contextWindowTokens: number;
+  utilizationPct: number;
+  cacheReadTokens: number;
+  offloadedObservations: number;
+  compactedMessages: number;
+  prunedToolOutputs: number;
+  pinnedPrefixTokens: number;
+}
+
+export type AgentUiAction =
+  | { kind: 'open_document'; docId: string; fileName: string; title: string; pageIndex?: number }
+  | {
+      kind: 'annotation_added';
+      docId: string;
+      pageIndex: number;
+      annotationId: string;
+      quote: string;
+      color: 'yellow' | 'green' | 'blue' | 'pink';
+      note?: string;
+    }
+  | {
+      kind: 'control_view';
+      viewMode?: 'split' | 'target' | 'source';
+      workspaceMode?: 'reader' | 'split' | 'agent';
+      syncScroll?: boolean;
+      zoom?: number;
+      fitWidth?: boolean;
+      theme?: 'light' | 'dark' | 'system';
+      brightness?: number;
+    }
+  | { kind: 'library_updated' };
+
 export interface AgentMessage {
   id: string;
   sessionId: string;
@@ -105,6 +139,8 @@ export interface AgentMessage {
   evidenceSources?: SourceEvidenceRecord[];
   /** Attachment IDs explicitly uploaded with this user message. */
   attachmentIds?: string[];
+  /** Context engineering telemetry captured for this assistant turn. */
+  contextStats?: AgentContextStats;
   toolTraces: AgentToolTrace[];
   artifactIds: string[];
   createdAt: string;
@@ -171,5 +207,7 @@ export type AgentEvent =
   | { type: 'tool_end'; runId: string; trace: AgentToolTrace }
   | { type: 'artifact_saved'; runId: string; artifact: AgentArtifact }
   | { type: 'navigate'; runId: string; pageIndex: number }
+  | { type: 'context_stats'; runId: string; stats: AgentContextStats }
+  | { type: 'ui_action'; runId: string; action: AgentUiAction }
   | { type: 'run_done'; runId: string; message: AgentMessage; session: AgentSession }
   | { type: 'run_error'; runId: string; message: string };
