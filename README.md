@@ -2,24 +2,38 @@
 
 BabelPaper 是一个本地优先（Local-First）的结构保持 PDF 翻译阅读器与文档 Agent 工作台，面向外文学术论文与长篇技术/芯片手册的阅读、翻译与查证场景。项目基于 Electron、React、TypeScript 与 Node.js（内置 `node:sqlite`）构建，采用 BYOK（Bring Your Own Key）模式直接对接用户自行配置的模型服务。
 
+## 界面预览
+
+> **浅色护眼双栏对开**：原页排版与图表/公式高保真对照翻译，支持句级双向高亮批注、同步滚动与护眼亮度调节。
+
+![BabelPaper 浅色护眼双栏结构保持对照翻译](docs/images/bilingual-reader.png)
+
+> **深色低眩光分栏 · Document Agent**：并排展开研读助手，透明展示 FTS5 检索 / 原文精读 / 字面核验 / 学术文献检索调用链，支持 `[p.N]` 页码一键直跳与外链文献溯源。
+
+![BabelPaper 深色分栏 Document Agent 与联网学术溯源](docs/images/agent-workspace-dark.png)
+
 ---
 
 ## 功能概览
 
-### 1. 结构保持阅读与按需翻译
+### 1. 结构保持阅读、按需翻译与护眼阅读体验
 - **按需翻译调度**：打开 PDF 时仅加载文档结构与索引，不自动启动整篇翻译；用户可按当前页、当前章节、全文或指定段落手动触发流式翻译，并支持随时暂停、恢复与单段重译。
 - **版面与图文保真**：基于 PDF 原页坐标进行排版与高分辨率画布渲染；图像、表格与公式区域直接从原 PDF 裁剪呈现，文字块按句级流式提交，并在模型前后对数字、引用标记与术语表词条做结构化保护。
 - **双栏视图与批注同步**：支持双栏（原文/译文）、仅译文、仅原文三种视图及锚点同步滚动；在原文或译文侧创建的高亮、下划线与批注会按句级映射同步至另一侧并持久化。
+- **护眼纸色与亮度调节**：内置柔雾灰、浅云灰、暖石灰、暖羊皮等浅色纸面与低眩光深色夜读主题（插图保持原色不反相）；浅/深色亮度独立记忆（`45%–100%`），深色切浅色自动柔和过渡防刺眼。
 
 ### 2. 长文档加载与本地全文索引
 - **懒解析与书签导航**：页数超过 40 页的文档自动采用按需懒解析，优先读取 PDF 原生书签目录并按访问位置解析页面；支持逐页读取实际宽高，适配正文中混排的横向表格或折页。
 - **分片流式加载**：托管库中的 PDF 支持 HTTP `206 Partial Content` 字节范围请求（64 KB 分片），减少大文件打开时的内存占用与重复传输。
 - **SQLite FTS5 与符号索引**：每个文档在本地独立维护 `search.sqlite`（基于 Node 24 内置 `node:sqlite`，无额外原生编译依赖）。分词器配置为 `unicode61 tokenchars '_-.:'`，以保留寄存器名（如 `SPI_CR1`）、十六进制地址（如 `0x40013000`）与章节编号（如 `28.5.1`）等技术词元；同时提供前缀通配（`SPI_*`）、当前页标题加权 BM25、页码范围过滤，以及独立提取的寄存器/地址/图表编号符号表。
 
-### 3. Document Agent 与上下文管理
+### 3. Document Agent、双轨联网与学术文献检索
 - **有界工具调用**：Agent 通过受限工具按需读取文档，而非将整篇文档直接注入上下文。工具涵盖目录与状态概览、全文与符号检索、单次最多 5 页的原/译文读取、整页或归一化区域高清截图、原页字面比对（`verify_quote`）、定向页面翻译、术语表维护及 Markdown 产物（Artifacts）保存。
+- **双轨联网与学术文献检索**：
+  - **厂商原生服务端联网（免额外 Key）**：自动适配 OpenAI Responses（`web_search`）、Anthropic Messages（`web_search_20250305`）、Google Gemini（独立 `googleSearch` 子调用）、DeepSeek（`deepseek_web_search`）与 StepFun（`/v1/search`），遇到不支持原生参数的中转站时自动静默降级。
+  - **开放学术库与主流搜索 API**：内置 **OpenAlex、arXiv、Semantic Scholar、Crossref、PubMed** 五大开放学术检索源（零 Key 开箱即用，支持并行去重与 DOI/引文链精查），并可选配置 **Tavily、Exa、Brave Search、Serper（Web + Scholar）、博查 Bocha** 通用联网检索。
 - **上下文压缩与剪枝**：多轮长会话中，保留最近完整对话并将超出预算的早期历史折叠为带页码引用的摘要；单轮多步工具调用中，自动将较早的 base64 页面图像和冗长原文输出归档为可回查存根，以控制上下文长度与 Token 消耗。
-- **来源展示**：前端保留每次工具调用的耗时与预览，支持正文 `[p.N]` 页码点击跳转，并在助手消息下方列出本轮实际经由工具查阅或核验过的原页与附件来源。
+- **可核验来源展示**：前端保留每次工具调用的耗时与预览，支持正文 `[p.N]` 页码点击跳转与外链论文一键打开，并在助手消息下方列出本轮实际经由工具查阅或核验过的原页、附件与外部文献来源。
 
 ### 4. 会话内补充文件与跨文档检索
 项目列表以 PDF 为主要文档单位；在单篇 PDF 的对话过程中，可通过输入框上传、拖拽或粘贴补充文件（存储于对应文档的 `attachments/` 目录下），供 Agent 与主文档联合分析：
@@ -68,8 +82,9 @@ flowchart LR
 
   subgraph Engine["@babelpaper/engine (Electron utilityProcess / Node 24)"]
     Harness["DocumentHarness / DocumentSession"]
-    Agent["DocumentAgent (16 Tools + 上下文管理)"]
+    Agent["DocumentAgent (19 Tools + 上下文管理)"]
     FTS["SearchIndex (SQLite FTS5 + Symbols)"]
+    Search["多源学术文献 & 联网搜索适配器"]
     Attach["多格式解析与只读 SQLite 表格查询"]
     Lib["ManagedLibrary"]
   end
@@ -79,6 +94,7 @@ flowchart LR
   LocalAPI <--> Lib
   Agent --> Harness
   Agent --> FTS
+  Agent --> Search
   Agent --> Attach
   Harness --> FTS
   Harness --> Lib
@@ -129,7 +145,8 @@ pnpm package:smoke
 
 ## 模型配置与安全边界
 
-- **支持的模型接口**：OpenAI（Responses API）、Anthropic（Messages API）、Google Gemini、DeepSeek、StepFun 以及 OpenAI 兼容接口（可自定义 Base URL、模型名与推理强度）。
+- **多提供商分组与模型管理**：支持添加多个官方或自定义模型提供商分组，各自独立加密保存 API Key、Base URL 与模型清单，支持在线拉取 `/models` 列表，并在输入框按分组搜索切换模型、6 档推理强度及可选 `service_tier` 速度档位。
+- **支持的模型接口**：OpenAI（Responses API）、Anthropic（Messages API）、Google Gemini、DeepSeek、StepFun 以及 OpenAI 兼容接口。
 - **密钥与进程隔离**：
   - 桌面端使用 Electron `safeStorage` 加密保存 API Key，明文密钥仅由主进程传递给隔离的引擎 `utilityProcess`，不暴露给渲染进程。
   - 桌面端引擎内置的 HTTP/SSE 接口仅监听 `127.0.0.1` 随机空闲端口，每次启动生成独立的 256-bit 随机令牌并通过请求头 `X-Babel-Token`（或资源 URL 参数）校验。
@@ -154,7 +171,8 @@ packages/
 │  ├─ src/store/             ProjectStore（.babel SQLite 持久化与事件 outbox）
 │  ├─ src/translation/       句级分块计划、引用/术语保护、流式解码与校验
 │  ├─ src/layout/            源版面质量评估与目标排版审校
-│  ├─ src/providers/         PiModelDriver（多协议 BYOK 驱动）与 FakeModelDriver
+│  ├─ src/providers/         PiModelDriver（多协议 BYOK 驱动与原生联网适配）与 FakeModelDriver
+│  ├─ src/search/            五大学术文献库（OpenAlex / arXiv / S2 / Crossref / PubMed）与多类联网搜索 API
 │  └─ src/analysis/          pdf.js 文本、书签与页面结构抽取
 └─ desktop/                  Electron 桌面端与浏览器开发端
    ├─ src/main/              主进程：窗口管理、设置与 safeStorage、引擎进程托管、更新模块
