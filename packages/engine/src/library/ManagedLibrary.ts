@@ -141,6 +141,13 @@ export class ManagedLibrary {
     return join(this.docDir(docId), 'artifacts');
   }
 
+  /** Directory storing user-authored Progressive Disclosure `*.md` Agent Skills (`<rootDir>/skills/`). */
+  skillsDir(): string {
+    const dir = join(this.rootDir, 'skills');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
   attachmentsDir(docId: string): string {
     const dir = join(this.docDir(docId), 'attachments');
     mkdirSync(dir, { recursive: true });

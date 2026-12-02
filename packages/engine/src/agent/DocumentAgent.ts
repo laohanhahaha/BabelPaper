@@ -8,10 +8,18 @@
  * chip datasheet never overflows the model context window.
  */
 
-import { existsSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
 import type { Annotation, AnnotationColor, AnnotationKind } from '@babelpaper/core';
 import type { ImageContent, Message, TextContent, Tool, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
+import {
+  buildPresentationSpecFromWalkthrough,
+  parsePresentationArtifact,
+  parseWalkthroughArtifact,
+  renderPresentationAndBuildPptx,
+  serializePresentationArtifact,
+  serializeWalkthroughArtifact,
+} from '../export/pptxGenerator';
 import type { DocumentHarness } from '../harness/DocumentHarness';
 import type { DocumentSession } from '../harness/DocumentSession';
 import { SearchIndex } from '../index/SearchIndex';
@@ -43,6 +51,7 @@ import {
   pruneStaleToolResults,
 } from './contextManager';
 import { ObservationStore } from './observationStore';
+import { SkillRegistry } from './skillEngine';
 import type {
   AgentArtifact,
   AgentArtifactKind,
@@ -54,9 +63,17 @@ import type {
   AgentToolTrace,
   AgentUiAction,
   EvidenceMethod,
+  FigureCropSpec,
+  MemoryLayer,
   PageEvidenceRecord,
+  PresentationSlide,
+  PresentationSpec,
+  PresentationTheme,
+  SkillDefinition,
   SourceEvidenceMethod,
   SourceEvidenceRecord,
+  WalkthroughSpec,
+  WalkthroughStep,
 } from './types';
 
 export interface DocumentAgentOptions {
@@ -327,6 +344,142 @@ const AGENT_TOOLS: Tool[] = [
       brightness: { type: 'integer', minimum: 45, maximum: 100, description: 'Adjust eye-care brightness percentage (45–100) for the active theme.' },
     },
   ),
+  toolDef(
+    'save_memory',
+    'Persist a user reading preference/habit (`profile`), cross-paper insight (`episodic`), or document-specific finding (`document`) in the 3-layer SQLite memory engine. Use `memKey` for keyed preference slots (e.g. "explanation_style", "background", "translation_style") so updates cleanly overwrite instead of duplicating.',
+    {
+      layer: { type: 'string', enum: ['profile', 'episodic', 'document'], description: 'Memory layer: "profile" (global user habit/preference), "episodic" (cross-document milestone/insight), or "document" (current document working memory).' },
+      content: { type: 'string', description: 'Concise, durable memory statement (1–3 sentences).' },
+      memKey: { type: 'string', description: 'Optional stable key slot (e.g. "explanation_style", "research_field") for idempotent updates.' },
+      category: { type: 'string', description: 'Short category label such as "preference", "background", "habit", "insight", "terminology", "question".' },
+      tags: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'Optional searchable keywords/tags.' },
+      pages: { type: 'array', items: { type: 'integer', minimum: 1 }, maxItems: 8, description: 'Optional 1-based page numbers supporting this memory.' },
+      pinned: { type: 'boolean', description: 'Pin critical profile preferences or invariants so they are always prioritized.' },
+    },
+    ['layer', 'content'],
+  ),
+  toolDef(
+    'recall_memory',
+    'Search or list persisted 3-layer memories (user profile/habits, cross-paper episodic memories, and current document working memories) using hybrid FTS5 BM25 + recency + confidence ranking.',
+    {
+      query: { type: 'string', description: 'Search keywords or empty string to list top pinned/recent memories.' },
+      layer: { type: 'string', enum: ['all', 'profile', 'episodic', 'document'], description: 'Optional layer filter (default "all").' },
+      includeAllDocs: { type: 'boolean', description: 'Include memories from other documents too (default false).' },
+      limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Max memory items to return (default 8).' },
+    },
+  ),
+  toolDef(
+    'forget_memory',
+    'Delete an outdated or incorrect memory from the 3-layer memory store by `memoryId` or by `(layer + memKey)`.',
+    {
+      memoryId: { type: 'string', description: 'Exact memory ID (`mem-...`) returned by `recall_memory` or `save_memory`.' },
+      layer: { type: 'string', enum: ['profile', 'episodic', 'document'], description: 'Layer when deleting by `memKey`.' },
+      memKey: { type: 'string', description: 'Key slot to delete when `memoryId` is omitted.' },
+    },
+  ),
+  toolDef(
+    'load_skill',
+    'Progressive Disclosure Tier 1 loader: fetch the full Standard Operating Procedure (SOP) playbook for a skill listed in the Tier 0 Skill Index (e.g. "guided-walkthrough", "ppt-deck", "paper-deep-dive", "reviewer-critique", "chip-register-audit", "literature-survey", or a custom skill).',
+    {
+      skillId: { type: 'string', description: 'Skill ID or /slashCommand from the Tier 0 Skill Index.' },
+    },
+    ['skillId'],
+  ),
+  toolDef(
+    'create_walkthrough',
+    'Create a NotebookLM-style interactive step-by-step Guided Walkthrough for the current PDF, complete with synced `[p.N]` page anchors, optional cropped PDF figure previews, key bullet takeaways, and Socratic self-check Q&A cards. Opens automatically in the interactive Walkthrough Player (which also supports 1-click `.pptx` export).',
+    {
+      title: { type: 'string', description: 'Concise walkthrough title.' },
+      subtitle: { type: 'string', description: '1-sentence core thesis or reading hook.' },
+      estimatedMinutes: { type: 'integer', minimum: 1, maximum: 60, description: 'Estimated guided reading duration in minutes (default 5).' },
+      audience: { type: 'string', description: 'Optional target reader framing (e.g. "研究生快速精读" or "嵌入式驱动工程师").' },
+      steps: {
+        type: 'array',
+        minItems: 2,
+        maxItems: 12,
+        items: {
+          type: 'object',
+          properties: {
+            title: { type: 'string', description: 'Step heading.' },
+            badge: { type: 'string', description: 'Short stage pill (e.g. "问题痛点", "核心架构", "实验验证", "总结启发").' },
+            summary: { type: 'string', description: '1-sentence TL;DR takeaway for this step.' },
+            explanation: { type: 'string', description: 'Clear intuitive walkthrough narration (Markdown supported).' },
+            keyPoints: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 6, description: '3–4 crisp bullet takeaways.' },
+            page: { type: 'integer', minimum: 1, description: '1-based anchor page number in the current PDF.' },
+            quote: { type: 'string', description: 'Optional short verbatim anchor quote from that page.' },
+            figureCrop: {
+              type: 'object',
+              properties: {
+                page: { type: 'integer', minimum: 1, description: '1-based page containing the figure or table.' },
+                region: {
+                  type: 'array',
+                  items: { type: 'number', minimum: 0, maximum: 1 },
+                  minItems: 4,
+                  maxItems: 4,
+                  description: 'Optional normalized crop box [x0, y0, x1, y1] in 0..1 page coordinates (origin top-left).',
+                },
+                caption: { type: 'string', description: 'Concise caption for the cropped figure.' },
+              },
+              required: ['page'],
+              additionalProperties: false,
+            },
+            question: { type: 'string', description: 'Optional Socratic comprehension question.' },
+            answer: { type: 'string', description: 'Concise answer to the comprehension question.' },
+          },
+          required: ['title', 'summary', 'explanation', 'keyPoints', 'page'],
+          additionalProperties: false,
+        },
+      },
+    },
+    ['title', 'steps'],
+  ),
+  toolDef(
+    'create_presentation',
+    'Generate a real downloadable 16:9 widescreen `.pptx` presentation from the current PDF, automatically cropping and embedding high-DPI original figures/tables from specified PDF pages with speaker notes and `[p.N]` source badges. Opens immediately in the Slide Deck Preview modal.',
+    {
+      title: { type: 'string', description: 'Presentation deck title.' },
+      subtitle: { type: 'string', description: 'Deck subtitle / core contribution.' },
+      author: { type: 'string', description: 'Optional presenter or paper authors.' },
+      theme: { type: 'string', enum: ['academic', 'dark', 'minimal'], description: 'Visual slide theme (default "academic").' },
+      slides: {
+        type: 'array',
+        minItems: 3,
+        maxItems: 18,
+        items: {
+          type: 'object',
+          properties: {
+            layout: { type: 'string', enum: ['title', 'agenda', 'content', 'figure_split', 'summary'], description: 'Slide layout template.' },
+            section: { type: 'string', description: 'Optional short section pill shown at top-left.' },
+            title: { type: 'string', description: 'Concise slide title.' },
+            subtitle: { type: 'string', description: 'Optional subtitle (for title slides).' },
+            callout: { type: 'string', description: 'Optional highlighted 1-line insight box.' },
+            bullets: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'Concise slide bullets (keep each ≤35 chars for clean slides).' },
+            speakerNotes: { type: 'string', description: 'Spoken presenter notes attached to the PowerPoint notes pane.' },
+            pages: { type: 'array', items: { type: 'integer', minimum: 1 }, maxItems: 8, description: '1-based source PDF pages cited on this slide.' },
+            figureCrop: {
+              type: 'object',
+              properties: {
+                page: { type: 'integer', minimum: 1, description: '1-based PDF page to crop a real PNG figure from.' },
+                region: {
+                  type: 'array',
+                  items: { type: 'number', minimum: 0, maximum: 1 },
+                  minItems: 4,
+                  maxItems: 4,
+                  description: 'Normalized crop region [x0, y0, x1, y1] in 0..1 page coordinates (origin top-left).',
+                },
+                caption: { type: 'string', description: 'Figure caption printed under the embedded PNG.' },
+              },
+              required: ['page'],
+              additionalProperties: false,
+            },
+          },
+          required: ['layout', 'title'],
+          additionalProperties: false,
+        },
+      },
+    },
+    ['title', 'slides'],
+  ),
 ];
 
 const LITERATURE_TOOLS: Tool[] = [
@@ -406,6 +559,10 @@ const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻
 - **软件内主动控制（App-Control）与上下文句柄**：
   - 用户要求打开文档库中的其他论文/手册时，先用 \`list_project_sources\` 查明 \`docId\` 再调用 \`open_library_document\`；用户提供 arXiv 或 PDF 链接要求下载入库时，调用 \`import_paper_from_url\`；要求在原文标记重点/写批注时，先通过 \`read_pages\` 获取精确原文子串再调用 \`add_reader_annotation\`；要求切换视图、缩放、主题或护眼亮度时调用 \`control_reader_view\`。
   - 当较长工具输出被卸载为观察句柄（如 \`obs-001\`）时，如需核查特定行段或关键词，直接调用 \`read_observation\`，无需重复执行耗时原工具。
+- **长期记忆、领域技能与导读/PPT 产出**：
+  - 当用户明确表达长期偏好、研究背景或要求“记住……”时，调用 \`save_memory\`（用户习惯存 \`profile\` + 稳定 \`memKey\`，跨论文洞察存 \`episodic\`，当前文档关键结论存 \`document\`）；需查历史习惯或过往结论时调用 \`recall_memory\`；用户要求忘掉某条记忆时调用 \`forget_memory\`。
+  - 当任务契合下方 Tier 0 技能索引（如交互式导读 \`/walkthrough\`、汇报 PPT \`/ppt\`、三遍精读、审稿批判、芯片寄存器核查、跨文献综述）时，先调用 \`load_skill\` 载入完整 SOP 再按步执行。
+  - 用户要求快速流程讲解/导读时调用 \`create_walkthrough\`；要求生成汇报幻灯片/PPT 时调用 \`create_presentation\`（务必配合 \`figureCrop\` 裁剪嵌入 PDF 原图）。
 - **工程化表达**：使用简洁精准的简体中文，保留英文原名、寄存器符号、十六进制地址、位域范围 \`[bit_hi:bit_lo]\` 与物理单位。`;
 
 function extractCitationsFromText(text: string, maxPage: number): number[] {
@@ -484,6 +641,18 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
       return `在第 ${String(args.page ?? '')} 页添加原文高亮批注`;
     case 'control_reader_view':
       return '调整阅读器视图与护眼显示参数';
+    case 'save_memory':
+      return `写入长期记忆（${String(args.layer ?? 'episodic')}）`;
+    case 'recall_memory':
+      return args.query ? `检索长期记忆 “${String(args.query).slice(0, 28)}”` : '读取长期记忆与用户画像';
+    case 'forget_memory':
+      return '删除指定长期记忆';
+    case 'load_skill':
+      return `按需载入技能 SOP：${String(args.skillId ?? '')}`;
+    case 'create_walkthrough':
+      return `生成交互式导读《${String(args.title ?? '')}》`;
+    case 'create_presentation':
+      return `裁剪 PDF 原图并生成 PPTX《${String(args.title ?? '')}》`;
     default:
       return name;
   }
@@ -632,11 +801,49 @@ function sanitizePdfFileName(rawTitle: string | undefined, url: string): string 
   return clean.toLowerCase().endsWith('.pdf') ? clean : `${clean}.pdf`;
 }
 
+function normalizeRegionTuple(raw: unknown): [number, number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 4) return undefined;
+  const nums = raw.map((n) => Number(n));
+  if (nums.some((n) => !Number.isFinite(n))) return undefined;
+  const x0 = Math.max(0, Math.min(0.95, nums[0]!));
+  const y0 = Math.max(0, Math.min(0.95, nums[1]!));
+  const x1 = Math.max(x0 + 0.05, Math.min(1, nums[2]!));
+  const y1 = Math.max(y0 + 0.05, Math.min(1, nums[3]!));
+  return [x0, y0, x1, y1];
+}
+
+function parseFigureCropArg(raw: unknown, pageCount: number): FigureCropSpec | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawPage = Math.trunc(Number(obj.page ?? 0));
+  if (!Number.isFinite(rawPage) || rawPage < 1) return undefined;
+  const pageIndex = Math.max(0, Math.min(Math.max(0, pageCount - 1), rawPage - 1));
+  const region = normalizeRegionTuple(obj.region);
+  const caption = typeof obj.caption === 'string' && obj.caption.trim() ? obj.caption.trim().slice(0, 140) : undefined;
+  return {
+    pageIndex,
+    ...(region ? { region } : {}),
+    ...(caption ? { caption } : {}),
+  };
+}
+
+function safePptxFileName(title: string, idSuffix?: string): string {
+  const slug = title
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/\s+/g, '-')
+    .slice(0, 48)
+    .replace(/^-+|-+$/g, '');
+  const base = slug || 'presentation';
+  return idSuffix ? `${base}-${idSuffix}.pptx` : `${base}.pptx`;
+}
+
 export class DocumentAgent {
   private readonly activeRuns = new Map<string, AbortController>();
   private readonly sessionObservations = new Map<string, ObservationStore>();
   private readonly library?: ManagedLibrary;
   private readonly pdfLoader: DocumentLoader;
+  readonly skills: SkillRegistry;
 
   constructor(
     private readonly harness: DocumentHarness,
@@ -645,6 +852,115 @@ export class DocumentAgent {
   ) {
     this.library = options?.library;
     this.pdfLoader = options?.pdfLoader ?? defaultPdfLoader;
+    this.skills = new SkillRegistry({
+      skillsDir: options?.library ? options.library.skillsDir() : undefined,
+      store,
+    });
+  }
+
+  /**
+   * Exports any `'presentation'` or `'walkthrough'` artifact to a real 16:9
+   * `.pptx` binary buffer (reusing materialized `.pptx` on disk when available,
+   * or cropping PDF figures live from the active session / managed source PDF).
+   */
+  async exportArtifactToPptx(
+    artifactId: string,
+    themeOverride?: PresentationTheme,
+  ): Promise<{ fileName: string; buffer: Uint8Array; embeddedFigureCount: number }> {
+    const art = this.store.getArtifact(artifactId);
+    if (!art) throw new Error(`未找到产物：${artifactId}`);
+
+    let spec: PresentationSpec | null = null;
+    if (art.kind === 'presentation') {
+      spec = parsePresentationArtifact(art.markdown);
+      if (spec?.pptxFilePath && !themeOverride && this.library) {
+        const baseDir = resolve(this.library.docDir(art.docId));
+        const fullPath = resolve(baseDir, spec.pptxFilePath);
+        if (fullPath.startsWith(baseDir) && existsSync(fullPath)) {
+          const bytes = new Uint8Array(readFileSync(fullPath));
+          return {
+            fileName: safePptxFileName(spec.title),
+            buffer: bytes,
+            embeddedFigureCount: spec.embeddedFigureCount,
+          };
+        }
+      }
+    } else if (art.kind === 'walkthrough') {
+      const wt = parseWalkthroughArtifact(art.markdown);
+      if (wt) {
+        spec = buildPresentationSpecFromWalkthrough(wt, themeOverride ?? 'academic');
+      }
+    }
+
+    if (!spec) {
+      // Fallback: wrap arbitrary Markdown artifact into clean content slides.
+      const paragraphs = art.markdown
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').trim())
+        .filter((l) => l.length > 0 && !l.startsWith('<!--'))
+        .slice(0, 12);
+      spec = {
+        version: 1,
+        docId: art.docId,
+        docTitle: this.store.getDocument(art.docId)?.title || art.docId,
+        title: art.title,
+        theme: themeOverride ?? 'academic',
+        slides: [
+          { index: 1, layout: 'title', title: art.title, bullets: [], citations: [] },
+          {
+            index: 2,
+            layout: 'content',
+            section: '核心内容',
+            title: art.title,
+            bullets: paragraphs.slice(0, 6),
+            citations: art.citations,
+          },
+        ],
+        embeddedFigureCount: 0,
+        createdAt: art.updatedAt,
+      };
+    } else if (themeOverride) {
+      spec = { ...spec, theme: themeOverride };
+    }
+
+    const activeSession = this.harness.getSession(art.docId);
+    const lazyHolder: { source: Awaited<ReturnType<DocumentLoader['load']>> | null } = { source: null };
+    try {
+      const loadFigure = async (crop: FigureCropSpec) => {
+        if (activeSession) {
+          const img = await activeSession.previewPageImage(crop.pageIndex, crop.region);
+          return {
+            bytes: new Uint8Array(Buffer.from(img.data, 'base64')),
+            mimeType: img.mimeType === 'image/jpeg' ? ('image/jpeg' as const) : ('image/png' as const),
+          };
+        }
+        if (!lazyHolder.source && this.library) {
+          const pdfBytes = this.library.readSourcePdf(art.docId);
+          if (pdfBytes) {
+            lazyHolder.source = await this.pdfLoader.load(pdfBytes, `${art.docId}.pdf`);
+          }
+        }
+        if (lazyHolder.source?.previewPage) {
+          const img = await lazyHolder.source.previewPage(crop.pageIndex, crop.region);
+          return {
+            bytes: new Uint8Array(Buffer.from(img.data, 'base64')),
+            mimeType: img.mimeType === 'image/jpeg' ? ('image/jpeg' as const) : ('image/png' as const),
+          };
+        }
+        return null;
+      };
+
+      const built = await renderPresentationAndBuildPptx(spec, loadFigure);
+      return {
+        fileName: safePptxFileName(spec.title),
+        buffer: built.buffer,
+        embeddedFigureCount: built.embeddedFigureCount,
+      };
+    } finally {
+      if (lazyHolder.source) {
+        await lazyHolder.source.close().catch(() => undefined);
+      }
+    }
   }
 
   private getObservationStore(docId: string, sessionId: string, maxInlineChars?: number): ObservationStore {
@@ -731,9 +1047,32 @@ export class DocumentAgent {
     };
 
     try {
+      // Detect explicit Skill activation via UI `skillId` or leading `/slash` command.
+      const slashMatch = !request.skillId ? this.skills.detectExplicitSlashSkill(request.prompt) : null;
+      const activeSkill: SkillDefinition | null = request.skillId
+        ? (() => {
+            const found = this.skills.getSkill(request.skillId);
+            return found && found.enabled ? found : null;
+          })()
+        : (slashMatch?.skill ?? null);
+      const effectivePrompt = slashMatch ? slashMatch.cleanedPrompt : request.prompt;
+      this.store.memory.recordBehaviorEvent('agent:turns', session.info.title);
+      if (activeSkill) {
+        this.store.memory.recordBehaviorEvent(`skill:${activeSkill.id}`, activeSkill.name);
+      }
+
       const driver = await this.harness.getModelDriver();
       if (driver instanceof FakeModelDriver) {
-        const reply = await this.runSimulated(session, agentSession.id, request, runId, emit, toolTraces, artifactIds);
+        const reply = await this.runSimulated(
+          session,
+          agentSession.id,
+          { ...request, prompt: effectivePrompt },
+          runId,
+          emit,
+          toolTraces,
+          artifactIds,
+          activeSkill,
+        );
         const saved = this.store.appendMessage({
           sessionId: agentSession.id,
           role: 'assistant',
@@ -756,7 +1095,15 @@ export class DocumentAgent {
         budgets.maxInlineToolChars,
       );
       const sessionAttachments = this.store.listAttachments(session.docId, agentSession.id);
-      const contextBanner = this.buildUserTurnContext(session, request, sessionAttachments, turnAttachmentIds);
+      const memoryContext = this.store.memory.buildTurnMemoryContext(session.docId, effectivePrompt);
+      const contextBanner = this.buildUserTurnContext(
+        session,
+        { ...request, prompt: effectivePrompt },
+        sessionAttachments,
+        turnAttachmentIds,
+        memoryContext.text,
+        activeSkill,
+      );
       const compacted = compactConversationHistory(history, budgets.historyBudgetTokens);
       const webSearchEnabled = Boolean(request.webSearch);
       const searchConfig = this.harness.getSearchConfig();
@@ -773,12 +1120,14 @@ export class DocumentAgent {
           : [...AGENT_TOOLS, ...LITERATURE_TOOLS, WEB_SEARCH_TOOL]
         : AGENT_TOOLS;
 
-      // Prompt-Cache-Friendly immutable system prefix: static instructions + L0 Document Skeleton.
-      // Rolling summaries and per-turn dynamic context are placed in `messages` so server-side
+      // Prompt-Cache-Friendly immutable system prefix: static instructions + Tier 0
+      // Skill Index + L0 Document Skeleton. Rolling summaries, recalled memories,
+      // and active Tier 1 skill playbooks stay inside `messages` so server-side
       // Prefix Caching stays warm across turns on the same document.
       const baseSystem = webSearchEnabled ? `${AGENT_SYSTEM_PROMPT}${ONLINE_SEARCH_GUIDANCE}` : AGENT_SYSTEM_PROMPT;
+      const tier0Skills = this.skills.buildTier0PromptCatalog();
       const pinnedSkeleton = buildPinnedDocumentSkeleton(session.info, session.getOutlineEntries());
-      const pinnedSystem = `${baseSystem}\n\n${pinnedSkeleton}`;
+      const pinnedSystem = [baseSystem, tier0Skills, pinnedSkeleton].filter(Boolean).join('\n\n');
       const pinnedPrefixTokens = estimateChars(pinnedSystem) + estimateChars(JSON.stringify(activeTools));
 
       const messages: Message[] = [];
@@ -1026,6 +1375,8 @@ export class DocumentAgent {
     request: AgentRunRequest,
     sessionAttachments: readonly AgentAttachment[],
     turnAttachmentIds: readonly string[],
+    memoryContextText = '',
+    activeSkill: SkillDefinition | null = null,
   ): string {
     const stats = session.getStats();
     const lines = [
@@ -1033,6 +1384,14 @@ export class DocumentAgent {
     ];
     if (request.currentPage !== undefined) {
       lines.push(`[当前阅读位置] 第 ${request.currentPage + 1} 页。`);
+    }
+    if (memoryContextText) {
+      lines.push(memoryContextText);
+    }
+    if (activeSkill) {
+      lines.push(
+        `[已激活领域技能（Progressive Disclosure · Tier 1）：${activeSkill.name} (${activeSkill.slashCommand}) — 请严格遵循以下 SOP 执行]\n${activeSkill.instructions}`,
+      );
     }
     if (request.selection?.text) {
       const pageLabel = request.selection.pageIndex !== undefined ? `（第 ${request.selection.pageIndex + 1} 页` : '';
@@ -2228,6 +2587,316 @@ export class DocumentAgent {
         };
       }
 
+      case 'save_memory': {
+        const layer: MemoryLayer =
+          args.layer === 'profile' || args.layer === 'document' ? args.layer : 'episodic';
+        const content = String(args.content ?? '').trim();
+        if (!content) throw new Error('记忆内容不能为空');
+        const memKey = typeof args.memKey === 'string' && args.memKey.trim() ? args.memKey.trim() : undefined;
+        const category = typeof args.category === 'string' && args.category.trim() ? args.category.trim() : undefined;
+        const tags = Array.isArray(args.tags) ? args.tags.map((t) => String(t)) : undefined;
+        const citations = Array.isArray(args.pages)
+          ? args.pages
+              .map((n) => Math.trunc(Number(n)) - 1)
+              .filter((n) => Number.isInteger(n) && n >= 0 && n < pageCount)
+          : undefined;
+        const saved = this.store.memory.upsert({
+          layer,
+          scope: layer === 'document' ? 'document' : 'global',
+          docId: layer === 'profile' ? null : session.docId,
+          memKey,
+          category,
+          content,
+          tags,
+          citations,
+          pinned: typeof args.pinned === 'boolean' ? args.pinned : layer === 'profile',
+          source: 'agent',
+        });
+        emit({ type: 'ui_action', runId, action: { kind: 'memories_updated' } });
+        const layerLabel = layer === 'profile' ? '用户画像' : layer === 'document' ? '当前文档记忆' : '跨文档情景记忆';
+        return {
+          preview: `已保存${layerLabel}（${saved.id}）`,
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, memory: saved }) }],
+        };
+      }
+
+      case 'recall_memory': {
+        const query = typeof args.query === 'string' ? args.query.trim() : '';
+        const layerArg = typeof args.layer === 'string' ? args.layer : 'all';
+        const layers: MemoryLayer[] | undefined =
+          layerArg === 'profile' || layerArg === 'episodic' || layerArg === 'document' ? [layerArg] : undefined;
+        const includeAllDocs = Boolean(args.includeAllDocs);
+        const limit = Math.max(1, Math.min(20, Number(args.limit ?? 8)));
+        const hits = this.store.memory.recall(query, {
+          docId: includeAllDocs ? null : session.docId,
+          layers,
+          limit,
+          touchAccess: true,
+        });
+        return {
+          preview: hits.length > 0 ? `召回 ${hits.length} 条相关长期记忆` : '未命中相关长期记忆',
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                query,
+                count: hits.length,
+                memories: hits.map((m) => ({
+                  id: m.id,
+                  layer: m.layer,
+                  category: m.category,
+                  memKey: m.memKey,
+                  docId: m.docId,
+                  content: m.content,
+                  tags: m.tags,
+                  pages: m.citations.map((p) => p + 1),
+                  pinned: m.pinned,
+                  score: m.score,
+                })),
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'forget_memory': {
+        const memoryId = typeof args.memoryId === 'string' ? args.memoryId.trim() : '';
+        let removed = 0;
+        if (memoryId) {
+          removed = this.store.memory.delete(memoryId) ? 1 : 0;
+        } else {
+          const layer: MemoryLayer =
+            args.layer === 'profile' || args.layer === 'document' ? args.layer : 'episodic';
+          const memKey = typeof args.memKey === 'string' ? args.memKey.trim() : '';
+          if (!memKey) throw new Error('请提供 memoryId 或 memKey');
+          removed = this.store.memory.deleteByKey(layer, memKey, layer === 'document' ? session.docId : undefined);
+        }
+        if (removed > 0) {
+          emit({ type: 'ui_action', runId, action: { kind: 'memories_updated' } });
+        }
+        return {
+          preview: removed > 0 ? `已删除 ${removed} 条记忆` : '未找到需要删除的记忆',
+          content: [{ type: 'text', text: JSON.stringify({ ok: removed > 0, removed }) }],
+        };
+      }
+
+      case 'load_skill': {
+        const rawSkill = String(args.skillId ?? '').trim();
+        if (!rawSkill) throw new Error('skillId 不能为空');
+        const skill = this.skills.getSkill(rawSkill);
+        if (!skill) {
+          const available = this.skills.listSummaries({ enabledOnly: true }).map((s) => `${s.id} (${s.slashCommand})`);
+          throw new Error(`未找到技能 “${rawSkill}”；当前可用技能：${available.join(', ')}`);
+        }
+        if (!skill.enabled) {
+          throw new Error(`技能「${skill.name}」(${skill.id}) 当前已被禁用，用户可在设置中重新启用。`);
+        }
+        this.store.memory.recordBehaviorEvent(`skill:${skill.id}`, skill.name);
+        return {
+          preview: `已载入技能 SOP：《${skill.name}》(${skill.slashCommand})`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                id: skill.id,
+                name: skill.name,
+                slashCommand: skill.slashCommand,
+                category: skill.category,
+                recommendedTools: skill.recommendedTools,
+                instructions: skill.instructions,
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'create_walkthrough': {
+        const title = String(args.title ?? '').trim() || `${session.info.title} 交互式导读`;
+        const subtitle = typeof args.subtitle === 'string' && args.subtitle.trim() ? args.subtitle.trim() : undefined;
+        const audience = typeof args.audience === 'string' && args.audience.trim() ? args.audience.trim() : undefined;
+        const rawSteps = Array.isArray(args.steps) ? (args.steps as Record<string, unknown>[]) : [];
+        if (rawSteps.length === 0) throw new Error('导读至少需要包含 1 个步骤');
+
+        const steps: WalkthroughStep[] = rawSteps.slice(0, 12).map((raw, i) => {
+          const rawPage = Math.trunc(Number(raw.page ?? 1));
+          const pageIndex = Math.max(0, Math.min(Math.max(0, pageCount - 1), rawPage - 1));
+          const figureCrop = parseFigureCropArg(raw.figureCrop, pageCount);
+          const keyPoints = Array.isArray(raw.keyPoints)
+            ? raw.keyPoints.map((k) => String(k ?? '').trim()).filter(Boolean).slice(0, 6)
+            : [];
+          return {
+            index: i + 1,
+            title: String(raw.title ?? `步骤 ${i + 1}`).trim(),
+            ...(typeof raw.badge === 'string' && raw.badge.trim() ? { badge: raw.badge.trim() } : {}),
+            summary: String(raw.summary ?? '').trim(),
+            explanation: String(raw.explanation ?? '').trim(),
+            keyPoints: keyPoints.length > 0 ? keyPoints : [String(raw.summary ?? '').trim() || '参见原页'],
+            pageIndex,
+            ...(typeof raw.quote === 'string' && raw.quote.trim() ? { quote: raw.quote.trim().slice(0, 320) } : {}),
+            ...(figureCrop ? { figureCrop } : {}),
+            ...(typeof raw.question === 'string' && raw.question.trim() ? { question: raw.question.trim() } : {}),
+            ...(typeof raw.answer === 'string' && raw.answer.trim() ? { answer: raw.answer.trim() } : {}),
+          };
+        });
+
+        const estimatedMinutes = Math.max(
+          1,
+          Math.min(60, Math.round(Number(args.estimatedMinutes ?? Math.max(3, steps.length)))),
+        );
+        const spec: WalkthroughSpec = {
+          version: 1,
+          docId: session.docId,
+          docTitle: session.info.title,
+          title,
+          ...(subtitle ? { subtitle } : {}),
+          estimatedMinutes,
+          ...(audience ? { audience } : {}),
+          steps,
+          createdAt: nowIso(),
+        };
+
+        const citations = [...new Set(steps.flatMap((s) => (s.figureCrop ? [s.pageIndex, s.figureCrop.pageIndex] : [s.pageIndex])))].sort(
+          (a, b) => a - b,
+        );
+        const art = this.store.saveArtifact({
+          docId: session.docId,
+          sessionId,
+          title,
+          kind: 'walkthrough',
+          markdown: serializeWalkthroughArtifact(spec),
+          citations,
+        });
+        artifactIds.push(art.id);
+        emit({ type: 'artifact_saved', runId, artifact: art });
+        emit({ type: 'ui_action', runId, action: { kind: 'open_artifact', artifactId: art.id } });
+        const figureCount = steps.filter((s) => Boolean(s.figureCrop)).length;
+        return {
+          preview: `已生成 ${steps.length} 步交互式导读（含 ${figureCount} 处原图预览）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                artifactId: art.id,
+                title: art.title,
+                stepCount: steps.length,
+                figureCount,
+                estimatedMinutes,
+                openedInPlayer: true,
+              }),
+            },
+          ],
+        };
+      }
+
+      case 'create_presentation': {
+        const title = String(args.title ?? '').trim() || `${session.info.title} 汇报演示`;
+        const subtitle = typeof args.subtitle === 'string' && args.subtitle.trim() ? args.subtitle.trim() : undefined;
+        const author = typeof args.author === 'string' && args.author.trim() ? args.author.trim() : undefined;
+        const theme: PresentationTheme =
+          args.theme === 'dark' || args.theme === 'minimal' ? args.theme : 'academic';
+        const rawSlides = Array.isArray(args.slides) ? (args.slides as Record<string, unknown>[]) : [];
+        if (rawSlides.length === 0) throw new Error('幻灯片至少需要包含 1 页内容');
+
+        const validLayouts = new Set<PresentationSlide['layout']>(['title', 'agenda', 'content', 'figure_split', 'summary']);
+        const slides: PresentationSlide[] = rawSlides.slice(0, 18).map((raw, i) => {
+          const rawLayout = String(raw.layout ?? 'content') as PresentationSlide['layout'];
+          const figureCrop = parseFigureCropArg(raw.figureCrop, pageCount);
+          const layout: PresentationSlide['layout'] = validLayouts.has(rawLayout)
+            ? rawLayout
+            : figureCrop
+              ? 'figure_split'
+              : 'content';
+          const bullets = Array.isArray(raw.bullets)
+            ? raw.bullets.map((b) => String(b ?? '').trim()).filter(Boolean).slice(0, 8)
+            : [];
+          const pages = Array.isArray(raw.pages)
+            ? raw.pages
+                .map((p) => Math.trunc(Number(p)) - 1)
+                .filter((p) => Number.isInteger(p) && p >= 0 && p < pageCount)
+            : [];
+          if (figureCrop && !pages.includes(figureCrop.pageIndex)) pages.push(figureCrop.pageIndex);
+          return {
+            index: i + 1,
+            layout,
+            ...(typeof raw.section === 'string' && raw.section.trim() ? { section: raw.section.trim() } : {}),
+            title: String(raw.title ?? `Slide ${i + 1}`).trim(),
+            ...(typeof raw.subtitle === 'string' && raw.subtitle.trim() ? { subtitle: raw.subtitle.trim() } : {}),
+            ...(typeof raw.callout === 'string' && raw.callout.trim() ? { callout: raw.callout.trim() } : {}),
+            bullets,
+            ...(typeof raw.speakerNotes === 'string' && raw.speakerNotes.trim()
+              ? { speakerNotes: raw.speakerNotes.trim() }
+              : {}),
+            citations: [...new Set(pages)].sort((a, b) => a - b),
+            ...(figureCrop ? { figureCrop } : {}),
+          };
+        });
+
+        const spec: PresentationSpec = {
+          version: 1,
+          docId: session.docId,
+          docTitle: session.info.title,
+          title,
+          ...(subtitle ? { subtitle } : {}),
+          ...(author ? { author } : {}),
+          theme,
+          slides,
+          embeddedFigureCount: 0,
+          createdAt: nowIso(),
+        };
+
+        const built = await renderPresentationAndBuildPptx(spec, async (crop) => {
+          const img = await session.previewPageImage(crop.pageIndex, crop.region);
+          recordEvidence(crop.pageIndex, 'image');
+          return {
+            bytes: new Uint8Array(Buffer.from(img.data, 'base64')),
+            mimeType: img.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png',
+          };
+        });
+        spec.embeddedFigureCount = built.embeddedFigureCount;
+
+        // Materialize real `.pptx` inside `docs/<docId>/artifacts/` when managed library is active.
+        if (this.library) {
+          const artDir = this.library.artifactsDir(session.docId);
+          mkdirSync(artDir, { recursive: true });
+          const fileName = safePptxFileName(title, newId().slice(0, 8));
+          writeFileSync(join(artDir, fileName), built.buffer);
+          spec.pptxFilePath = `artifacts/${fileName}`;
+        }
+
+        const allCites = [...new Set(slides.flatMap((s) => s.citations))].sort((a, b) => a - b);
+        const art = this.store.saveArtifact({
+          docId: session.docId,
+          sessionId,
+          title,
+          kind: 'presentation',
+          markdown: serializePresentationArtifact(spec),
+          citations: allCites,
+        });
+        artifactIds.push(art.id);
+        emit({ type: 'artifact_saved', runId, artifact: art });
+        emit({ type: 'ui_action', runId, action: { kind: 'open_artifact', artifactId: art.id } });
+
+        return {
+          preview: `已生成 ${slides.length} 页 PPTX（嵌入 ${built.embeddedFigureCount} 张 PDF 原图 · ${Math.round(built.buffer.byteLength / 1024)} KB）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                artifactId: art.id,
+                title: art.title,
+                slideCount: slides.length,
+                embeddedFigureCount: built.embeddedFigureCount,
+                pptxBytes: built.buffer.byteLength,
+                ...(spec.pptxFilePath ? { pptxFilePath: spec.pptxFilePath } : {}),
+                openedInViewer: true,
+              }),
+            },
+          ],
+        };
+      }
+
       default:
         throw new Error(`未知工具：${name}`);
     }
@@ -2242,6 +2911,7 @@ export class DocumentAgent {
     emit: (event: AgentEvent) => void,
     toolTraces: AgentToolTrace[],
     artifactIds: string[],
+    activeSkill: SkillDefinition | null = null,
   ): Promise<string> {
     const trace: AgentToolTrace = {
       id: `sim-${newId()}`,
@@ -2260,12 +2930,101 @@ export class DocumentAgent {
     emit({ type: 'tool_end', runId, trace: { ...trace } });
 
     const pageNum = (request.currentPage ?? 0) + 1;
+    const wantsWalkthrough = activeSkill?.id === 'guided-walkthrough' || /导读|流程讲解|walkthrough/i.test(request.prompt);
+    const wantsPpt = activeSkill?.id === 'ppt-deck' || /\bppt\b|\bpptx\b|幻灯片|演示文稿/i.test(request.prompt);
+
+    if (wantsWalkthrough || wantsPpt) {
+      const tocSteps =
+        toc.length > 0
+          ? toc.slice(0, 4).map((t, i) => ({
+              index: i + 1,
+              title: t.title,
+              badge: i === 0 ? '导言与背景' : i === toc.length - 1 ? '总结与结论' : `核心模块 ${i}`,
+              summary: `定位至《${session.info.title}》第 ${t.pageIndex + 1} 页「${t.title}」核心要点。`,
+              explanation: `当前处于离线模拟演示模式。配置 API Key 后，Agent 会自动精读 [p.${t.pageIndex + 1}] 原文并提炼公式、实验指标与原图裁剪。`,
+              keyPoints: [`章节锚点：${t.title} [p.${t.pageIndex + 1}]`, '点击上方页码或右侧预览可直接同步跳转原页'],
+              pageIndex: t.pageIndex,
+              ...(i === 0 ? { figureCrop: { pageIndex: t.pageIndex, region: [0.08, 0.1, 0.92, 0.55] as [number, number, number, number], caption: `第 ${t.pageIndex + 1} 页原图示例裁剪` } } : {}),
+              question: `第 ${t.pageIndex + 1} 页「${t.title}」最核心要解决什么问题？`,
+              answer: '配置真实模型 API Key 后，此处会自动生成紧扣原文的苏格拉底式自测解析。',
+            }))
+          : [
+              {
+                index: 1,
+                title: '文档首页与核心问题',
+                badge: '问题背景',
+                summary: `《${session.info.title}》（共 ${stats.pageCount} 页）首页结构速览。`,
+                explanation: '当前为模拟演示模式，展示交互式导读播放器与原图裁剪/PPT 导出链路。',
+                keyPoints: [`总页数：${stats.pageCount} 页`, `当前位于第 ${pageNum} 页`],
+                pageIndex: Math.max(0, pageNum - 1),
+                figureCrop: { pageIndex: 0, region: [0.08, 0.1, 0.92, 0.55] as [number, number, number, number], caption: '首页原图示例裁剪' },
+              },
+            ];
+
+      const wtSpec: WalkthroughSpec = {
+        version: 1,
+        docId: session.docId,
+        docTitle: session.info.title,
+        title: `${session.info.title.slice(0, 28)} · 交互式导读`,
+        subtitle: '模拟模式演示版（支持联动翻页、原图裁剪预览与一键导出 .pptx）',
+        estimatedMinutes: Math.max(3, tocSteps.length),
+        steps: tocSteps,
+        createdAt: nowIso(),
+      };
+
+      if (wantsPpt) {
+        const presSpec = buildPresentationSpecFromWalkthrough(wtSpec, 'academic');
+        const built = await renderPresentationAndBuildPptx(presSpec, async (crop) => {
+          const img = await session.previewPageImage(crop.pageIndex, crop.region).catch(() => null);
+          if (!img) return null;
+          return { bytes: new Uint8Array(Buffer.from(img.data, 'base64')), mimeType: 'image/png' };
+        });
+        presSpec.embeddedFigureCount = built.embeddedFigureCount;
+        if (this.library) {
+          const artDir = this.library.artifactsDir(session.docId);
+          mkdirSync(artDir, { recursive: true });
+          const fileName = safePptxFileName(presSpec.title, newId().slice(0, 8));
+          writeFileSync(join(artDir, fileName), built.buffer);
+          presSpec.pptxFilePath = `artifacts/${fileName}`;
+        }
+        const art = this.store.saveArtifact({
+          docId: session.docId,
+          sessionId,
+          title: `${session.info.title.slice(0, 24)} · 汇报 PPT`,
+          kind: 'presentation',
+          markdown: serializePresentationArtifact(presSpec),
+          citations: tocSteps.map((s) => s.pageIndex),
+        });
+        artifactIds.push(art.id);
+        emit({ type: 'artifact_saved', runId, artifact: art });
+        emit({ type: 'ui_action', runId, action: { kind: 'open_artifact', artifactId: art.id } });
+        const reply = `已在模拟模式下生成 **${presSpec.slides.length} 页演示 PPT**（已真实裁剪嵌入 ${built.embeddedFigureCount} 张 PDF 原图），点击下方卡片或弹窗右上角即可下载真实 \`.pptx\` 文件。配置 API Key 后将由大模型自动精读全文撰写专业讲稿。`;
+        emit({ type: 'text_delta', runId, delta: reply });
+        return reply;
+      }
+
+      const art = this.store.saveArtifact({
+        docId: session.docId,
+        sessionId,
+        title: wtSpec.title,
+        kind: 'walkthrough',
+        markdown: serializeWalkthroughArtifact(wtSpec),
+        citations: tocSteps.map((s) => s.pageIndex),
+      });
+      artifactIds.push(art.id);
+      emit({ type: 'artifact_saved', runId, artifact: art });
+      emit({ type: 'ui_action', runId, action: { kind: 'open_artifact', artifactId: art.id } });
+      const reply = `已在模拟模式下生成 **${wtSpec.steps.length} 步交互式导读**并自动打开导读播放器，可点击每一步体验联动翻页、原图裁剪预览与一键导出 \`.pptx\`。配置 API Key 后将由大模型精读全文生成深度导读。`;
+      emit({ type: 'text_delta', runId, delta: reply });
+      return reply;
+    }
+
     const reply = [
       `当前处于**模拟模式**（未配置 API Key）。已读取《${session.info.title}》概览（共 ${stats.pageCount} 页，当前位于 [p.${pageNum}]）。`,
       '',
       toc.length > 0 ? `**文档目录前几节**：\n${toc.map((t) => `- ${t.title} [p.${t.pageIndex + 1}]`).join('\n')}` : '',
       '',
-      '在左下角「设置」中配置 API Key 后，Document Agent 即可真实执行全书检索、高清看图、定向翻译与结构化 Artifact 产出。',
+      '在左下角「设置」中配置 API Key 后，Document Agent 即可真实执行全书检索、高清看图、定向翻译、长期记忆与交互式导读/PPT 产出。',
     ]
       .filter(Boolean)
       .join('\n');

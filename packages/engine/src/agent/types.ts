@@ -5,7 +5,128 @@
 
 import type { ModelReasoningEffort } from '@babelpaper/core';
 
-export type AgentArtifactKind = 'summary' | 'table' | 'glossary' | 'notes' | 'analysis';
+export type AgentArtifactKind =
+  | 'summary'
+  | 'table'
+  | 'glossary'
+  | 'notes'
+  | 'analysis'
+  | 'walkthrough'
+  | 'presentation';
+
+export type MemoryLayer = 'profile' | 'episodic' | 'document';
+export type MemoryScope = 'global' | 'document';
+export type MemorySource = 'user' | 'agent' | 'auto';
+
+export interface MemoryRecord {
+  id: string;
+  layer: MemoryLayer;
+  scope: MemoryScope;
+  docId: string | null;
+  memKey: string | null;
+  category: string;
+  content: string;
+  tags: string[];
+  citations: number[];
+  confidence: number;
+  pinned: boolean;
+  source: MemorySource;
+  accessCount: number;
+  lastAccessedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryRecallResult extends MemoryRecord {
+  score: number;
+  matchedSnippet?: string;
+}
+
+export type SkillCategory = 'reading' | 'writing' | 'presentation' | 'hardware' | 'research' | 'custom';
+
+export interface SkillSummary {
+  id: string;
+  name: string;
+  slashCommand: string;
+  category: SkillCategory;
+  description: string;
+  triggerHints: string[];
+  recommendedTools: string[];
+  builtIn: boolean;
+  enabled: boolean;
+  filePath?: string;
+}
+
+export interface SkillDefinition extends SkillSummary {
+  instructions: string;
+  updatedAt?: string;
+}
+
+export interface FigureCropSpec {
+  /** 0-based PDF page index. */
+  pageIndex: number;
+  /** Optional normalized [x0, y0, x1, y1] bounding box in 0..1 page fraction (origin top-left). */
+  region?: [number, number, number, number];
+  caption?: string;
+}
+
+export interface WalkthroughStep {
+  index: number;
+  title: string;
+  badge?: string;
+  summary: string;
+  explanation: string;
+  keyPoints: string[];
+  /** 0-based anchor page in the PDF. */
+  pageIndex: number;
+  quote?: string;
+  figureCrop?: FigureCropSpec;
+  question?: string;
+  answer?: string;
+}
+
+export interface WalkthroughSpec {
+  version: 1;
+  docId: string;
+  docTitle: string;
+  title: string;
+  subtitle?: string;
+  estimatedMinutes: number;
+  audience?: string;
+  steps: WalkthroughStep[];
+  createdAt: string;
+}
+
+export type PresentationTheme = 'academic' | 'dark' | 'minimal';
+
+export interface PresentationSlide {
+  index: number;
+  layout: 'title' | 'agenda' | 'content' | 'figure_split' | 'summary';
+  section?: string;
+  title: string;
+  subtitle?: string;
+  callout?: string;
+  bullets: string[];
+  speakerNotes?: string;
+  /** 0-based referenced PDF pages. */
+  citations: number[];
+  figureCrop?: FigureCropSpec;
+}
+
+export interface PresentationSpec {
+  version: 1;
+  docId: string;
+  docTitle: string;
+  title: string;
+  subtitle?: string;
+  author?: string;
+  theme: PresentationTheme;
+  slides: PresentationSlide[];
+  /** Relative path inside `docs/<docId>/` once materialized (e.g. `artifacts/deck-xxxx.pptx`). */
+  pptxFilePath?: string;
+  embeddedFigureCount: number;
+  createdAt: string;
+}
 
 export interface WorkspaceDocument {
   docId: string;
@@ -125,7 +246,9 @@ export type AgentUiAction =
       theme?: 'light' | 'dark' | 'system';
       brightness?: number;
     }
-  | { kind: 'library_updated' };
+  | { kind: 'library_updated' }
+  | { kind: 'open_artifact'; artifactId: string }
+  | { kind: 'memories_updated' };
 
 export interface AgentMessage {
   id: string;
@@ -198,6 +321,8 @@ export interface AgentRunRequest {
   reasoningEffort?: ModelReasoningEffort;
   /** Enable online web search & academic literature search tools for this turn. */
   webSearch?: boolean;
+  /** Optional Skill ID explicitly activated by the user (Progressive Disclosure Tier 1). */
+  skillId?: string;
 }
 
 export type AgentEvent =

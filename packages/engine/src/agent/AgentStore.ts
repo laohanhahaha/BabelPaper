@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { newId, nowIso } from '../util';
+import { MemoryRepository } from './memoryStore';
 import type {
   AgentArtifact,
   AgentArtifactKind,
@@ -62,11 +63,13 @@ function formatArtifactDiskMarkdown(art: AgentArtifact): string {
 
 export class AgentStore {
   private readonly db: DatabaseSync;
+  readonly memory: MemoryRepository;
   private readonly artifactsDirForDoc?: (docId: string) => string;
   private readonly docDirForDoc?: (docId: string) => string;
 
   private constructor(db: DatabaseSync, options?: AgentStoreOptions) {
     this.db = db;
+    this.memory = new MemoryRepository(db, false);
     this.artifactsDirForDoc = options?.artifactsDirForDoc;
     this.docDirForDoc = options?.docDirForDoc;
   }
@@ -140,6 +143,12 @@ export class AgentStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_artifacts_doc ON agent_artifacts(doc_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_skill_prefs (
+        skill_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
     `);
     // Seamless upgrade for existing `library.sqlite` databases.
     const cols = db.prepare('PRAGMA table_info(agent_messages)').all() as Row[];
@@ -291,12 +300,34 @@ export class AgentStore {
     this.db.prepare('DELETE FROM workspace_documents WHERE doc_id = ?').run(docId);
   }
 
-  /** Completely purges all workspace, session, message, attachment, and artifact rows for a document. */
+  /** Completely purges all workspace, session, message, attachment, memory, and artifact rows for a document. */
   purgeDocumentRecords(docId: string): void {
+    this.memory.purgeDocument(docId);
     this.db.prepare('DELETE FROM agent_attachments WHERE doc_id = ?').run(docId);
     this.db.prepare('DELETE FROM agent_artifacts WHERE doc_id = ?').run(docId);
     this.db.prepare('DELETE FROM agent_sessions WHERE doc_id = ?').run(docId);
     this.db.prepare('DELETE FROM workspace_documents WHERE doc_id = ?').run(docId);
+  }
+
+  // ------------------------------------------------------------- skill prefs
+
+  getSkillPrefs(): Record<string, boolean> {
+    const rows = this.db.prepare('SELECT skill_id, enabled FROM agent_skill_prefs').all() as Row[];
+    const map: Record<string, boolean> = {};
+    for (const r of rows) {
+      map[String(r.skill_id)] = Boolean(r.enabled);
+    }
+    return map;
+  }
+
+  setSkillEnabled(skillId: string, enabled: boolean): void {
+    this.db
+      .prepare(
+        `INSERT INTO agent_skill_prefs (skill_id, enabled, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(skill_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
+      )
+      .run(skillId, enabled ? 1 : 0, nowIso());
   }
 
   // ---------------------------------------------------------------- sessions
@@ -581,6 +612,24 @@ export class AgentStore {
       }
     }
     return written;
+  }
+
+  getArtifact(artifactId: string): AgentArtifact | null {
+    const r = this.db
+      .prepare('SELECT id, doc_id, session_id, title, kind, markdown, citations, created_at, updated_at FROM agent_artifacts WHERE id = ?')
+      .get(artifactId) as Row | undefined;
+    if (!r) return null;
+    return this.withFilePath({
+      id: String(r.id),
+      docId: String(r.doc_id),
+      sessionId: r.session_id ? String(r.session_id) : null,
+      title: String(r.title),
+      kind: (r.kind as AgentArtifactKind) || 'notes',
+      markdown: String(r.markdown),
+      citations: JSON.parse(String(r.citations ?? '[]')) as number[],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    });
   }
 
   listArtifacts(docId: string): AgentArtifact[] {

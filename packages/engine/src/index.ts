@@ -78,6 +78,32 @@ export {
   type OffloadOutcome,
 } from './agent/observationStore';
 export {
+  MemoryRepository,
+  buildCjkAwareFtsText,
+  type ListMemoriesFilter,
+  type RecallMemoryOptions,
+  type TurnMemoryContext,
+  type UpdateMemoryPatch,
+  type UpsertMemoryInput,
+} from './agent/memoryStore';
+export {
+  SkillRegistry,
+  formatSkillMarkdown,
+  parseSkillMarkdown,
+  type SaveCustomSkillInput,
+} from './agent/skillEngine';
+export {
+  buildPresentationSpecFromWalkthrough,
+  generatePptxBuffer,
+  parsePresentationArtifact,
+  parseWalkthroughArtifact,
+  renderPresentationAndBuildPptx,
+  serializePresentationArtifact,
+  serializeWalkthroughArtifact,
+  writeZipArchive,
+  type SlideImageAsset,
+} from './export/pptxGenerator';
+export {
   SearchIndex,
   extractTechnicalSymbols,
   type ExtractedSymbol,
@@ -101,10 +127,24 @@ export type {
   AttachmentKind,
   AttachmentSummary,
   EvidenceMethod,
+  FigureCropSpec,
   LibraryDocumentStats,
   LibraryStats,
+  MemoryLayer,
+  MemoryRecallResult,
+  MemoryRecord,
+  MemoryScope,
+  MemorySource,
   PageEvidenceRecord,
+  PresentationSlide,
+  PresentationSpec,
+  PresentationTheme,
+  SkillCategory,
+  SkillDefinition,
+  SkillSummary,
   SourceEvidenceMethod,
   SourceEvidenceRecord,
+  WalkthroughSpec,
+  WalkthroughStep,
   WorkspaceDocument,
 } from './agent/types';
