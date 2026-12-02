@@ -218,6 +218,34 @@ function MessageCard({
             p.{p + 1}
           </button>
         ))}
+        {message.contextStats && (
+          <span
+            className="agent-ctx-pill"
+            title={[
+              `本轮估算上下文：${message.contextStats.estimatedInputTokens.toLocaleString()} / ${message.contextStats.contextWindowTokens.toLocaleString()} tokens (${message.contextStats.utilizationPct}%)`,
+              `固定缓存前缀：~${message.contextStats.pinnedPrefixTokens.toLocaleString()} tokens`,
+              message.contextStats.cacheReadTokens > 0
+                ? `服务端缓存命中：${message.contextStats.cacheReadTokens.toLocaleString()} tokens`
+                : null,
+              message.contextStats.offloadedObservations > 0
+                ? `大结果无损卸载：${message.contextStats.offloadedObservations} 个句柄`
+                : null,
+              message.contextStats.compactedMessages > 0
+                ? `早期对话滚动折叠：${message.contextStats.compactedMessages} 条`
+                : null,
+            ]
+              .filter(Boolean)
+              .join('\n')}
+          >
+            {`${(message.contextStats.estimatedInputTokens / 1000).toFixed(1)}K / ${Math.round(message.contextStats.contextWindowTokens / 1000)}K`}
+            {message.contextStats.cacheReadTokens > 0
+              ? ` · 缓存 ${(message.contextStats.cacheReadTokens / 1000).toFixed(1)}K`
+              : ''}
+            {message.contextStats.offloadedObservations > 0
+              ? ` · 卸载 ${message.contextStats.offloadedObservations}`
+              : ''}
+          </span>
+        )}
         <button
           type="button"
           className="icon-btn tiny"

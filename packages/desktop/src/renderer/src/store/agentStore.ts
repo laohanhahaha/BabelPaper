@@ -9,15 +9,18 @@ import type { ModelReasoningEffort } from '@babelpaper/core';
 import type {
   AgentArtifact,
   AgentAttachment,
+  AgentContextStats,
   AgentEvent,
   AgentMessage,
   AgentSession,
   AgentToolTrace,
+  AgentUiAction,
   WorkspaceDocument,
 } from '@babelpaper/engine';
 import {
   deleteAgentAttachment,
   engineApiFetch,
+  fetchManagedDocPdf,
   hasEngineApi,
   listAgentAttachments,
   listWebPapers,
@@ -29,6 +32,7 @@ import {
 } from '../platform';
 import { gotoPage } from '../controllers/navigation';
 import { useDocumentStore } from './documentStore';
+import { useSettingsStore } from './settingsStore';
 import { useUiStore } from './uiStore';
 
 export interface AttachedSelection {
@@ -42,6 +46,7 @@ export interface StreamingRun {
   sessionId: string;
   text: string;
   toolTraces: AgentToolTrace[];
+  contextStats?: AgentContextStats;
 }
 
 export interface AgentWorkspaceState {
@@ -358,6 +363,43 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      const pending: {
+        openDoc: Extract<AgentUiAction, { kind: 'open_document' }> | null;
+        runSucceeded: boolean;
+      } = { openDoc: null, runSucceeded: false };
+
+      const applyControlView = (action: Extract<AgentUiAction, { kind: 'control_view' }>) => {
+        const ui = useUiStore.getState();
+        const uiPatch: Partial<Pick<ReturnType<typeof useUiStore.getState>, 'viewMode' | 'workspaceMode' | 'syncScroll' | 'fitWidth'>> = {};
+        if (action.viewMode) uiPatch.viewMode = action.viewMode;
+        if (action.workspaceMode) {
+          uiPatch.workspaceMode = action.workspaceMode;
+        }
+        if (typeof action.syncScroll === 'boolean') uiPatch.syncScroll = action.syncScroll;
+        if (typeof action.fitWidth === 'boolean') uiPatch.fitWidth = action.fitWidth;
+        if (Object.keys(uiPatch).length > 0) ui.set(uiPatch);
+        if (typeof action.zoom === 'number') ui.setZoom(action.zoom);
+
+        if (action.theme || typeof action.brightness === 'number') {
+          const curSettings = useSettingsStore.getState().settings;
+          const nextTheme = action.theme ?? curSettings.theme;
+          const isDark =
+            nextTheme === 'dark' ||
+            (nextTheme === 'system' &&
+              typeof window !== 'undefined' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          const nextSettings = {
+            ...curSettings,
+            theme: nextTheme,
+            ...(typeof action.brightness === 'number'
+              ? isDark
+                ? { darkBrightness: action.brightness }
+                : { lightBrightness: action.brightness }
+              : {}),
+          };
+          void useSettingsStore.getState().save(nextSettings);
+        }
+      };
 
       const handleEvent = (event: AgentEvent) => {
         switch (event.type) {
@@ -403,7 +445,32 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
           case 'navigate':
             gotoPage(event.pageIndex);
             break;
+          case 'context_stats':
+            set((s) =>
+              s.streaming && s.streaming.runId === event.runId
+                ? { streaming: { ...s.streaming, contextStats: event.stats } }
+                : s,
+            );
+            break;
+          case 'ui_action':
+            switch (event.action.kind) {
+              case 'library_updated':
+                void get().refreshWorkspace();
+                break;
+              case 'open_document':
+                // Defer opening until `run_done` so `loadForDocument` never aborts the active SSE reply.
+                pending.openDoc = event.action;
+                break;
+              case 'annotation_added':
+                gotoPage(event.action.pageIndex);
+                break;
+              case 'control_view':
+                applyControlView(event.action);
+                break;
+            }
+            break;
           case 'run_done':
+            pending.runSucceeded = true;
             set((s) => ({
               messages: [...s.messages, event.message],
               sessions: [event.session, ...s.sessions.filter((x) => x.id !== event.session.id)],
@@ -435,6 +502,23 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
               // Ignore malformed SSE fragment.
             }
           }
+        }
+      }
+
+      if (pending.openDoc && pending.runSucceeded) {
+        const target = pending.openDoc;
+        pending.openDoc = null;
+        try {
+          const [{ openFile }, opened] = await Promise.all([
+            import('../actions'),
+            fetchManagedDocPdf(target.docId, target.fileName),
+          ]);
+          await openFile(opened, false);
+          if (typeof target.pageIndex === 'number' && target.pageIndex >= 0) {
+            setTimeout(() => gotoPage(target.pageIndex!), 120);
+          }
+        } catch (openErr) {
+          set({ runError: `打开目标文献失败：${openErr instanceof Error ? openErr.message : String(openErr)}` });
         }
       }
     } catch (error) {

@@ -5324,3 +5324,20 @@ select option {
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
+
+/* Context Engineering telemetry micro-pill on assistant message footer */
+.agent-ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 0.5px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
