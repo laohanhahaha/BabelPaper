@@ -1,0 +1,169 @@
+{
+  "name": "Real Published Papers Golden Set (Attention Is All You Need + ResNet)",
+  "source": "local-papers",
+  "description": "Verified page-level retrieval & QA ground truth over real published NeurIPS 2017 (attention.pdf, 15p) and CVPR 2016 (resnet.pdf, 12p) PDFs.",
+  "documents": [
+    {
+      "docId": "real-attention-2017",
+      "title": "Attention Is All You Need (NeurIPS 2017)",
+      "pdfPath": "../../../samples/attention.pdf",
+      "tier": "short",
+      "domain": "academic",
+      "expectedPages": 15
+    },
+    {
+      "docId": "real-resnet-2016",
+      "title": "Deep Residual Learning for Image Recognition (CVPR 2016)",
+      "pdfPath": "../../../samples/resnet.pdf",
+      "tier": "short",
+      "domain": "academic",
+      "expectedPages": 12
+    }
+  ],
+  "questions": [
+    {
+      "id": "attn-01",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "Which page shows Figure 1 depicting the Transformer encoder-decoder model architecture?",
+      "goldPages": [3],
+      "goldAnswer": "Page 3 (Figure 1)"
+    },
+    {
+      "id": "attn-02",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "What per-layer complexity and maximum path lengths are compared in Table 1?",
+      "goldPages": [6],
+      "goldAnswer": "Self-Attention O(n^2 d), path length O(1) vs Recurrent O(n d^2), path length O(n)"
+    },
+    {
+      "id": "attn-03",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "What WMT 2014 English-to-German and English-to-French BLEU scores are reported in Table 2?",
+      "goldPages": [8],
+      "goldAnswer": "28.4 BLEU (EN-DE) and 41.8 BLEU (EN-FR) for Transformer (big)"
+    },
+    {
+      "id": "attn-04",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "What English constituency parsing WSJ 23 F1 scores are presented in Table 4?",
+      "goldPages": [10],
+      "goldAnswer": "91.3 (WSJ only) and 92.7 (semi-supervised)"
+    },
+    {
+      "id": "attn-05",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "conceptual",
+      "question": "Why does Scaled Dot-Product Attention divide the dot products by sqrt(d_k)?",
+      "goldPages": [4],
+      "goldAnswer": "For large d_k, dot products grow large in magnitude, pushing softmax into regions with extremely small gradients."
+    },
+    {
+      "id": "attn-06",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "cross_lingual",
+      "question": "Transformer 中缩放点积注意力与多头注意力的结构图在哪一页？",
+      "goldPages": [4],
+      "goldAnswer": "Page 4 (Figure 2)"
+    },
+    {
+      "id": "attn-07",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "multi_hop",
+      "question": "Compare the Table 2 EN-DE BLEU score with the architectural variations tested in Table 3.",
+      "goldPages": [8, 9],
+      "goldAnswer": "Table 2 (p.8) reports 28.4 BLEU; Table 3 (p.9) ablates heads h, d_k, d_model, dropout, and positional encoding."
+    },
+    {
+      "id": "attn-08",
+      "docId": "real-attention-2017",
+      "tier": "short",
+      "category": "unanswerable",
+      "question": "What FlashAttention-2 SRAM tile size is listed in Table 9 of Attention Is All You Need?",
+      "goldPages": [],
+      "unanswerable": true
+    },
+    {
+      "id": "res-01",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "Where is Figure 2 showing the residual learning building block F(x) + x?",
+      "goldPages": [2],
+      "goldAnswer": "Page 2 (Figure 2)"
+    },
+    {
+      "id": "res-02",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "Which page contains Table 1 detailing the 18-layer, 34-layer, 50-layer, 101-layer, and 152-layer ResNet architectures?",
+      "goldPages": [5],
+      "goldAnswer": "Page 5 (Table 1)"
+    },
+    {
+      "id": "res-03",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "exact_symbol",
+      "question": "Which page reports Faster R-CNN COCO object detection mAP@.5 and @[.5, .95] improvements in Table 9?",
+      "goldPages": [11],
+      "goldAnswer": "Page 11 (Table 9)"
+    },
+    {
+      "id": "res-04",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "conceptual",
+      "question": "What is the degradation problem in deeper plain networks and how does residual mapping F(x) := H(x) - x address it?",
+      "goldPages": [1, 2, 3],
+      "goldAnswer": "Adding more layers leads to higher training error (not overfitting); fitting a residual mapping F(x)+x eases optimization."
+    },
+    {
+      "id": "res-05",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "conceptual",
+      "question": "How is the 3-layer bottleneck block used to construct ResNet-50, ResNet-101, and ResNet-152?",
+      "goldPages": [6, 7],
+      "goldAnswer": "Replaces each 2-layer 3x3 block with a 1x1, 3x3, 1x1 bottleneck design (p.6 Figure 5 / p.7)."
+    },
+    {
+      "id": "res-06",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "cross_lingual",
+      "question": "ResNet 如何利用残差学习解决更深网络的退化问题？",
+      "goldPages": [1, 2, 3],
+      "goldAnswer": "Residual learning building block F(x) + x"
+    },
+    {
+      "id": "res-07",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "multi_hop",
+      "question": "Compare the ImageNet single-model validation error of ResNet-34 vs VGG-16 on page 6 with the COCO detection baseline Faster R-CNN (VGG-16) on page 11.",
+      "goldPages": [6, 11],
+      "goldAnswer": "ResNet-34 top-1 err 25.03 vs VGG-16 28.07 (p.6); COCO mAP@.5 baseline VGG-16 41.5 (p.11)."
+    },
+    {
+      "id": "res-08",
+      "docId": "real-resnet-2016",
+      "tier": "short",
+      "category": "unanswerable",
+      "question": "What accuracy does Table 25 report for ResNet-2048 trained with FP8 quantization on ImageNet-22K?",
+      "goldPages": [],
+      "unanswerable": true
+    }
+  ]
+}

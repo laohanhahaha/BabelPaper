@@ -39,6 +39,8 @@ import {
   type TargetLayoutPlan,
 } from '@babelpaper/core';
 import { createAnalysisState, type AnalysisState, type NativeOutlineItem, type OpenedSource } from '../pdf/source';
+import type { EmbeddingProvider } from '../index/embeddingProvider';
+import { ensureEmbeddingsIndexed, hybridSearch } from '../index/hybridSearch';
 import { SearchIndex, type SearchHit, type SearchOptions, type SymbolHit } from '../index/SearchIndex';
 import { ModelUnavailableError, type ModelCall, type ModelDriver, type ModelError } from '../providers/ModelDriver';
 import { SegmentStreamDecoder } from '../translation/decoder';
@@ -75,8 +77,10 @@ export interface SessionSettings {
 
 export interface SessionDeps {
   store: ProjectStore;
-  /** Optional disk path for persistent SQLite FTS5 search index (`search.sqlite`). */
+  /** Optional disk path for persistent SQLite FTS5 + symbol + vector search index (`search.sqlite`). */
   searchIndexPath?: string;
+  /** Optional Dense Embedding provider for SQLite Hybrid Search. */
+  embeddingProvider?: () => EmbeddingProvider | null;
   gate: RequestGate;
   /** Returns the model to use now, or an error explaining why none is available. */
   driver(): Promise<ModelDriver>;
@@ -1154,7 +1158,7 @@ export class DocumentSession {
     return text;
   }
 
-  /** Precision full-document search powered by persistent SQLite FTS5 + weighted BM25 + symbol index. */
+  /** Precision full-document search powered by Hybrid RRF (Dense Vector + Heading-Weighted FTS5 BM25 + Symbol Index + L0 Outline). */
   async searchDocument(
     query: string,
     maxResultsOrOptions: number | SearchOptions = 20,
@@ -1166,6 +1170,7 @@ export class DocumentSession {
     totalPages: number;
     truncated: boolean;
     ftsIndexed: number;
+    usedVector?: boolean;
     matches: SearchHit[];
   }> {
     const options: SearchOptions =
@@ -1177,15 +1182,41 @@ export class DocumentSession {
       return { query: clean, mode, scannedPages: 0, totalPages, truncated: false, ftsIndexed: this.searchIndex.indexedCount(), matches: [] };
     }
     const coverage = await this.ensureSearchIndexed(options.startPage ?? 0, options.endPage ?? totalPages - 1, budgetMs);
-    const matches = this.searchIndex.search(clean, options);
+    if (mode !== 'auto') {
+      const matches = this.searchIndex.search(clean, options);
+      return {
+        query: clean,
+        mode,
+        scannedPages: coverage.indexedPages,
+        totalPages,
+        truncated: !coverage.complete,
+        ftsIndexed: coverage.indexedPages,
+        matches,
+      };
+    }
+
+    const provider = this.deps.embeddingProvider?.() ?? null;
+    if (provider && this.searchIndex.embeddedPageCount(provider.model) < Math.min(totalPages, 400)) {
+      await ensureEmbeddingsIndexed(this.searchIndex, provider, { maxPages: 400 }).catch(() => undefined);
+    }
+
+    const hybrid = await hybridSearch(this.searchIndex, clean, {
+      maxResults: options.maxResults ?? 20,
+      startPage: options.startPage,
+      endPage: options.endPage,
+      outline: this.getOutlineEntries(),
+      pageCount: totalPages,
+      embeddingProvider: provider,
+    });
     return {
       query: clean,
-      mode,
+      mode: hybrid.usedVector ? 'hybrid' : mode,
       scannedPages: coverage.indexedPages,
       totalPages,
       truncated: !coverage.complete,
       ftsIndexed: coverage.indexedPages,
-      matches,
+      usedVector: hybrid.usedVector,
+      matches: hybrid.hits,
     };
   }
 

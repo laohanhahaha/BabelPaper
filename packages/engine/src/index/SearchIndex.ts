@@ -13,6 +13,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { nowIso } from '../util';
+import { decodeFloat32Vector, dotProduct, encodeFloat32Vector } from './embeddingProvider';
 
 type Row = Record<string, unknown>;
 
@@ -37,6 +38,25 @@ export interface SearchOptions {
   startPage?: number;
   endPage?: number;
   maxResults?: number;
+  /** When true, runs FTS5 OR-BM25 directly (useful for natural-language multi-keyword queries). */
+  preferOr?: boolean;
+}
+
+export interface VectorChunkInput {
+  pageIndex: number;
+  chunkIndex: number;
+  snippet: string;
+  vector: Float32Array;
+}
+
+export interface VectorSearchHit {
+  pageIndex: number;
+  heading: string;
+  snippet: string;
+  /** Aggregated cosine similarity score (max chunk cosine + multi-chunk bonus). */
+  score: number;
+  /** Raw best single-chunk cosine similarity in [-1, 1]. */
+  maxCosine: number;
 }
 
 export interface ExtractedSymbol {
@@ -81,6 +101,142 @@ export function extractTechnicalSymbols(text: string): ExtractedSymbol[] {
   }
 
   return [...seen.values()];
+}
+
+/**
+ * Heals common `pdf.js` kerning split artifacts (e.g. `Cash Flow s` -> `Cash Flows`,
+ * `Statement s` -> `Statements`) strictly for search/embedding normalization
+ * without mutating verbatim `pages_meta.content`.
+ */
+export function healPdfKerning(rawText: string): string {
+  if (!rawText) return '';
+  return rawText.replace(/\b([A-Za-z]{3,})\s+([sS])\b(?![A-Za-z])/g, '$1$2');
+}
+
+/**
+ * Normalizes a candidate page-top line into a digit-invariant template so
+ * repeating running headers (`RM0999 Manual | Page 1152 | SPI2`, `3M Company
+ * and Subsidiaries`) can be detected unsupervised across pages in O(N).
+ */
+export function normalizeHeaderTemplate(line: string): string {
+  return line
+    .toLowerCase()
+    .replace(/\bpage\s+\d+(?:\s+of\s+\d+)?\b/gi, 'page #')
+    .replace(/\d+/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Identifies repeating running-header templates across a batch of PDF pages
+ * (lines occurring at the top of `>= 4` pages, such as book/chapter running
+ * titles or company names on SEC filings).
+ */
+export function detectRepeatingPageHeaders(
+  pages: ReadonlyArray<{ text: string }>,
+  minRepeats = 4,
+): Set<string> {
+  if (pages.length < minRepeats) return new Set();
+  const counts = new Map<string, number>();
+  for (const page of pages) {
+    if (!page.text) continue;
+    const seenOnPage = new Set<string>();
+    const topLines = page.text
+      .split(/\r?\n/)
+      .map((l) =>
+        healPdfKerning(l)
+          .replace(/^(?:table\s+of\s+contents\b[\s|·\-:]*)+/i, '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      )
+      .filter(Boolean)
+      .slice(0, 4);
+    for (const rawLine of topLines) {
+      const line = rawLine.length > 220 ? rawLine.slice(0, 220) : rawLine;
+      if (line.length < 4) continue;
+      const tpl = normalizeHeaderTemplate(line);
+      if (!tpl || seenOnPage.has(tpl)) continue;
+      seenOnPage.add(tpl);
+      counts.set(tpl, (counts.get(tpl) ?? 0) + 1);
+    }
+  }
+  const repeating = new Set<string>();
+  for (const [tpl, count] of counts.entries()) {
+    if (count >= minRepeats) repeating.add(tpl);
+  }
+  return repeating;
+}
+
+/**
+ * Extracts a concise structural heading from the top lines of a PDF page when
+ * the PDF has no native `/Outlines` bookmark entry for that page (e.g. SEC
+ * 10-K/10-Q filings, arXiv papers without bookmarks, or OCR'd engineering PDFs).
+ * Automatically skips repeating running-header templates when provided.
+ */
+export function extractInferredPageHeading(
+  rawText: string,
+  repeatingHeaders?: ReadonlySet<string>,
+): string {
+  if (!rawText) return '';
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) =>
+      healPdfKerning(l)
+        .replace(/^(?:table\s+of\s+contents\b[\s|·\-:]*)+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    .filter(Boolean)
+    .slice(0, 10);
+
+  const picked: string[] = [];
+  for (const rawLine of lines) {
+    const line = rawLine.length > 220 ? rawLine.slice(0, 220) : rawLine;
+    if (line.length < 4) continue;
+    // Skip bare page numbers, running TOC links, dates-only, or pure numeric table rows
+    if (/^(?:table\s+of\s+contents|page\s+\d+(?:\s+of\s+\d+)?|\d{1,5}|[-–—•·|]+)$/i.test(line)) continue;
+    if (/^[\d\s.,$%()\-+/:]+$/.test(line)) continue;
+    // Skip unsupervised repeating running page headers (e.g. company name or manual running banner)
+    if (repeatingHeaders && repeatingHeaders.has(normalizeHeaderTemplate(line))) continue;
+    // Favor structural headers: Item N / Chapter N / Section N / ALL-CAPS titles / financial & paper headings
+    const isStructural =
+      /^(?:item\s+\d+|note\s+\d+|chapter\s+\d+|section\s+\d+|appendix\s+[a-z]|\d+(?:\.\d+){0,2}\s+[A-Z]|consolidated\s+statements?|balance\s+sheets?|statements?\s+of\s+|table\s+\d+|figure\s+\d+)/i.test(
+        line,
+      ) ||
+      /\b(?:consolidated\s+statements?\s+of|consolidated\s+balance\s+sheets?|statements?\s+of\s+(?:income|operations|cash\s+flows?|financial\s+position))\b/i.test(
+        line,
+      ) ||
+      (line.length <= 96 && /^[A-Z][A-Z0-9\s,&\-():/]+$/.test(line)) ||
+      (picked.length === 0 && line.length <= 120 && !/[.;]$/.test(line));
+    if (isStructural) {
+      picked.push(line.slice(0, 140));
+      if (picked.length >= 2) break;
+    }
+  }
+  return picked.join(' · ').slice(0, 240);
+}
+
+/**
+ * Appends space-split sub-tokens for compound technical identifiers (`SPI2_CR1` ->
+ * `SPI2 CR1`, `WAL_SYNC_METHOD` -> `WAL SYNC METHOD`) and heals kerning splits
+ * strictly inside the FTS5 search index so BOTH exact atomic symbol queries AND
+ * split natural-language queries rank the true definition page #1.
+ * `pages_meta.content` remains 100% verbatim for `verify_quote` and `exact` search.
+ */
+function buildFtsIndexableText(rawText: string): string {
+  if (!rawText) return '';
+  const healed = healPdfKerning(rawText);
+  const decomposed: string[] = [];
+  const seen = new Set<string>();
+  for (const m of healed.matchAll(/\b([A-Za-z][A-Za-z0-9]{1,12}_[A-Za-z0-9_]{1,28})\b/g)) {
+    const token = m[1]!;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    const parts = token.split('_').filter((p) => p.length >= 2);
+    if (parts.length >= 2) decomposed.push(parts.join(' '));
+    if (seen.size >= 160) break;
+  }
+  return decomposed.length > 0 ? `${healed}\n${decomposed.join(' ')}` : healed;
 }
 
 /** Safely converts a user or Agent search query into an FTS5 MATCH expression. */
@@ -149,6 +305,18 @@ export class SearchIndex {
       );
       CREATE INDEX IF NOT EXISTS idx_symbols_lower ON symbols(symbol_lower);
       CREATE INDEX IF NOT EXISTS idx_symbols_page ON symbols(page_index);
+
+      CREATE TABLE IF NOT EXISTS page_embeddings (
+        page_index INTEGER NOT NULL,
+        chunk_index INTEGER NOT NULL DEFAULT 0,
+        model TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        snippet TEXT NOT NULL DEFAULT '',
+        vector BLOB NOT NULL,
+        indexed_at TEXT NOT NULL,
+        PRIMARY KEY (page_index, chunk_index, model)
+      );
+      CREATE INDEX IF NOT EXISTS idx_page_embeddings_model ON page_embeddings(model, page_index);
     `);
     return new SearchIndex(db);
   }
@@ -191,15 +359,17 @@ export class SearchIndex {
       'INSERT OR REPLACE INTO symbols (symbol, symbol_lower, page_index, kind, context) VALUES (?, ?, ?, ?, ?)',
     );
 
+    const repeatingHeaders = entries.length >= 6 ? detectRepeatingPageHeaders(entries, 4) : undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const entry of entries) {
-        const heading = (entry.heading ?? '').trim();
         const text = entry.text ?? '';
+        const explicitHeading = (entry.heading ?? '').trim();
+        const heading = explicitHeading || extractInferredPageHeading(text, repeatingHeaders);
         delFts.run(entry.pageIndex);
         delSym.run(entry.pageIndex);
         insMeta.run(entry.pageIndex, heading, text.length, text, now);
-        insFts.run(entry.pageIndex, entry.pageIndex, heading, text);
+        insFts.run(entry.pageIndex, entry.pageIndex, heading, buildFtsIndexableText(text));
         for (const sym of extractTechnicalSymbols(text)) {
           insSym.run(sym.symbol, sym.symbol.toLowerCase(), entry.pageIndex, sym.kind, sym.context);
         }
@@ -317,6 +487,13 @@ export class SearchIndex {
       }
     };
 
+    if (options.preferOr) {
+      const orExpr = buildFtsQuery(clean, true);
+      let hits = orExpr ? runFts(orExpr) : [];
+      if (hits.length === 0) hits = this.exactSubstringSearch(clean, maxResults, startPage, endPage);
+      return hits;
+    }
+
     const andExpr = buildFtsQuery(clean, false);
     let hits = andExpr ? runFts(andExpr) : [];
     if (hits.length === 0 && clean.includes(' ')) {
@@ -327,6 +504,151 @@ export class SearchIndex {
       hits = this.exactSubstringSearch(clean, maxResults, startPage, endPage);
     }
     return hits;
+  }
+
+  /** Returns all indexed pages (`pageIndex`, `heading`, `content`) ordered by page index. */
+  listAllPages(): Array<{ pageIndex: number; heading: string; content: string }> {
+    const rows = this.db
+      .prepare('SELECT page_index, heading, content FROM pages_meta ORDER BY page_index ASC')
+      .all() as Row[];
+    return rows.map((r) => ({
+      pageIndex: Number(r.page_index),
+      heading: String(r.heading ?? ''),
+      content: String(r.content ?? ''),
+    }));
+  }
+
+  /** Returns inferred or explicit page headings across the document. */
+  getPageHeadings(): Array<{ pageIndex: number; heading: string }> {
+    const rows = this.db
+      .prepare("SELECT page_index, heading FROM pages_meta WHERE heading != '' ORDER BY page_index ASC")
+      .all() as Row[];
+    return rows.map((r) => ({ pageIndex: Number(r.page_index), heading: String(r.heading ?? '') }));
+  }
+
+  // ------------------------------------------------ Dense Vector Storage & Search
+
+  /** Batch-upserts L2-normalized Float32 chunk embeddings for a specific model inside one transaction. */
+  upsertPageEmbeddings(model: string, chunks: readonly VectorChunkInput[]): void {
+    if (chunks.length === 0) return;
+    const now = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT OR REPLACE INTO page_embeddings
+         (page_index, chunk_index, model, dims, snippet, vector, indexed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const ch of chunks) {
+        stmt.run(
+          ch.pageIndex,
+          ch.chunkIndex,
+          model,
+          ch.vector.length,
+          ch.snippet.slice(0, 260),
+          encodeFloat32Vector(ch.vector),
+          now,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  embeddedPageCount(model: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(DISTINCT page_index) AS c FROM page_embeddings WHERE model = ?')
+      .get(model) as Row | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  getEmbeddedPages(model: string): Set<number> {
+    const rows = this.db
+      .prepare('SELECT DISTINCT page_index FROM page_embeddings WHERE model = ?')
+      .all(model) as Row[];
+    return new Set(rows.map((r) => Number(r.page_index)));
+  }
+
+  clearEmbeddings(model?: string): void {
+    if (model) {
+      this.db.prepare('DELETE FROM page_embeddings WHERE model = ?').run(model);
+    } else {
+      this.db.exec('DELETE FROM page_embeddings');
+    }
+  }
+
+  /**
+   * Exact L2-normalized Float32 cosine similarity search over all embedded chunks
+   * for `model`. Aggregates chunk scores to page level via `max + 0.12 * secondMax`
+   * so multi-chunk dense hits outrank single passing mentions.
+   */
+  vectorSearch(
+    queryVector: Float32Array,
+    model: string,
+    options: { maxResults?: number; startPage?: number; endPage?: number } = {},
+  ): VectorSearchHit[] {
+    if (queryVector.length === 0) return [];
+    const maxResults = Math.max(1, Math.min(50, options.maxResults ?? 20));
+    const conditions = ['e.model = ?'];
+    const params: SQLInputValue[] = [model];
+    if (options.startPage !== undefined) {
+      conditions.push('e.page_index >= ?');
+      params.push(options.startPage);
+    }
+    if (options.endPage !== undefined) {
+      conditions.push('e.page_index <= ?');
+      params.push(options.endPage);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT e.page_index, e.snippet, e.vector, COALESCE(m.heading, '') AS heading
+         FROM page_embeddings e
+         LEFT JOIN pages_meta m ON m.page_index = e.page_index
+         WHERE ${conditions.join(' AND ')}`,
+      )
+      .all(...params) as Row[];
+
+    const byPage = new Map<
+      number,
+      { heading: string; bestSnippet: string; best: number; secondBest: number }
+    >();
+
+    for (const r of rows) {
+      const blob = r.vector as Uint8Array;
+      if (!blob || blob.byteLength === 0) continue;
+      const vec = decodeFloat32Vector(blob);
+      const sim = dotProduct(queryVector, vec);
+      const pageIndex = Number(r.page_index);
+      const cur = byPage.get(pageIndex);
+      if (!cur) {
+        byPage.set(pageIndex, {
+          heading: String(r.heading ?? ''),
+          bestSnippet: String(r.snippet ?? ''),
+          best: sim,
+          secondBest: 0,
+        });
+      } else if (sim > cur.best) {
+        cur.secondBest = cur.best;
+        cur.best = sim;
+        cur.bestSnippet = String(r.snippet ?? '');
+      } else if (sim > cur.secondBest) {
+        cur.secondBest = sim;
+      }
+    }
+
+    return [...byPage.entries()]
+      .map(([pageIndex, agg]) => ({
+        pageIndex,
+        heading: agg.heading,
+        snippet: agg.bestSnippet,
+        score: agg.best + (agg.secondBest > 0 ? 0.12 * agg.secondBest : 0),
+        maxCosine: agg.best,
+      }))
+      .sort((a, b) => b.score - a.score || a.pageIndex - b.pageIndex)
+      .slice(0, maxResults);
   }
 
   private exactSubstringSearch(query: string, maxResults: number, startPage?: number, endPage?: number): SearchHit[] {

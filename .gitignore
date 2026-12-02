@@ -16,3 +16,5 @@ scratch/
 dev-secrets.json
 secrets.json
 packages/desktop/src/renderer/public/pdfjs/
+benchmarks/rag-eval/data/
+benchmarks/rag-eval/results/

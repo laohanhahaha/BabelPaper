@@ -26,6 +26,7 @@ import { ModelUnavailableError, type ModelDriver } from '../providers/ModelDrive
 import { PiModelDriver, type ModelProfile, type PiDriverOptions } from '../providers/PiModelDriver';
 import { ProjectBusyError, ProjectStore } from '../store/ProjectStore';
 import { InvalidCommandError } from '../store/validation';
+import type { EmbeddingProvider } from '../index/embeddingProvider';
 import type { SearchRuntimeConfig } from '../search/types';
 import { errorMessage, hashOf, sha256 } from '../util';
 import { DocumentSession, type SessionSettings } from './DocumentSession';
@@ -41,6 +42,8 @@ export interface EngineConfig {
   visualReviewEnabled?: boolean;
   /** Runtime web & academic literature search settings + decrypted search API keys. */
   searchConfig?: SearchRuntimeConfig;
+  /** Optional Dense Embedding provider for SQLite Hybrid Search (Dense + BM25 + Symbol RRF). */
+  embeddingProvider?: EmbeddingProvider | null;
 }
 
 export interface HarnessOptions {
@@ -310,6 +313,7 @@ export class DocumentHarness {
       const session = new DocumentSession({
         store,
         searchIndexPath: this.options.resolveSearchIndexPath?.(docId),
+        embeddingProvider: () => this.config.embeddingProvider ?? null,
         gate: this.gate,
         driver: this.getDriver,
         layoutDriver: this.getLayoutDriver,

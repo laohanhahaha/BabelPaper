@@ -105,12 +105,41 @@ export {
 } from './export/pptxGenerator';
 export {
   SearchIndex,
+  detectRepeatingPageHeaders,
+  extractInferredPageHeading,
   extractTechnicalSymbols,
+  healPdfKerning,
+  normalizeHeaderTemplate,
   type ExtractedSymbol,
   type SearchHit,
   type SearchOptions,
   type SymbolHit,
+  type VectorChunkInput,
+  type VectorSearchHit,
 } from './index/SearchIndex';
+export {
+  HttpEmbeddingProvider,
+  LocalOnnxEmbeddingProvider,
+  decodeFloat32Vector,
+  dotProduct,
+  encodeFloat32Vector,
+  l2Normalize,
+  type EmbeddingProvider,
+  type HttpEmbeddingConfig,
+  type LocalOnnxEmbeddingOptions,
+} from './index/embeddingProvider';
+export {
+  chunkPageForEmbedding,
+  cleanRetrievalQuery,
+  ensureEmbeddingsIndexed,
+  extractContentKeywords,
+  extractQuerySymbols,
+  hybridSearch,
+  type HybridSearchHit,
+  type HybridSearchOptions,
+  type HybridSearchResult,
+  type OutlineSpanEntry,
+} from './index/hybridSearch';
 export { ManagedLibrary, type ManagedLibraryOptions } from './library/ManagedLibrary';
 export type {
   AgentArtifact,

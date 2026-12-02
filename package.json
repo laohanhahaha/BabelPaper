@@ -9,6 +9,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "benchmark": "node scripts/benchmark.mjs",
+    "eval:rag": "node benchmarks/rag-eval/run.mjs",
     "experience": "node scripts/experience-preview.mjs",
     "quality": "node scripts/quality.mjs",
     "corpus:audit": "node scripts/corpus-audit.mjs",
@@ -27,5 +28,8 @@
     "layout:smoke": "node scripts/layout-smoke.mjs",
     "visual:smoke": "node scripts/visual-review-smoke.mjs",
     "package:win": "pnpm build && pnpm --filter @babelpaper/desktop package:win"
+  },
+  "devDependencies": {
+    "@huggingface/transformers": "^3.8.1"
   }
 }
