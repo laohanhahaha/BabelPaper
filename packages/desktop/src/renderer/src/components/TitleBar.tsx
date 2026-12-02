@@ -4,6 +4,7 @@ import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore } from '../store/uiStore';
 import { hasEngineApi, isMac, isWeb, isWebDevServer, translateDocPages } from '../platform';
+import { BrightnessControl } from './BrightnessControl';
 import {
   IconBrandFolio,
   IconDockRight,
@@ -273,6 +274,8 @@ export function TitleBar() {
             </button>
           </>
         )}
+
+        <BrightnessControl isDark={isDark} />
 
         <button
           type="button"

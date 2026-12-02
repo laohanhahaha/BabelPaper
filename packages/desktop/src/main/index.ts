@@ -2,14 +2,23 @@ import { app, BrowserWindow, contentTracing, dialog, ipcMain, nativeTheme, net, 
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fetchProviderModels } from '@babelpaper/engine';
-import type { AppSettings, OpenedFile, ProviderId } from '../shared/ipc';
+import {
+  DEFAULT_DARK_BRIGHTNESS,
+  DEFAULT_LIGHT_BRIGHTNESS,
+  clampBrightness,
+  type AppSettings,
+  type OpenedFile,
+  type PaperTone,
+  type ProviderId,
+} from '../shared/ipc';
 import { apiKeyStatus, clearApiKey, getApiKey, loadSettings, saveSettings, setApiKey } from './settings';
 import { connectRenderer, getEngineApiInfo, reconfigureEngine, startEngine, stopEngine } from './engineHost';
 import { updates } from './updates';
 
 app.setAppUserModelId('com.babelpaper.desktop');
 
-const TITLE_BAR_HEIGHT = 40;
+const TITLE_BAR_HEIGHT = 39;
+const DIM_VEIL_RGB: readonly [number, number, number] = [14, 16, 20]; // matches .eye-dimmer-veil (#0e1014)
 const benchmark = process.env.BABEL_BENCHMARK === '1' && !app.isPackaged;
 const cpuThrottle = benchmark ? Math.max(1, Number(process.env.BABEL_CPU_THROTTLE ?? 1)) : 1;
 const offscreenBenchmark = benchmark && process.env.BABEL_BENCHMARK_OFFSCREEN === '1';
@@ -36,20 +45,55 @@ function initialFilePath(): string | null {
   return fromArgs ? resolve(fromArgs) : null;
 }
 
-function titleBarColors(settings: Pick<AppSettings, 'theme' | 'paperTone'> = loadSettings()): { color: string; symbolColor: string } {
-  const dark = settings.theme === 'dark' || (settings.theme === 'system' && nativeTheme.shouldUseDarkColors);
-  if (dark) return { color: '#131519', symbolColor: '#e6e9ef' };
-  const toneBg: Record<AppSettings['paperTone'], string> = {
+function blendHexWithVeil(hex: string, dimOpacity: number): string {
+  const alpha = Math.max(0, Math.min(0.55, Number.isFinite(dimOpacity) ? dimOpacity : 0));
+  const clean = hex.replace('#', '');
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const mix = (base: number, veil: number) => Math.round(base * (1 - alpha) + veil * alpha);
+  const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
+  return `#${toHex(mix(r, DIM_VEIL_RGB[0]))}${toHex(mix(g, DIM_VEIL_RGB[1]))}${toHex(mix(b, DIM_VEIL_RGB[2]))}`;
+}
+
+function titleBarColorsFor(opts: { dark: boolean; paperTone: PaperTone; dimOpacity: number }): {
+  color: string;
+  symbolColor: string;
+} {
+  if (opts.dark) {
+    // Dark .titlebar-bar is rgba(14,16,20,0.80) over #131519 -> #0f1115
+    return {
+      color: blendHexWithVeil('#0f1115', opts.dimOpacity),
+      symbolColor: blendHexWithVeil('#e6e9ef', opts.dimOpacity),
+    };
+  }
+  const toneBg: Record<PaperTone, string> = {
     matte: '#f2f3f5',
     mist: '#f5f6f8',
     stone: '#f2f1ed',
     white: '#ffffff',
     sepia: '#f4efe4',
   };
-  return { color: toneBg[settings.paperTone] ?? '#f2f3f5', symbolColor: '#1e2128' };
+  const baseBg = toneBg[opts.paperTone] ?? '#f2f3f5';
+  return {
+    color: blendHexWithVeil(baseBg, opts.dimOpacity),
+    symbolColor: blendHexWithVeil('#1e2128', opts.dimOpacity),
+  };
+}
+
+function titleBarColors(
+  settings: Pick<AppSettings, 'theme' | 'paperTone' | 'lightBrightness' | 'darkBrightness'> = loadSettings(),
+): { color: string; symbolColor: string } {
+  const dark = settings.theme === 'dark' || (settings.theme === 'system' && nativeTheme.shouldUseDarkColors);
+  const pct = dark
+    ? clampBrightness(settings.darkBrightness, DEFAULT_DARK_BRIGHTNESS)
+    : clampBrightness(settings.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS);
+  const dimOpacity = Math.max(0, Math.min(0.55, (100 - pct) / 100));
+  return titleBarColorsFor({ dark, paperTone: settings.paperTone || 'matte', dimOpacity });
 }
 
 function createWindow(): BrowserWindow {
+  const initialOverlay = titleBarColors();
   const win = new BrowserWindow({
     width: 1480,
     height: 920,
@@ -57,9 +101,9 @@ function createWindow(): BrowserWindow {
     minHeight: 600,
     show: false,
     title: 'BabelPaper',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#131519' : '#f2f3f5',
+    backgroundColor: initialOverlay.color,
     titleBarStyle: 'hidden',
-    titleBarOverlay: { ...titleBarColors(), height: TITLE_BAR_HEIGHT },
+    titleBarOverlay: { ...initialOverlay, height: TITLE_BAR_HEIGHT },
     trafficLightPosition: { x: 14, y: 12 },
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -183,14 +227,25 @@ function registerIpc(): void {
   ipcMain.handle('settings:get', () => loadSettings());
   ipcMain.handle('settings:save', (_event, settings: AppSettings) => {
     saveSettings(settings);
-    if (process.platform !== 'darwin') {
-      const overlay = { ...titleBarColors(settings), height: TITLE_BAR_HEIGHT };
-      for (const win of BrowserWindow.getAllWindows()) {
-        if (!win.isDestroyed()) win.setTitleBarOverlay(overlay);
-      }
-    }
     reconfigureEngine();
   });
+  ipcMain.on(
+    'window:syncTitleBar',
+    (event, input: { dark?: boolean; paperTone?: PaperTone; dimOpacity?: number }) => {
+      if (process.platform === 'darwin') return;
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || win.isDestroyed()) return;
+      const overlay = {
+        ...titleBarColorsFor({
+          dark: Boolean(input?.dark),
+          paperTone: input?.paperTone ?? 'matte',
+          dimOpacity: typeof input?.dimOpacity === 'number' ? input.dimOpacity : 0,
+        }),
+        height: TITLE_BAR_HEIGHT,
+      };
+      win.setTitleBarOverlay(overlay);
+    },
+  );
   ipcMain.handle('apiKey:status', (_event, scope: string) => apiKeyStatus(scope));
   ipcMain.handle('apiKey:set', (_event, scope: string, key: string) => {
     const status = setApiKey(scope, key);

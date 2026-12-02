@@ -12,6 +12,7 @@ const api: BabelApi = {
   clearApiKey: (provider) => ipcRenderer.invoke('apiKey:clear', provider),
   fetchRemoteModels: (input) => ipcRenderer.invoke('models:fetch', input),
   openFolder: (path) => ipcRenderer.invoke('shell:openPath', path),
+  syncTitleBarOverlay: (input) => ipcRenderer.send('window:syncTitleBar', input),
   getUpdateStatus: () => ipcRenderer.invoke('update:get'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),

@@ -11,16 +11,26 @@ import {
   type ModelServiceTier,
 } from '@babelpaper/core';
 import type { LibraryStats } from '@babelpaper/engine';
-import type {
-  ApiKeyStatus,
-  AppSettings,
-  PaperTone,
-  ProviderId,
-  ProviderProfile,
-  RemoteModelInfo,
-  SavedModelEntry,
-  UpdateStatus,
+import {
+  DEFAULT_DARK_BRIGHTNESS,
+  DEFAULT_LIGHT_BRIGHTNESS,
+  DEFAULT_SEARCH_SETTINGS,
+  MAX_BRIGHTNESS,
+  MIN_BRIGHTNESS,
+  clampBrightness,
+  type ApiKeyStatus,
+  type AppSettings,
+  type LiteratureSourceId,
+  type PaperTone,
+  type ProviderId,
+  type ProviderProfile,
+  type RemoteModelInfo,
+  type SavedModelEntry,
+  type SearchSettings,
+  type UpdateStatus,
+  type WebSearchProviderId,
 } from '../../../shared/ipc';
+import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore, type SettingsTab } from '../store/uiStore';
 import { babel, fetchLibraryStats, hasEngineApi } from '../platform';
@@ -51,8 +61,166 @@ import {
   IconPlus,
   IconTrash,
 } from './icons';
+import { GlassSelect, type GlassSelectOption } from './GlassSelect';
 
 const PROVIDERS = PROVIDER_CATALOG;
+
+const PROTOCOL_DESC: Record<ProviderId, string> = {
+  deepseek: 'DeepSeek 官方 API（原生思考链与联网）',
+  stepfun: '阶跃星辰官方 API（支持 Step 5 与 /v1/search）',
+  anthropic: 'Claude 官方及兼容 /v1/messages 接口',
+  openai: 'OpenAI 官方及兼容 /v1/responses 接口',
+  gemini: 'Google Gemini 原生 generateContent 协议',
+  'openai-compatible': '通用 /v1/chat/completions 中转与自建端点',
+};
+
+const PROTOCOL_OPTIONS: GlassSelectOption<ProviderId>[] = PROVIDERS.map((p) => ({
+  value: p.id,
+  label: p.label,
+  desc: PROTOCOL_DESC[p.id],
+}));
+
+const EFFORT_PRESET_OPTIONS: GlassSelectOption<ModelEffortPreset>[] = (
+  Object.keys(EFFORT_PRESET_LABELS) as ModelEffortPreset[]
+).map((preset) => ({
+  value: preset,
+  label: EFFORT_PRESET_LABELS[preset],
+}));
+
+const SERVICE_TIER_OPTIONS: GlassSelectOption<ModelServiceTier>[] = [
+  { value: 'default', label: '标准', desc: '常规响应队列' },
+  { value: 'priority', label: 'Fast（优先）', desc: '低延迟优先处理' },
+  { value: 'flex', label: 'Flex（低价）', desc: '经济型异步队列' },
+];
+
+const VALID_LITERATURE_SOURCES: readonly LiteratureSourceId[] = [
+  'openalex',
+  'arxiv',
+  'semantic_scholar',
+  'crossref',
+  'pubmed',
+];
+
+const VALID_WEB_PROVIDERS: readonly WebSearchProviderId[] = [
+  'native',
+  'tavily',
+  'exa',
+  'brave',
+  'serper',
+  'bocha',
+];
+
+const WEB_SEARCH_PROVIDERS: Array<{
+  id: WebSearchProviderId;
+  label: string;
+  desc: string;
+  keyPlaceholder: string;
+  keyHint: string;
+}> = [
+  {
+    id: 'native',
+    label: '模型厂商原生联网（推荐 · 零额外 Key）',
+    desc: '自动为当前模型注入官方服务端联网工具，无需额外注册第三方搜索 API。',
+    keyPlaceholder: '',
+    keyHint: '',
+  },
+  {
+    id: 'tavily',
+    label: 'Tavily Search API',
+    desc: '专为 AI Agent 优化的网页搜索与正文摘录引擎（免费额度 1000 次/月）。',
+    keyPlaceholder: 'tvly-...',
+    keyHint: '在 app.tavily.com 申请，保存在系统加密钥匙串中。',
+  },
+  {
+    id: 'exa',
+    label: 'Exa 神经搜索',
+    desc: '针对论文、技术博客与开源仓库优化的语义检索与高质量摘要提取。',
+    keyPlaceholder: 'exa-...',
+    keyHint: '在 dashboard.exa.ai 申请，保存在系统加密钥匙串中。',
+  },
+  {
+    id: 'brave',
+    label: 'Brave Search API',
+    desc: '独立网页索引，低延迟、高隐私的通用实时联网搜索。',
+    keyPlaceholder: 'BSA...',
+    keyHint: '在 brave.com/search/api 申请，保存在系统加密钥匙串中。',
+  },
+  {
+    id: 'serper',
+    label: 'Serper（Google Web + Scholar）',
+    desc: '同时提供 Google 实时网页搜索与 Google Scholar 学术引用检索。',
+    keyPlaceholder: 'Serper API Key',
+    keyHint: '在 serper.dev 申请，保存在系统加密钥匙串中。',
+  },
+  {
+    id: 'bocha',
+    label: '博查 Bocha（中文生态优化）',
+    desc: '面向中文技术文档、新闻与国内学术/行业资料的高速联网检索。',
+    keyPlaceholder: 'sk-...',
+    keyHint: '在 open.bochaai.com 申请，保存在系统加密钥匙串中。',
+  },
+];
+
+const LITERATURE_SOURCE_META: Array<{
+  id: LiteratureSourceId;
+  title: string;
+  desc: string;
+}> = [
+  {
+    id: 'openalex',
+    title: 'OpenAlex',
+    desc: '全球最大开放学术图谱（2.5 亿+ 论文、被引数、开放获取链接），免 API Key。',
+  },
+  {
+    id: 'arxiv',
+    title: 'arXiv',
+    desc: 'CS / AI / 物理 / 数学预印本官方接口，实时收录最新论文与 PDF 原文，免 API Key。',
+  },
+  {
+    id: 'semantic_scholar',
+    title: 'Semantic Scholar',
+    desc: '支持 TL;DR 精炼摘要、引文图谱与高引文献检索；免 Key 可用，配置 Key 可提速。',
+  },
+  {
+    id: 'crossref',
+    title: 'Crossref',
+    desc: '全球 DOI 权威元数据注册库，精准核验期刊、会议出版信息与作者，免 API Key。',
+  },
+  {
+    id: 'pubmed',
+    title: 'PubMed（NCBI）',
+    desc: '生物医学与生命科学权威文献库，覆盖 MEDLINE 与 PMC 全文索引，免 API Key。',
+  },
+];
+
+function normalizeSearchSettings(raw?: Partial<SearchSettings>): SearchSettings {
+  const webProvider =
+    raw?.webProvider && VALID_WEB_PROVIDERS.includes(raw.webProvider)
+      ? raw.webProvider
+      : DEFAULT_SEARCH_SETTINGS.webProvider;
+  const sources = Array.isArray(raw?.literatureSources)
+    ? Array.from(
+        new Set(
+          raw.literatureSources.filter((s): s is LiteratureSourceId =>
+            VALID_LITERATURE_SOURCES.includes(s),
+          ),
+        ),
+      )
+    : [...DEFAULT_SEARCH_SETTINGS.literatureSources];
+  const maxResultsRaw =
+    typeof raw?.maxResults === 'number' && Number.isFinite(raw.maxResults)
+      ? Math.round(raw.maxResults)
+      : DEFAULT_SEARCH_SETTINGS.maxResults;
+  return {
+    enabledByDefault:
+      typeof raw?.enabledByDefault === 'boolean'
+        ? raw.enabledByDefault
+        : DEFAULT_SEARCH_SETTINGS.enabledByDefault,
+    webProvider,
+    literatureSources: sources.length > 0 ? sources : [...DEFAULT_SEARCH_SETTINGS.literatureSources],
+    maxResults: Math.max(3, Math.min(15, maxResultsRaw)),
+  };
+}
 
 const PAPER_TONES: Array<{ id: PaperTone; label: string; desc: string; swatch: string }> = [
   { id: 'matte', label: '柔雾灰', desc: '默认护眼 · 降眩 11%', swatch: '#f2f3f5' },
@@ -151,6 +319,7 @@ function initialDraftFromStored(stored: AppSettings): AppSettings {
       providers,
       activeProfileId,
     },
+    search: normalizeSearchSettings(stored.search),
   };
 }
 
@@ -158,6 +327,8 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
   const stored = useSettingsStore((s) => s.settings);
   const storedKeyStatus = useSettingsStore((s) => s.keyStatus);
   const save = useSettingsStore((s) => s.save);
+  const previewBrightness = useSettingsStore((s) => s.previewBrightness);
+  const setBrightnessDragging = useSettingsStore((s) => s.setBrightnessDragging);
   const workspaceMode = useUiStore((s) => s.workspaceMode);
   const uiSettingsTab = useUiStore((s) => s.settingsTab);
   const setUi = useUiStore((s) => s.set);
@@ -196,6 +367,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('[data-glass-select-open="true"]')) return;
         e.preventDefault();
         e.stopPropagation();
         if (editingProfileId) {
@@ -236,6 +408,13 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
   const setModel = (patch: Partial<AppSettings['model']>) => {
     setDraft((d) => ({ ...d, model: { ...d.model, ...patch } }));
+  };
+
+  const setSearch = (patch: Partial<SearchSettings>) => {
+    setDraft((d) => ({
+      ...d,
+      search: { ...normalizeSearchSettings(d.search), ...patch },
+    }));
   };
 
   const updateProfile = (profileId: string, updater: (prev: ProviderProfile) => ProviderProfile) => {
@@ -521,15 +700,33 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     };
   }, [stored.model]);
 
+  const normalizedNextSearch = useMemo(() => normalizeSearchSettings(draft.search), [draft.search]);
+  const storedNormalizedSearch = useMemo(() => normalizeSearchSettings(stored.search), [stored.search]);
+
   const modelDirty = useMemo(
     () => JSON.stringify(normalizedNextModel) !== JSON.stringify(storedNormalizedModel),
     [normalizedNextModel, storedNormalizedModel],
   );
+  const searchDirty = useMemo(
+    () => JSON.stringify(normalizedNextSearch) !== JSON.stringify(storedNormalizedSearch),
+    [normalizedNextSearch, storedNormalizedSearch],
+  );
+  const hasUnsavedChanges = modelDirty || searchDirty;
 
   const applyModelChanges = async () => {
     setSaving(true);
     try {
-      await save({ ...stored, theme: draft.theme, paperTone: draft.paperTone, model: normalizedNextModel });
+      const prevDefault = storedNormalizedSearch.enabledByDefault;
+      await save({
+        ...stored,
+        theme: draft.theme,
+        paperTone: draft.paperTone,
+        model: normalizedNextModel,
+        search: normalizedNextSearch,
+      });
+      if (normalizedNextSearch.enabledByDefault !== prevDefault) {
+        useAgentStore.getState().setWebSearchEnabled(normalizedNextSearch.enabledByDefault);
+      }
       for (const scope of removedKeyScopes) {
         if (!normalizedNextModel.providers.some((p) => p.id === scope)) {
           await babel.clearApiKey(scope).catch(() => undefined);
@@ -556,6 +753,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
   const navItems: Array<{ id: SettingsTab; label: string }> = [
     { id: 'appearance', label: '外观与布局' },
     { id: 'models', label: '模型服务' },
+    { id: 'search', label: '联网与文献' },
     { id: 'translation', label: '翻译与排版' },
     ...(hasEngineApi ? [{ id: 'library' as const, label: '文档库与存储' }] : []),
     { id: 'shortcuts', label: '快捷键与关于' },
@@ -581,7 +779,9 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                 }}
               >
                 <span>{item.label}</span>
-                {item.id === 'models' && modelDirty && <span className="settings-nav-dot" aria-hidden="true" />}
+                {((item.id === 'models' && modelDirty) || (item.id === 'search' && searchDirty)) && (
+                  <span className="settings-nav-dot" aria-hidden="true" />
+                )}
               </button>
             ))}
           </nav>
@@ -673,6 +873,93 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                           ))}
                         </div>
                       </div>
+                    </div>
+                  </div>
+
+                  <div className="st-block">
+                    <div className="st-block-title">护眼亮度调节（浅深色独立记忆）</div>
+                    <div className="st-group">
+                      {(() => {
+                        const lightVal = clampBrightness(stored.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS);
+                        const darkVal = clampBrightness(stored.darkBrightness, DEFAULT_DARK_BRIGHTNESS);
+                        return (
+                          <>
+                            <div className="st-row">
+                              <div className="st-row-text">
+                                <strong>浅色模式亮度</strong>
+                                <span>默认 86% 柔和护眼；从深色切到浅色时自动缓慢适应过渡，避免白屏刺眼。</span>
+                              </div>
+                              <div className="st-brightness-ctl">
+                                <input
+                                  type="range"
+                                  className="st-range"
+                                  aria-label="浅色模式亮度"
+                                  min={MIN_BRIGHTNESS}
+                                  max={MAX_BRIGHTNESS}
+                                  step={1}
+                                  value={lightVal}
+                                  onPointerDown={() => setBrightnessDragging(true)}
+                                  onChange={(e) => previewBrightness('light', Number(e.target.value))}
+                                  onPointerUp={(e) => {
+                                    setBrightnessDragging(false);
+                                    const nextVal = clampBrightness(
+                                      Number((e.target as HTMLInputElement).value),
+                                      DEFAULT_LIGHT_BRIGHTNESS,
+                                    );
+                                    void save({ ...useSettingsStore.getState().settings, lightBrightness: nextVal });
+                                  }}
+                                  onKeyUp={(e) => {
+                                    const nextVal = clampBrightness(
+                                      Number((e.target as HTMLInputElement).value),
+                                      DEFAULT_LIGHT_BRIGHTNESS,
+                                    );
+                                    void save({ ...useSettingsStore.getState().settings, lightBrightness: nextVal });
+                                  }}
+                                  onBlur={() => setBrightnessDragging(false)}
+                                />
+                                <span className="st-brightness-val">{lightVal}%</span>
+                              </div>
+                            </div>
+
+                            <div className="st-row">
+                              <div className="st-row-text">
+                                <strong>深色模式亮度</strong>
+                                <span>深夜关灯阅读时可进一步压暗整窗亮度，与浅色亮度互不影响。</span>
+                              </div>
+                              <div className="st-brightness-ctl">
+                                <input
+                                  type="range"
+                                  className="st-range"
+                                  aria-label="深色模式亮度"
+                                  min={MIN_BRIGHTNESS}
+                                  max={MAX_BRIGHTNESS}
+                                  step={1}
+                                  value={darkVal}
+                                  onPointerDown={() => setBrightnessDragging(true)}
+                                  onChange={(e) => previewBrightness('dark', Number(e.target.value))}
+                                  onPointerUp={(e) => {
+                                    setBrightnessDragging(false);
+                                    const nextVal = clampBrightness(
+                                      Number((e.target as HTMLInputElement).value),
+                                      DEFAULT_DARK_BRIGHTNESS,
+                                    );
+                                    void save({ ...useSettingsStore.getState().settings, darkBrightness: nextVal });
+                                  }}
+                                  onKeyUp={(e) => {
+                                    const nextVal = clampBrightness(
+                                      Number((e.target as HTMLInputElement).value),
+                                      DEFAULT_DARK_BRIGHTNESS,
+                                    );
+                                    void save({ ...useSettingsStore.getState().settings, darkBrightness: nextVal });
+                                  }}
+                                  onBlur={() => setBrightnessDragging(false)}
+                                />
+                                <span className="st-brightness-val">{darkVal}%</span>
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -847,28 +1134,36 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                                 <strong>协议适配器</strong>
                                 <span>按该接口支持的底层协议选择（OpenAI Responses / Anthropic / Gemini / 兼容协议）。</span>
                               </div>
-                              <select
-                                className="st-pill-select"
+                              <GlassSelect
+                                variant="pill"
+                                align="right"
+                                menuMinWidth={276}
+                                ariaLabel="协议适配器"
                                 value={editingProfile.protocol}
-                                onChange={(e) => {
-                                  const nextProtocol = e.target.value as ProviderId;
+                                options={PROTOCOL_OPTIONS}
+                                onChange={(nextProtocol) => {
                                   const nextCat = getProviderCatalog(nextProtocol);
                                   setRemoteModels(null);
                                   setFetchModelsError(null);
-                                  updateProfile(editingProfile.id, (p) => ({
-                                    ...p,
-                                    protocol: nextProtocol,
-                                    baseUrl: p.baseUrl || nextCat.baseUrl || '',
-                                    models: p.models.map((m) => ({ ...m, provider: nextProtocol })),
-                                  }));
+                                  updateProfile(editingProfile.id, (p) => {
+                                    const prevCat = getProviderCatalog(p.protocol);
+                                    const trimmed = p.baseUrl.trim();
+                                    const isPrevDefault =
+                                      !trimmed || (Boolean(prevCat.baseUrl) && trimmed === prevCat.baseUrl);
+                                    const nextBaseUrl = isPrevDefault ? (nextCat.baseUrl || '') : p.baseUrl;
+                                    return {
+                                      ...p,
+                                      protocol: nextProtocol,
+                                      baseUrl: nextBaseUrl,
+                                      models: p.models.map((m) => ({
+                                        ...m,
+                                        provider: nextProtocol,
+                                        baseUrl: nextBaseUrl.trim() || undefined,
+                                      })),
+                                    };
+                                  });
                                 }}
-                              >
-                                {PROVIDERS.map((p) => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.label}
-                                  </option>
-                                ))}
-                              </select>
+                              />
                             </div>
 
                             <div className="st-row">
@@ -1161,21 +1456,17 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                                             })
                                           }
                                         />
-                                        <select
-                                          className="st-cell-select"
+                                        <GlassSelect
+                                          variant="cell"
+                                          align="right"
+                                          menuMinWidth={184}
+                                          ariaLabel="思考等级"
                                           value={entry.effortPreset}
-                                          onChange={(e) =>
-                                            updateModelInProfile(editingProfile.id, entry.id, {
-                                              effortPreset: e.target.value as ModelEffortPreset,
-                                            })
+                                          options={EFFORT_PRESET_OPTIONS}
+                                          onChange={(effortPreset) =>
+                                            updateModelInProfile(editingProfile.id, entry.id, { effortPreset })
                                           }
-                                        >
-                                          {(Object.keys(EFFORT_PRESET_LABELS) as ModelEffortPreset[]).map((preset) => (
-                                            <option key={preset} value={preset}>
-                                              {EFFORT_PRESET_LABELS[preset]}
-                                            </option>
-                                          ))}
-                                        </select>
+                                        />
                                         <button
                                           type="button"
                                           className="st-cell-del tactile"
@@ -1189,22 +1480,22 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
                                       <div className="st-model-entry-meta">
                                         {showSpeed && (
-                                          <label className="st-model-tier-ctl">
+                                          <div className="st-model-tier-ctl">
                                             <span>速度档位</span>
-                                            <select
+                                            <GlassSelect
+                                              variant="compact"
+                                              align="left"
+                                              menuMinWidth={168}
+                                              ariaLabel="速度档位"
                                               value={entry.serviceTier ?? 'default'}
-                                              onChange={(e) => {
-                                                const v = e.target.value as ModelServiceTier;
+                                              options={SERVICE_TIER_OPTIONS}
+                                              onChange={(v) =>
                                                 updateModelInProfile(editingProfile.id, entry.id, {
                                                   serviceTier: v === 'default' ? undefined : v,
-                                                });
-                                              }}
-                                            >
-                                              <option value="default">标准</option>
-                                              <option value="priority">Fast（优先）</option>
-                                              <option value="flex">Flex（低价）</option>
-                                            </select>
-                                          </label>
+                                                })
+                                              }
+                                            />
+                                          </div>
                                         )}
                                         <button
                                           type="button"
@@ -1226,6 +1517,10 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                     );
                   })()}
                 </section>
+              )}
+
+              {tab === 'search' && (
+                <SearchSettingsSection search={normalizedNextSearch} onChange={setSearch} />
               )}
 
               {tab === 'translation' && (
@@ -1471,16 +1766,16 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
             </div>
           </div>
 
-          {/* Floating Save Bar (appears smoothly whenever Model / Translation fields have unsaved edits) */}
-          {(modelDirty || savedToast) && (
+          {/* Floating Save Bar (appears smoothly whenever Model / Search / Translation fields have unsaved edits) */}
+          {(hasUnsavedChanges || savedToast) && (
             <div className="settings-save-bar liquid-glass">
-              {savedToast && !modelDirty ? (
+              {savedToast && !hasUnsavedChanges ? (
                 <span className="settings-save-ok">
                   <IconCheck size={14} /> 配置已保存并立即生效
                 </span>
               ) : (
                 <>
-                  <span className="settings-save-hint">你有尚未保存的模型或翻译参数更改</span>
+                  <span className="settings-save-hint">你有尚未保存的配置更改</span>
                   <div className="settings-save-actions">
                     <button type="button" className="st-pill-btn tactile" disabled={saving} onClick={resetModelDraft}>
                       还原
@@ -1532,6 +1827,241 @@ function ToggleRow({
         <span className="ios-switch-thumb" />
       </button>
     </div>
+  );
+}
+
+function ScopedApiKeyBar({
+  scope,
+  placeholder,
+}: {
+  scope: string;
+  placeholder: string;
+}) {
+  const [status, setStatus] = useState<ApiKeyStatus | null>(null);
+  const [input, setInput] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setInput('');
+    setError(null);
+    void babel.getApiKeyStatus(scope).then((st) => {
+      if (active) setStatus(st);
+    });
+    return () => {
+      active = false;
+    };
+  }, [scope]);
+
+  const handleSave = async () => {
+    if (!input.trim()) return;
+    setError(null);
+    try {
+      const next = await babel.setApiKey(scope, input);
+      setStatus(next);
+      setInput('');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+          : String(err),
+      );
+    }
+  };
+
+  const handleClear = async () => {
+    setError(null);
+    const next = await babel.clearApiKey(scope);
+    setStatus(next);
+  };
+
+  return (
+    <>
+      <div className="st-key-bar">
+        {status?.configured ? (
+          <>
+            <span className="key-set">
+              <IconKey size={13} /> 已加密保存 ••••{status.hint}
+            </span>
+            <button type="button" className="st-pill-btn tactile" onClick={() => void handleClear()}>
+              移除密钥
+            </button>
+          </>
+        ) : (
+          <>
+            <input
+              type="password"
+              className="st-input"
+              placeholder={placeholder}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <button
+              type="button"
+              className="st-pill-btn primary tactile"
+              disabled={!input.trim()}
+              onClick={() => void handleSave()}
+            >
+              保存密钥
+            </button>
+          </>
+        )}
+      </div>
+      {error && <span className="field-error">{error}</span>}
+      {status && !status.encryptionAvailable && (
+        <span className="field-error">系统密钥存储不可用，无法安全保存 Key。</span>
+      )}
+    </>
+  );
+}
+
+function SearchSettingsSection({
+  search,
+  onChange,
+}: {
+  search: SearchSettings;
+  onChange: (patch: Partial<SearchSettings>) => void;
+}) {
+  const [sourceHint, setSourceHint] = useState<string | null>(null);
+  const selectedProvider =
+    WEB_SEARCH_PROVIDERS.find((p) => p.id === search.webProvider) ?? WEB_SEARCH_PROVIDERS[0]!;
+
+  const toggleLiteratureSource = (id: LiteratureSourceId, nextEnabled: boolean) => {
+    const current = search.literatureSources;
+    if (nextEnabled) {
+      setSourceHint(null);
+      if (!current.includes(id)) {
+        onChange({ literatureSources: [...current, id] });
+      }
+      return;
+    }
+    if (current.length <= 1 && current.includes(id)) {
+      setSourceHint('至少保留 1 个学术文献检索引擎');
+      return;
+    }
+    setSourceHint(null);
+    onChange({ literatureSources: current.filter((item) => item !== id) });
+  };
+
+  return (
+    <section className="st-pane">
+      <header className="st-header">
+        <h2>联网与文献</h2>
+        <p>适配主流模型厂商原生服务端联网工具，并内置五大开放学术文献检索与通用搜索 API。</p>
+      </header>
+
+      <div className="st-block">
+        <div className="st-block-title">通用联网策略</div>
+        <div className="st-group">
+          <ToggleRow
+            title="新会话默认开启联网与文献检索"
+            desc="开启后可在输入框一键启停；Agent 将按需检索最新网页、标准规范与关联论文。"
+            checked={search.enabledByDefault}
+            onChange={(v) => onChange({ enabledByDefault: v })}
+          />
+
+          <div className="st-row">
+            <div className="st-row-text">
+              <strong>通用联网检索引擎</strong>
+              <span>{selectedProvider.desc}</span>
+            </div>
+            <GlassSelect
+              variant="pill"
+              align="right"
+              menuMinWidth={304}
+              ariaLabel="通用联网检索引擎"
+              value={search.webProvider}
+              options={WEB_SEARCH_PROVIDERS.map((p) => ({
+                value: p.id,
+                label: p.id === 'native' ? '模型厂商原生联网' : p.label,
+                badge: p.id === 'native' ? '推荐 · 零 Key' : undefined,
+                desc: p.desc,
+              }))}
+              onChange={(webProvider) => onChange({ webProvider })}
+            />
+          </div>
+
+          {search.webProvider === 'native' ? (
+            <div className="st-row st-row-stack">
+              <div className="st-search-note">
+                <strong>已自动适配五大厂商原生服务端联网参数</strong>
+                <div className="st-search-vendors">
+                  <span>OpenAI · web_search</span>
+                  <span>Anthropic · web_search_20250305</span>
+                  <span>Gemini · googleSearch</span>
+                  <span>DeepSeek · deepseek_web_search</span>
+                  <span>StepFun · /v1/search</span>
+                </div>
+                <p>
+                  直接使用当前模型分组的 API Key，无需额外注册；若第三方中转不支持服务端联网参数，将自动静默降级并保留学术文献工具，不影响正常对话。
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="st-row st-row-stack">
+              <div className="st-row-text">
+                <strong>{selectedProvider.label} API Key</strong>
+                <span>{selectedProvider.keyHint}</span>
+              </div>
+              <ScopedApiKeyBar
+                scope={`search:${selectedProvider.id}`}
+                placeholder={selectedProvider.keyPlaceholder}
+              />
+            </div>
+          )}
+
+          <div className="st-row">
+            <div className="st-row-text">
+              <strong>单次检索返回条数</strong>
+              <span>控制每次联网或文献检索返回给模型阅读的最高结果数（默认 6，范围 3–15）。</span>
+            </div>
+            <input
+              type="number"
+              className="st-num-input"
+              min={3}
+              max={15}
+              value={search.maxResults}
+              onChange={(e) =>
+                onChange({
+                  maxResults: Math.max(3, Math.min(15, Math.round(Number(e.target.value) || 6))),
+                })
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="st-block">
+        <div className="st-block-head">
+          <div className="st-block-title">学术文献检索引擎（零 Key 开箱即用）</div>
+          {sourceHint && <span className="st-search-warn">{sourceHint}</span>}
+        </div>
+        <div className="st-group">
+          {LITERATURE_SOURCE_META.map((src) => (
+            <ToggleRow
+              key={src.id}
+              title={src.title}
+              desc={src.desc}
+              checked={search.literatureSources.includes(src.id)}
+              onChange={(v) => toggleLiteratureSource(src.id, v)}
+            />
+          ))}
+
+          <div className="st-row st-row-stack">
+            <div className="st-row-text">
+              <strong>Semantic Scholar API Key（可选 · 提速）</strong>
+              <span>不填也可免费使用公共额度；填写个人 Key 可显著提升并发与限流配额。</span>
+            </div>
+            <ScopedApiKeyBar
+              scope="search:semantic_scholar"
+              placeholder="可选，留空默认使用免费公共接口"
+            />
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 

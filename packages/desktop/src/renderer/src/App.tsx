@@ -1,4 +1,5 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { useDocumentStore } from './store/documentStore';
 import { useAgentStore } from './store/agentStore';
 import { useSettingsStore } from './store/settingsStore';
@@ -51,6 +52,8 @@ function useStartup(): { ready: boolean; bootstrapping: boolean } {
       void import('./dev/benchmark').then((m) => m.installBenchmark(engine));
     }
     void Promise.all([useSettingsStore.getState().load(), initEngineApi()]).finally(() => {
+      const defaultWebSearch = useSettingsStore.getState().settings.search?.enabledByDefault ?? true;
+      useAgentStore.getState().setWebSearchEnabled(defaultWebSearch);
       setReady(true);
       void useAgentStore.getState().loadLibrary();
     });
@@ -362,27 +365,11 @@ export function App() {
   const leftOpen = useUiStore((s) => s.leftOpen);
   const rightOpen = useUiStore((s) => s.rightOpen);
   const workspaceMode = useUiStore((s) => s.workspaceMode);
-  const sheenRaf = useRef(0);
 
   if (!ready) return null;
 
   return (
-    <div
-      className="app"
-      onPointerMove={(e) => {
-        if (sheenRaf.current) return;
-        const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('.liquid-glass');
-        if (!target) return;
-        const clientX = e.clientX;
-        const clientY = e.clientY;
-        sheenRaf.current = requestAnimationFrame(() => {
-          sheenRaf.current = 0;
-          const rect = target.getBoundingClientRect();
-          target.style.setProperty('--mx', `${clientX - rect.left}px`);
-          target.style.setProperty('--my', `${clientY - rect.top}px`);
-        });
-      }}
-    >
+    <div className="app">
       {/* Hidden sRGB Optical Lens Filter for Liquid Crystal Edge Refraction */}
       <svg className="optical-svg-defs" width="0" height="0" aria-hidden="true">
         <defs>
@@ -451,6 +438,7 @@ export function App() {
       <SearchDialog />
       <ArtifactModal />
       <SettingsDialog />
+      {createPortal(<div className="eye-dimmer-veil" aria-hidden="true" />, document.body)}
     </div>
   );
 }

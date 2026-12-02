@@ -49,7 +49,6 @@
   --glass-rim-bot: rgba(255, 255, 255, 0.36);
   --glass-shadow: 0 10px 26px -8px rgba(17, 20, 28, 0.10), 0 1px 3px rgba(17, 20, 28, 0.04);
   --glass-sheet-shadow: 0 20px 46px -12px rgba(17, 20, 28, 0.16), 0 2px 8px rgba(17, 20, 28, 0.06);
-  --glass-sheen: rgba(255, 255, 255, 0.74);
 
   /* Apple Fluid Interface Damped Spring Physics */
   --spring-morph: 480ms linear(0, 0.228 8%, 0.546 16%, 0.795 24%, 0.942 32%, 1.008 40%, 1.026 50%, 1.014 62%, 1.004 75%, 1 100%);
@@ -178,7 +177,6 @@
   --glass-rim-bot: rgba(255, 255, 255, 0.08);
   --glass-shadow: 0 14px 34px -8px rgba(0, 0, 0, 0.56), 0 1px 3px rgba(0, 0, 0, 0.38);
   --glass-sheet-shadow: 0 22px 52px -10px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.42);
-  --glass-sheen: rgba(255, 255, 255, 0.13);
 
   --shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
   --shadow-composer: 0 10px 30px rgba(0, 0, 0, 0.42);
