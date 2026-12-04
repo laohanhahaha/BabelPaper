@@ -6,7 +6,14 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import type { AgentArtifact, AgentAttachment, AgentMessage, AgentToolTrace } from '@babelpaper/engine';
+import type {
+  AgentArtifact,
+  AgentAttachment,
+  AgentMessage,
+  AgentSubagentRun,
+  AgentToolTrace,
+  SubagentRole,
+} from '@babelpaper/engine';
 import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore } from '../store/documentStore';
 import { useUiStore } from '../store/uiStore';
@@ -49,6 +56,107 @@ function AttachmentBadgeIcon({ kind }: { kind: AgentAttachment['kind'] }) {
   if (kind === 'image') return <IconImage size={13} />;
   if (kind === 'table') return <IconTable size={13} />;
   return <IconFile size={13} />;
+}
+
+const SUBAGENT_ROLE_LABEL: Record<SubagentRole, string> = {
+  researcher: '研究员',
+  table_analyst: '表格分析',
+  cross_doc_analyst: '跨文档',
+  literature_scout: '文献侦察',
+  verifier: '事实核验官',
+};
+
+function SubagentBoard({ subagents }: { subagents: readonly AgentSubagentRun[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const [openWorkerId, setOpenWorkerId] = useState<string | null>(null);
+  if (subagents.length === 0) return null;
+
+  const runningCount = subagents.filter((s) => s.status === 'running' || s.status === 'queued').length;
+  const isRunning = runningCount > 0;
+  const hasVerifier = subagents.some((s) => s.role === 'verifier');
+
+  return (
+    <div className={`subagent-board${isRunning ? ' running' : ''}`}>
+      <button type="button" className="subagent-board-toggle" onClick={() => setExpanded((v) => !v)}>
+        {expanded || isRunning ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+        <span className={`tool-dot ${isRunning ? 'running' : 'done'}`} />
+        <span className="subagent-board-label">
+          {isRunning
+            ? `多 Agent 并行协同中（${runningCount}/${subagents.length} 运行中）`
+            : `已协同 ${subagents.length} 个专家子 Agent${hasVerifier ? ' · 含独立事实核验' : ''}`}
+        </span>
+      </button>
+      {(expanded || isRunning) && (
+        <div className="subagent-grid">
+          {subagents.map((sa) => {
+            const workerOpen = openWorkerId === sa.id;
+            return (
+              <div key={sa.id} className={`subagent-card role-${sa.role} s-${sa.status}`}>
+                <div className="subagent-card-head">
+                  <span className={`tool-dot ${sa.status === 'queued' ? 'running' : sa.status}`} />
+                  <span className={`subagent-role-badge role-${sa.role}`}>
+                    {SUBAGENT_ROLE_LABEL[sa.role] ?? sa.role}
+                  </span>
+                  <strong className="subagent-card-title" title={sa.goal}>
+                    {sa.title}
+                  </strong>
+                  {sa.durationMs !== undefined && (
+                    <span className="tool-trace-ms">{(sa.durationMs / 1000).toFixed(1)}s</span>
+                  )}
+                </div>
+
+                {sa.currentStep ? (
+                  <div className="subagent-step">{sa.currentStep}</div>
+                ) : sa.error ? (
+                  <div className="subagent-error">{sa.error}</div>
+                ) : (
+                  <div className="subagent-summary">
+                    {sa.verdict && (
+                      <span className={`subagent-verdict v-${sa.verdict}`}>
+                        {sa.verdict === 'verified' ? '✓ 核验通过' : sa.verdict === 'needs_revision' ? '⚠ 发现差异' : '待复核'}
+                      </span>
+                    )}
+                    {sa.summary && <span>{sa.summary}</span>}
+                  </div>
+                )}
+
+                <div className="subagent-card-foot">
+                  {sa.citedPages.slice(0, 5).map((p) => (
+                    <button key={p} type="button" className="md-cite subtle" onClick={() => gotoPage(p)}>
+                      p.{p + 1}
+                    </button>
+                  ))}
+                  {sa.toolTraces.length > 0 && (
+                    <button
+                      type="button"
+                      className="link-btn subagent-trace-btn"
+                      onClick={() => setOpenWorkerId(workerOpen ? null : sa.id)}
+                    >
+                      {workerOpen ? '收起步骤' : `${sa.toolTraces.length} 步工具`}
+                    </button>
+                  )}
+                </div>
+
+                {workerOpen && sa.toolTraces.length > 0 && (
+                  <ul className="subagent-mini-traces">
+                    {sa.toolTraces.map((t) => (
+                      <li key={t.id} className={`tool-trace s-${t.status}`}>
+                        <span className="tool-trace-head">
+                          <span className={`tool-dot ${t.status}`} />
+                          <span className="tool-trace-title">{t.summary ?? t.name}</span>
+                        </span>
+                        {t.resultPreview && <span className="tool-trace-preview">{t.resultPreview}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ToolTraceList({ traces }: { traces: AgentToolTrace[] }) {
@@ -166,6 +274,7 @@ function MessageCard({
 
   return (
     <div className="agent-msg assistant">
+      {message.subagents && message.subagents.length > 0 && <SubagentBoard subagents={message.subagents} />}
       <ToolTraceList traces={message.toolTraces} />
       <MarkdownView content={message.content} />
       {linkedArtifacts.length > 0 && (
@@ -301,11 +410,13 @@ export function AgentPane({
   const draft = useAgentStore((s) => s.composerDraft);
   const attached = useAgentStore((s) => s.attachedSelection);
   const webSearch = useAgentStore((s) => s.webSearchEnabled);
+  const multiAgentMode = useAgentStore((s) => s.multiAgentMode);
   const skills = useAgentStore((s) => s.skills);
   const activeSkillId = useAgentStore((s) => s.activeSkillId);
   const setDraft = useAgentStore((s) => s.setComposerDraft);
   const setAttached = useAgentStore((s) => s.setAttachedSelection);
   const setWebSearch = useAgentStore((s) => s.setWebSearchEnabled);
+  const setMultiAgentMode = useAgentStore((s) => s.setMultiAgentMode);
   const setActiveSkillId = useAgentStore((s) => s.setActiveSkillId);
   const loadSkills = useAgentStore((s) => s.loadSkills);
   const uploadAttachments = useAgentStore((s) => s.uploadAttachments);
@@ -498,12 +609,16 @@ export function AgentPane({
 
           {streaming && (
             <div className="agent-msg assistant streaming">
+              {streaming.subagents.length > 0 && <SubagentBoard subagents={streaming.subagents} />}
               <ToolTraceList traces={streaming.toolTraces} />
               {streaming.text ? (
                 <MarkdownView content={streaming.text} />
               ) : (
                 <div className="agent-thinking">
-                  <span className="tool-dot running" /> 正在思考并检索文档…
+                  <span className="tool-dot running" />
+                  {streaming.subagents.some((s) => s.status === 'running')
+                    ? '正在并行协同子 Agent 查证文档…'
+                    : '正在思考并检索文档…'}
                 </div>
               )}
             </div>
@@ -744,6 +859,20 @@ export function AgentPane({
               >
                 <IconGlobe size={13} />
                 <span>联网</span>
+              </button>
+              <button
+                type="button"
+                className={`composer-web-btn tactile${multiAgentMode === 'auto' ? ' on' : ''}`}
+                aria-pressed={multiAgentMode === 'auto'}
+                title={
+                  multiAgentMode === 'auto'
+                    ? '自适应多 Agent 协作已开启：简单问题走单 Agent 快路径，复杂跨表/多文档任务自动并行调度专家子 Agent 与独立事实核验官（点击切换单 Agent）'
+                    : '当前为纯单 Agent 模式（点击开启自适应多 Agent 并行协同与独立核验）'
+                }
+                onClick={() => setMultiAgentMode(multiAgentMode === 'auto' ? 'off' : 'auto')}
+              >
+                <IconReticle size={13} />
+                <span>协作</span>
               </button>
               <div className="composer-skill-wrap" ref={skillMenuRef}>
                 <button

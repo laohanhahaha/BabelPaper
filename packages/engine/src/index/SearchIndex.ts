@@ -40,6 +40,8 @@ export interface SearchOptions {
   maxResults?: number;
   /** When true, runs FTS5 OR-BM25 directly (useful for natural-language multi-keyword queries). */
   preferOr?: boolean;
+  /** Optional distinct evidence sub-requirements for coverage-aware Top-K reranking (e.g. ["Net income", "Total assets"]). */
+  facets?: readonly string[];
 }
 
 export interface VectorChunkInput {

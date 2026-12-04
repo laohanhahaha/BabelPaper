@@ -51,6 +51,21 @@ import {
   pruneStaleToolResults,
 } from './contextManager';
 import { ObservationStore } from './observationStore';
+import {
+  CALCULATE_EXPRESSION_TOOL,
+  MULTI_AGENT_TOOLS,
+  dispatchParallelSubagents,
+  evaluateMathExpression,
+  runAdversarialVerifier,
+  type DispatchSubagentTaskInput,
+  type SubagentRuntimeBridge,
+} from './multiAgent';
+import {
+  normalizeNumericUnit,
+  resolveTableCellBinding,
+  type ResolvedTableCellBinding,
+  type TableCellBindingInput,
+} from './tableGrounding';
 import { SkillRegistry } from './skillEngine';
 import type {
   AgentArtifact,
@@ -60,6 +75,7 @@ import type {
   AgentEvent,
   AgentMessage,
   AgentRunRequest,
+  AgentSubagentRun,
   AgentToolTrace,
   AgentUiAction,
   EvidenceMethod,
@@ -81,6 +97,8 @@ export interface DocumentAgentOptions {
   library?: ManagedLibrary;
   /** Optional PDF loader override (defaults to built-in pdfLoader). */
   pdfLoader?: DocumentLoader;
+  /** Optional faster/cheaper ModelDriver factory for parallel read-only specialist subagents. */
+  workerDriver?: () => Promise<ModelDriver | null>;
 }
 
 const MAX_AGENT_TURNS = 12;
@@ -116,6 +134,13 @@ const AGENT_TOOLS: Tool[] = [
       startPage: { type: 'integer', minimum: 1, description: 'Optional 1-based start page to scope search to a single chapter/peripheral.' },
       endPage: { type: 'integer', minimum: 1, description: 'Optional 1-based end page (inclusive) to scope search.' },
       maxResults: { type: 'integer', minimum: 1, maximum: 40, description: 'Max matching pages to return (default 15).' },
+      facets: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 4,
+        description:
+          'Optional 2–4 distinct evidence sub-requirements for coverage-aware Top-K selection (e.g. ["Net income", "Total assets 2021 2022"] or ["SPI2_CR1", "RCC_APB1ENR"]).',
+      },
     },
     ['query'],
   ),
@@ -533,6 +558,38 @@ const ONLINE_SEARCH_GUIDANCE = `
 - **优先使用学术文献工具查论文**：查相关论文、参考文献详情、DOI、arXiv 预印本、最新后续工作或被引图谱时，优先调用 \`search_literature\` / \`lookup_paper\`，绝不凭记忆编造论文标题、作者、年份、DOI 或 arXiv 编号。
 - **实时工程信息与代码仓库**：查开源代码仓库、最新固件/勘误公告或行业动态时，调用联网搜索并核验链接。`;
 
+const PARALLEL_SAFE_READ_TOOLS = new Set([
+  'get_document_overview',
+  'search_document',
+  'lookup_symbol',
+  'read_pages',
+  'inspect_page_image',
+  'verify_quote',
+  'list_project_sources',
+  'search_attachment',
+  'read_attachment',
+  'query_attachment_table',
+  'inspect_attachment',
+  'read_observation',
+  'calculate_expression',
+  'search_literature',
+  'lookup_paper',
+  'web_search',
+  'recall_memory',
+  'load_skill',
+]);
+
+const MULTI_AGENT_GUIDANCE = `
+
+多 Agent 协同研读与同轮并行策略（Adaptive Multi-Agent）：
+- **Tier 1 · 同轮并行快路径（默认最高性价比，保留热 Prefix Cache）**：单篇文档内只需查 1–3 张相邻报表/页面（如同一份 10-K 的利润表+资产负债表）时，**直接在当前轮次同时发起多个 \`search_document\` / \`read_pages\` / \`inspect_page_image\` 并行工具调用**（引擎会并发执行），配合 \`calculate_expression\` 得出精确数值；若你已直接精读原页、无口径歧义且完成确定性计算，**直接输出答案，不要多余调用 \`dispatch_subagents\` 或 \`verify_answer\`**。
+- **Tier 2 · 并行子 Agent 扇出（\`dispatch_subagents\`，上下文隔离）**：仅在任务真正需要隔离上下文时升级调用 \`dispatch_subagents\`（并在 \`startPage\`/\`endPage\` 中传入已知页码范围，避免子 Agent 重复搜目录）：
+  1. 跨多篇 PDF / 附件 / 外部学术文献的横向综述或差异比对（每篇文档分配独立 \`cross_doc_analyst\` 避免串台）；
+  2. 需同时深挖 3 个以上分散章节或大跨度长文档（如千页芯片手册多外设联动排障、深度导读或 PPT 梳理）；
+  3. 单次检索超过 10 页会污染主上下文的复杂背景调研。
+- **确定性表格溯源计算（\`calculate_expression\`）**：涉及比率、增速、均值、百分比变化或单位换算时，**一律调用 \`calculate_expression\`**；当数字来自 PDF 表格时，优先同时传入 \`bindings\`（\`{ page, row, column, value, targetUnit }\`），由程序核验原表单元格、自动统一单位并检测同页是否存在相近口径行（如合并净利 vs 归母净利、国内 vs 合并门店）。若工具返回 \`ambiguityWarnings\`，务必先确认题目要求的口径，或并在回答中清晰区分两种口径。
+- **Tier 3 · 选择性盲态反假设核验官（\`verify_answer\`）**：仅在存在**真实歧义或高风险**时调用：① \`calculate_expression\` 触发了同行族口径歧义告警；② 问题包含开放定性/多口径高风险词（如“最好 / 健康 / 资本密集 / 改善 / quick ratio / working capital / ROA / 财年标签错位”）；③ 需要核验并行子 Agent 返回的争议数据。核验官会先**盲态独立寻找可能改变结论的替代口径或漏读页**，再与草稿交叉比对；若返回 \`shouldReportDualConventions: true\`，请在最终回复中给出主结论的同时清晰列出并列口径。常规无歧义单一报表计算请直接作答以保持低延迟与低 Token 成本。`;
+
 const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻译 Agent（面向学术论文与 1000–5000 页超长芯片/工程技术手册）。你的使用者是严谨的工程师与研究者，任何编造的寄存器地址、位域偏移、引脚编号、电气极限或实验数据都会导致严重后果。
 
 强制执行四步抗幻觉检索闭环：
@@ -546,7 +603,7 @@ const AGENT_SYSTEM_PROMPT = `你是 BabelPaper 的开发者级文档阅读与翻
    - 遇到寄存器位域图（Bit 31..0）、密集多列财务报表/实验结果表、引脚封装、电路原理图、时钟树或时序波形时，若文本抽取存在列错位或疑义，主动调用 \`inspect_page_image\`（可用 \`region\` 局部高清放大）亲眼核对像素，不要只依赖 PDF 文本抽取顺序。
 4. **关键数值强核验 + 诚实声明缺口**：
    - 输出关键寄存器偏移、基地址、复位值、时序上下限或核心实验指标前，可用 \`verify_quote\` 在原页做字面核验。
-   - 若手册中确实未写明某参数，或该参数取决于具体封装/型号变体/温度等级/脚注条件，**必须明确指出「文档未说明」或列出全部条件分支**，绝不自行补全或猜测。
+   - 若手册或财报中确实未写明某参数，或所要求的整张报表/页面在当前 PDF 中缺失，**必须明确指出「文档缺失该报表/未说明该项数据」并列出具体缺失项**；**严禁**把“报表/页面缺失”当成“该科目金额为 0”来套用兜底规则，也绝不自行补全或猜测。
 
 引用、翻译与产物规范：
 - **精准页码引用**：主文档的每个核心事实、地址、位域、公式或表格数值后，务必用 \`[p.页码]\` 标注 1-based 页码（如 \`[p.12]\`、\`[p.842]\`），前端会自动渲染为可一键直跳原页的标签。
@@ -653,6 +710,19 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
       return `论文查证 “${String(args.identifier ?? '')}”`;
     case 'web_search':
       return `联网搜索 “${String(args.query ?? '')}”`;
+    case 'calculate_expression':
+      return `精确计算 ${String(args.expression ?? '').slice(0, 44)}`;
+    case 'dispatch_subagents': {
+      const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+      const titles = tasks
+        .slice(0, 3)
+        .map((t) => String((t as Record<string, unknown>)?.title ?? '').trim())
+        .filter(Boolean)
+        .join('、');
+      return titles ? `并行调度 ${tasks.length} 个子 Agent（${titles}）` : `并行调度 ${tasks.length} 个专家子 Agent`;
+    }
+    case 'verify_answer':
+      return '启动独立事实核验官复核数值与引用';
     case 'read_observation':
       return args.query
         ? `从句柄 ${String(args.refId ?? '')} 筛选 “${String(args.query)}”`
@@ -867,6 +937,7 @@ export class DocumentAgent {
   private readonly sessionObservations = new Map<string, ObservationStore>();
   private readonly library?: ManagedLibrary;
   private readonly pdfLoader: DocumentLoader;
+  private readonly workerDriverFactory?: () => Promise<ModelDriver | null>;
   readonly skills: SkillRegistry;
 
   constructor(
@@ -876,6 +947,7 @@ export class DocumentAgent {
   ) {
     this.library = options?.library;
     this.pdfLoader = options?.pdfLoader ?? defaultPdfLoader;
+    this.workerDriverFactory = options?.workerDriver;
     this.skills = new SkillRegistry({
       skillsDir: options?.library ? options.library.skillsDir() : undefined,
       store,
@@ -1138,9 +1210,12 @@ export class DocumentAgent {
 
       // Avoid registering a duplicate custom `web_search` function when the provider
       // natively injects its own server-side `web_search` tool (e.g. OpenAI Responses / Anthropic / DeepSeek).
-      const baseTools = request.disableVision
-        ? AGENT_TOOLS.filter((t) => t.name !== 'inspect_page_image')
-        : AGENT_TOOLS;
+      const multiAgentEnabled = request.multiAgentMode !== 'off';
+      const baseTools = [
+        ...(request.disableVision ? AGENT_TOOLS.filter((t) => t.name !== 'inspect_page_image') : AGENT_TOOLS),
+        CALCULATE_EXPRESSION_TOOL,
+        ...(multiAgentEnabled ? MULTI_AGENT_TOOLS : []),
+      ];
       const activeTools: Tool[] = webSearchEnabled
         ? useInlineNativeSearch
           ? [...baseTools, ...LITERATURE_TOOLS]
@@ -1151,7 +1226,13 @@ export class DocumentAgent {
       // Skill Index + L0 Document Skeleton. Rolling summaries, recalled memories,
       // and active Tier 1 skill playbooks stay inside `messages` so server-side
       // Prefix Caching stays warm across turns on the same document.
-      const baseSystem = webSearchEnabled ? `${AGENT_SYSTEM_PROMPT}${ONLINE_SEARCH_GUIDANCE}` : AGENT_SYSTEM_PROMPT;
+      const baseSystem = [
+        AGENT_SYSTEM_PROMPT,
+        webSearchEnabled ? ONLINE_SEARCH_GUIDANCE : '',
+        multiAgentEnabled ? MULTI_AGENT_GUIDANCE : '',
+      ]
+        .filter(Boolean)
+        .join('');
       const tier0Skills = this.skills.buildTier0PromptCatalog();
       const pinnedSkeleton = buildPinnedDocumentSkeleton(session.info, session.getOutlineEntries());
       const pinnedSystem = [baseSystem, tier0Skills, pinnedSkeleton].filter(Boolean).join('\n\n');
@@ -1216,8 +1297,64 @@ export class DocumentAgent {
       let executedTurns = 0;
       let completedWithFinalAnswer = false;
       let latestContextStats: AgentContextStats | undefined;
+      const subagents: AgentSubagentRun[] = [];
+      let subagentRuns = 0;
+      let verifierRuns = 0;
+      let cachedTocSummary = '';
       const effort = request.reasoningEffort ?? 'medium';
       const maxTurns = Math.max(1, Math.min(24, request.maxTurns ?? MAX_AGENT_TURNS));
+      const resolvedWorkerDriver = multiAgentEnabled && this.workerDriverFactory
+        ? await this.workerDriverFactory().catch(() => null)
+        : null;
+
+      const subagentContext = multiAgentEnabled
+        ? {
+            bridge: {
+              runId,
+              pageCount: session.info.pageCount,
+              pinnedDocumentSkeleton: pinnedSkeleton,
+              sharedTocContext: () => cachedTocSummary,
+              parentTools: activeTools,
+              driver,
+              ...(resolvedWorkerDriver ? { workerDriver: resolvedWorkerDriver } : {}),
+              contextWindowTokens: budgets.contextWindowTokens,
+              reasoningEffort: effort,
+              signal: controller.signal,
+              emit,
+              summarizeToolCall,
+              executeReadOnlyTool: (toolName: string, toolArgs: Record<string, unknown>) =>
+                this.executeTool(
+                  session,
+                  agentSession.id,
+                  runId,
+                  toolName,
+                  toolArgs,
+                  emit,
+                  artifactIds,
+                  recordEvidence,
+                  recordSourceEvidence,
+                  observationStore,
+                  driver,
+                  controller.signal,
+                  undefined, // Strictly disable recursive orchestration inside workers
+                ),
+              onSubagentRecorded: (run: AgentSubagentRun) => {
+                subagents.push(run);
+              },
+            } satisfies SubagentRuntimeBridge,
+            addTokens: (tok: { input: number; output: number; cacheRead: number }) => {
+              totalInputTokens += tok.input;
+              totalOutputTokens += tok.output;
+              totalCacheReadTokens += tok.cacheRead;
+            },
+            recordDispatch: (count: number) => {
+              subagentRuns += count;
+            },
+            recordVerifier: () => {
+              verifierRuns += 1;
+            },
+          }
+        : undefined;
 
       for (let turn = 0; turn < maxTurns; turn++) {
         executedTurns = turn + 1;
@@ -1300,7 +1437,7 @@ export class DocumentAgent {
           emit({ type: 'text_delta', runId, delta: '\n\n' });
         }
 
-        for (const call of toolCalls) {
+        const runSingleToolCall = async (call: ToolCall): Promise<ToolResultMessage> => {
           if (controller.signal.aborted) throw new Error('已取消本次 Agent 运行');
           const args = (call.arguments ?? {}) as Record<string, unknown>;
           const trace: AgentToolTrace = {
@@ -1329,7 +1466,24 @@ export class DocumentAgent {
               observationStore,
               driver,
               controller.signal,
+              subagentContext,
             );
+            // Cache concise TOC from Lead's `get_document_overview` so spawned subagents skip redundant discovery.
+            if (call.name === 'get_document_overview' && exec.content[0]?.type === 'text') {
+              try {
+                const parsed = JSON.parse(exec.content[0].text) as {
+                  toc?: Array<{ level?: number; title?: string; page?: number }>;
+                };
+                if (Array.isArray(parsed.toc) && parsed.toc.length > 0) {
+                  cachedTocSummary = parsed.toc
+                    .slice(0, 60)
+                    .map((e) => `p.${e.page ?? '?'}: ${String(e.title ?? '').trim()}`)
+                    .join('\n');
+                }
+              } catch {
+                // Ignore non-JSON overview text
+              }
+            }
             let finalContent = exec.content;
             let finalPreview = exec.preview;
             // Lossless offloading for oversized text tool outputs (excluding `read_observation` itself).
@@ -1373,7 +1527,20 @@ export class DocumentAgent {
             };
           }
           emit({ type: 'tool_end', runId, trace: { ...trace } });
-          messages.push(toolMessage);
+          return toolMessage;
+        };
+
+        // Execute multi-call turns concurrently when every tool in the batch is read-only & parallel-safe;
+        // preserve original toolCalls order when appending ToolResultMessages.
+        const canRunBatchInParallel =
+          toolCalls.length > 1 && toolCalls.every((c) => PARALLEL_SAFE_READ_TOOLS.has(c.name));
+        if (canRunBatchInParallel) {
+          const results = await Promise.all(toolCalls.map((call) => runSingleToolCall(call)));
+          for (const tm of results) messages.push(tm);
+        } else {
+          for (const call of toolCalls) {
+            messages.push(await runSingleToolCall(call));
+          }
         }
       }
 
@@ -1421,6 +1588,8 @@ export class DocumentAgent {
           turns: executedTurns,
           offloadedObservations: totalOffloadedObservations,
           prunedToolOutputs: totalPrunedToolOutputs,
+          ...(subagentRuns > 0 ? { subagentRuns } : {}),
+          ...(verifierRuns > 0 ? { verifierRuns } : {}),
         };
       }
       const content = finalText.trim() || '已完成操作。';
@@ -1433,6 +1602,7 @@ export class DocumentAgent {
         evidencePages: evidenceMapToRecords(evidenceMap),
         evidenceSources: sourceEvidenceMapToRecords(sourceEvidenceMap),
         contextStats: latestContextStats,
+        ...(subagents.length > 0 ? { subagents } : {}),
         toolTraces,
         artifactIds,
       });
@@ -1551,6 +1721,12 @@ export class DocumentAgent {
     observationStore: ObservationStore,
     driver?: ModelDriver,
     signal?: AbortSignal,
+    subagentContext?: {
+      bridge: SubagentRuntimeBridge;
+      addTokens: (tok: { input: number; output: number; cacheRead: number }) => void;
+      recordDispatch: (count: number) => void;
+      recordVerifier: () => void;
+    },
   ): Promise<{ preview: string; content: ToolResultMessage['content'] }> {
     const pageCount = session.info.pageCount;
 
@@ -1610,7 +1786,16 @@ export class DocumentAgent {
           args.startPage !== undefined ? Math.max(0, Math.min(pageCount - 1, Math.trunc(Number(args.startPage)) - 1)) : undefined;
         const endPage =
           args.endPage !== undefined ? Math.max(0, Math.min(pageCount - 1, Math.trunc(Number(args.endPage)) - 1)) : undefined;
-        const res = await session.searchDocument(query, { mode, startPage, endPage, maxResults });
+        const facets = Array.isArray(args.facets)
+          ? args.facets.map((f) => String(f ?? '').trim()).filter(Boolean).slice(0, 4)
+          : undefined;
+        const res = await session.searchDocument(query, {
+          mode,
+          startPage,
+          endPage,
+          maxResults,
+          ...(facets && facets.length > 0 ? { facets } : {}),
+        });
         const formatted = {
           query: res.query,
           mode: res.mode,
@@ -1621,6 +1806,9 @@ export class DocumentAgent {
             page: m.pageIndex + 1,
             heading: m.heading || undefined,
             matchCount: m.matchCount,
+            ...('coveredFacets' in m && Array.isArray((m as { coveredFacets?: string[] }).coveredFacets)
+              ? { coveredFacets: (m as { coveredFacets?: string[] }).coveredFacets }
+              : {}),
             snippet: m.snippet,
           })),
         };
@@ -2982,6 +3170,154 @@ export class DocumentAgent {
               }),
             },
           ],
+        };
+      }
+
+      case 'calculate_expression': {
+        const expr = String(args.expression ?? '').trim();
+        const rawVars =
+          args.variables && typeof args.variables === 'object' && !Array.isArray(args.variables)
+            ? { ...(args.variables as Record<string, number>) }
+            : {};
+
+        const groundedBindings: ResolvedTableCellBinding[] = [];
+        const ambiguityWarnings: string[] = [];
+        if (args.bindings && typeof args.bindings === 'object' && !Array.isArray(args.bindings)) {
+          const pageTextCache = new Map<number, string | null>();
+          for (const [varName, rawBinding] of Object.entries(args.bindings as Record<string, unknown>)) {
+            if (!rawBinding || typeof rawBinding !== 'object' || Array.isArray(rawBinding)) continue;
+            const rec = rawBinding as Record<string, unknown>;
+            const page = Math.trunc(Number(rec.page));
+            const row = String(rec.row ?? '').trim();
+            if (!Number.isInteger(page) || page < 1 || page > pageCount || !row) continue;
+
+            let pageText = pageTextCache.get(page);
+            if (pageText === undefined) {
+              try {
+                const blocks = await session.ensurePageAnalyzed(page - 1);
+                pageText = blocks.map((b) => b.sourceText).join('\n');
+                recordEvidence(page - 1, 'verify');
+              } catch {
+                pageText = null;
+              }
+              pageTextCache.set(page, pageText);
+            }
+
+            const bindingInput: TableCellBindingInput = {
+              page,
+              row,
+              ...(typeof rec.column === 'string' && rec.column.trim() ? { column: rec.column.trim() } : {}),
+              ...(typeof rec.value === 'number' && Number.isFinite(rec.value) ? { value: rec.value } : {}),
+              ...(normalizeNumericUnit(rec.unit) ? { unit: normalizeNumericUnit(rec.unit) } : {}),
+              ...(normalizeNumericUnit(rec.targetUnit) ? { targetUnit: normalizeNumericUnit(rec.targetUnit) } : {}),
+            };
+            const resolved = resolveTableCellBinding(varName, bindingInput, pageText);
+            groundedBindings.push(resolved);
+            rawVars[varName] = resolved.numericValue;
+            for (const w of resolved.warnings) ambiguityWarnings.push(w);
+          }
+        }
+
+        const evaluated = evaluateMathExpression(expr, Object.keys(rawVars).length > 0 ? rawVars : undefined);
+        const payload = {
+          ...evaluated,
+          ...(groundedBindings.length > 0 ? { groundedBindings } : {}),
+          ...(ambiguityWarnings.length > 0
+            ? {
+                ambiguityWarnings,
+                recommendedAction:
+                  'Detected sibling rows or unit/value discrepancies on the cited page(s). Confirm which line item/attribution scope matches the question, or call `verify_answer` / report both conventions clearly.',
+              }
+            : {}),
+        };
+        const warnTag = ambiguityWarnings.length > 0 ? ` ⚠ ${ambiguityWarnings.length} 条口径提示` : '';
+        return {
+          preview: `${evaluated.expression} = ${evaluated.formatted} (${evaluated.percentage})${warnTag}`,
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        };
+      }
+
+      case 'dispatch_subagents': {
+        if (!subagentContext) {
+          throw new Error('多 Agent 并行调度在当前上下文中未启用（或不允许子 Agent 递归嵌套调度）');
+        }
+        const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+        if (rawTasks.length === 0) throw new Error('dispatch_subagents 至少需要 1 个子任务');
+        const validRoles = new Set(['researcher', 'table_analyst', 'cross_doc_analyst', 'literature_scout']);
+        const tasks: DispatchSubagentTaskInput[] = rawTasks.slice(0, 4).map((raw, idx) => {
+          const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+          const role = validRoles.has(String(obj.role))
+            ? (String(obj.role) as DispatchSubagentTaskInput['role'])
+            : 'researcher';
+          const title = String(obj.title ?? `子任务 ${idx + 1}`).trim() || `子任务 ${idx + 1}`;
+          const goal = String(obj.goal ?? '').trim();
+          if (!goal) throw new Error(`子任务 "${title}" 缺少 goal 描述`);
+          return {
+            role,
+            title,
+            goal,
+            ...(typeof obj.startPage === 'number' && Number.isInteger(obj.startPage) ? { startPage: obj.startPage } : {}),
+            ...(typeof obj.endPage === 'number' && Number.isInteger(obj.endPage) ? { endPage: obj.endPage } : {}),
+            ...(typeof obj.sourceId === 'string' && obj.sourceId.trim() ? { sourceId: obj.sourceId.trim() } : {}),
+          };
+        });
+        const maxTurnsPerWorker = typeof args.maxTurnsPerWorker === 'number' ? args.maxTurnsPerWorker : 5;
+        const dispatched = await dispatchParallelSubagents(subagentContext.bridge, tasks, maxTurnsPerWorker);
+        subagentContext.addTokens(dispatched.totalTokens);
+        subagentContext.recordDispatch(dispatched.results.length);
+        const okCount = dispatched.results.filter((r) => r.status === 'done').length;
+        return {
+          preview: `${okCount}/${dispatched.results.length} 个子 Agent 完成并行研读（${(dispatched.wallClockMs / 1000).toFixed(1)}s）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  parallelWallClockMs: dispatched.wallClockMs,
+                  workerCount: dispatched.results.length,
+                  results: dispatched.results,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      case 'verify_answer': {
+        if (!subagentContext) {
+          throw new Error('独立核验官在当前上下文中未启用（或不允许递归调用）');
+        }
+        const question = String(args.question ?? '').trim();
+        const draftAnswer = String(args.draftAnswer ?? '').trim();
+        if (!question || !draftAnswer) throw new Error('verify_answer 需要 question 与 draftAnswer');
+        const claimedPages = Array.isArray(args.claimedPages)
+          ? args.claimedPages.map(Number).filter((p) => Number.isInteger(p) && p >= 1 && p <= pageCount)
+          : undefined;
+        const criteria = typeof args.criteria === 'string' ? args.criteria.trim() : undefined;
+        const mode =
+          args.mode === 'surgical' || args.mode === 'counter_hypothesis' || args.mode === 'auto'
+            ? args.mode
+            : 'auto';
+        const verified = await runAdversarialVerifier(subagentContext.bridge, {
+          question,
+          draftAnswer,
+          claimedPages,
+          criteria,
+          mode,
+        });
+        subagentContext.addTokens(verified.tokens);
+        subagentContext.recordVerifier();
+        const verdictLabel =
+          verified.audit.verdict === 'verified'
+            ? `核验通过 (${Math.round(verified.audit.confidence * 100)}%)`
+            : verified.audit.verdict === 'needs_revision'
+              ? `发现 ${verified.audit.discrepancies.length} 处需修正差异`
+              : '部分主张无法核验';
+        return {
+          preview: `${verdictLabel}（${(verified.durationMs / 1000).toFixed(1)}s）`,
+          content: [{ type: 'text', text: JSON.stringify(verified.audit, null, 2) }],
         };
       }
 

@@ -87,8 +87,8 @@ function assetDirs(): Record<'cMapUrl' | 'standardFontDataUrl' | 'wasmUrl' | 'ic
 
 /** Above this page count, open lazily using page 1's dimensions so 1000+ page chip manuals open in milliseconds. */
 const EAGER_VIEWPORT_LIMIT = 40;
-const MAX_OUTLINE_ITEMS = 1500;
-const OUTLINE_BUDGET_MS = 1500;
+const MAX_OUTLINE_ITEMS = 6000;
+const OUTLINE_BUDGET_MS = 4000;
 
 interface PdfOutlineNode {
   title?: string;

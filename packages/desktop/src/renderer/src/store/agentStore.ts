@@ -13,8 +13,10 @@ import type {
   AgentEvent,
   AgentMessage,
   AgentSession,
+  AgentSubagentRun,
   AgentToolTrace,
   AgentUiAction,
+  MultiAgentMode,
   SkillDefinition,
   WorkspaceDocument,
 } from '@babelpaper/engine';
@@ -48,6 +50,7 @@ export interface StreamingRun {
   sessionId: string;
   text: string;
   toolTraces: AgentToolTrace[];
+  subagents: AgentSubagentRun[];
   contextStats?: AgentContextStats;
 }
 
@@ -68,6 +71,7 @@ export interface AgentWorkspaceState {
   attachedSelection: AttachedSelection | null;
   reasoningEffort: ModelReasoningEffort;
   webSearchEnabled: boolean;
+  multiAgentMode: MultiAgentMode;
   skills: SkillDefinition[];
   activeSkillId: string | null;
   memoryRefreshToken: number;
@@ -95,6 +99,7 @@ export interface AgentWorkspaceState {
   setAttachedSelection(sel: AttachedSelection | null): void;
   setReasoningEffort(effort: ModelReasoningEffort): void;
   setWebSearchEnabled(enabled: boolean): void;
+  setMultiAgentMode(mode: MultiAgentMode): void;
   loadSkills(): Promise<void>;
   setActiveSkillId(skillId: string | null): void;
   askAboutSelection(sel: AttachedSelection, defaultPrompt?: string): void;
@@ -122,6 +127,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
   attachedSelection: null,
   reasoningEffort: 'medium',
   webSearchEnabled: true,
+  multiAgentMode: 'auto',
   skills: [],
   activeSkillId: null,
   memoryRefreshToken: 0,
@@ -367,6 +373,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
     const selection = get().attachedSelection ?? undefined;
     const reasoningEffort = get().reasoningEffort;
     const webSearch = get().webSearchEnabled;
+    const multiAgentMode = get().multiAgentMode;
     const skillId = get().activeSkillId ?? undefined;
 
     set({ composerDraft: '', attachedSelection: null, stagedAttachmentIds: [], activeSkillId: null, runError: null });
@@ -386,6 +393,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
           attachmentIds,
           reasoningEffort,
           webSearch,
+          multiAgentMode,
           ...(skillId ? { skillId } : {}),
         }),
         signal: abort.signal,
@@ -443,7 +451,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
             set((s) => ({
               activeSessionId: event.sessionId,
               messages: [...s.messages, event.userMessage],
-              streaming: { runId: event.runId, sessionId: event.sessionId, text: '', toolTraces: [] },
+              streaming: { runId: event.runId, sessionId: event.sessionId, text: '', toolTraces: [], subagents: [] },
               runError: null,
             }));
             break;
@@ -472,6 +480,16 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
                   }
                 : s,
             );
+            break;
+          case 'subagent_update':
+            set((s) => {
+              if (!s.streaming || s.streaming.runId !== event.runId) return s;
+              const exists = s.streaming.subagents.some((sa) => sa.id === event.subagent.id);
+              const subagents = exists
+                ? s.streaming.subagents.map((sa) => (sa.id === event.subagent.id ? event.subagent : sa))
+                : [...s.streaming.subagents, event.subagent];
+              return { streaming: { ...s.streaming, subagents } };
+            });
             break;
           case 'artifact_saved':
             set((s) => ({
@@ -612,6 +630,10 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
 
   setWebSearchEnabled(enabled) {
     set({ webSearchEnabled: enabled });
+  },
+
+  setMultiAgentMode(mode) {
+    set({ multiAgentMode: mode });
   },
 
   askAboutSelection(sel, defaultPrompt = '') {

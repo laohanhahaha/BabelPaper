@@ -17,6 +17,7 @@ import type {
   AgentContextStats,
   AgentMessage,
   AgentSession,
+  AgentSubagentRun,
   AgentToolTrace,
   AttachmentKind,
   AttachmentSummary,
@@ -163,6 +164,9 @@ export class AgentStore {
     }
     if (!cols.some((c) => c.name === 'context_stats')) {
       db.exec('ALTER TABLE agent_messages ADD COLUMN context_stats TEXT');
+    }
+    if (!cols.some((c) => c.name === 'subagents')) {
+      db.exec('ALTER TABLE agent_messages ADD COLUMN subagents TEXT');
     }
     return new AgentStore(db, options);
   }
@@ -399,7 +403,7 @@ export class AgentStore {
 
   listMessages(sessionId: string): AgentMessage[] {
     const rows = this.db
-      .prepare('SELECT id, session_id, role, content, citations, evidence_pages, evidence_sources, attachment_ids, context_stats, tool_traces, artifact_ids, created_at FROM agent_messages WHERE session_id = ? ORDER BY created_at ASC')
+      .prepare('SELECT id, session_id, role, content, citations, evidence_pages, evidence_sources, attachment_ids, context_stats, subagents, tool_traces, artifact_ids, created_at FROM agent_messages WHERE session_id = ? ORDER BY created_at ASC')
       .all(sessionId) as Row[];
     return rows.map((r) => ({
       id: String(r.id),
@@ -411,6 +415,7 @@ export class AgentStore {
       evidenceSources: JSON.parse(String(r.evidence_sources ?? '[]')) as SourceEvidenceRecord[],
       attachmentIds: JSON.parse(String(r.attachment_ids ?? '[]')) as string[],
       ...(r.context_stats ? { contextStats: JSON.parse(String(r.context_stats)) as AgentContextStats } : {}),
+      ...(r.subagents ? { subagents: JSON.parse(String(r.subagents)) as AgentSubagentRun[] } : {}),
       toolTraces: JSON.parse(String(r.tool_traces ?? '[]')) as AgentToolTrace[],
       artifactIds: JSON.parse(String(r.artifact_ids ?? '[]')) as string[],
       createdAt: String(r.created_at),
@@ -426,6 +431,7 @@ export class AgentStore {
     evidenceSources?: SourceEvidenceRecord[];
     attachmentIds?: string[];
     contextStats?: AgentContextStats;
+    subagents?: AgentSubagentRun[];
     toolTraces?: AgentToolTrace[];
     artifactIds?: string[];
   }): AgentMessage {
@@ -441,13 +447,14 @@ export class AgentStore {
       evidenceSources: input.evidenceSources ?? [],
       attachmentIds: input.attachmentIds ?? [],
       ...(input.contextStats ? { contextStats: input.contextStats } : {}),
+      ...(input.subagents?.length ? { subagents: input.subagents } : {}),
       toolTraces: input.toolTraces ?? [],
       artifactIds: input.artifactIds ?? [],
       createdAt,
     };
     this.db
       .prepare(
-        'INSERT INTO agent_messages (id, session_id, role, content, citations, evidence_pages, evidence_sources, attachment_ids, context_stats, tool_traces, artifact_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO agent_messages (id, session_id, role, content, citations, evidence_pages, evidence_sources, attachment_ids, context_stats, subagents, tool_traces, artifact_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         msg.id,
@@ -459,6 +466,7 @@ export class AgentStore {
         JSON.stringify(msg.evidenceSources ?? []),
         JSON.stringify(msg.attachmentIds ?? []),
         msg.contextStats ? JSON.stringify(msg.contextStats) : null,
+        msg.subagents?.length ? JSON.stringify(msg.subagents) : null,
         JSON.stringify(msg.toolTraces),
         JSON.stringify(msg.artifactIds),
         msg.createdAt,

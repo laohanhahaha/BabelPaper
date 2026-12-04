@@ -159,6 +159,50 @@ export interface AgentToolTrace {
   durationMs?: number;
 }
 
+export type SubagentRole =
+  | 'researcher'
+  | 'table_analyst'
+  | 'cross_doc_analyst'
+  | 'literature_scout'
+  | 'verifier';
+
+export type MultiAgentMode = 'auto' | 'off';
+
+export interface SubagentVerifiedFact {
+  claim: string;
+  /** 1-based page number where this fact was observed. */
+  page?: number;
+  quote?: string;
+  sourceLabel?: string;
+}
+
+export interface AgentSubagentRun {
+  id: string;
+  role: SubagentRole;
+  title: string;
+  goal: string;
+  status: 'queued' | 'running' | 'done' | 'error';
+  scope?: {
+    startPage?: number;
+    endPage?: number;
+    sourceId?: string;
+  };
+  currentStep?: string;
+  summary?: string;
+  /** Structured audit verdict emitted by the adversarial `verifier` role. */
+  verdict?: 'verified' | 'needs_revision' | 'unverifiable';
+  /** 0-based page numbers verified or cited by this worker. */
+  citedPages: number[];
+  verifiedFacts?: SubagentVerifiedFact[];
+  toolTraces: AgentToolTrace[];
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  durationMs?: number;
+  error?: string;
+}
+
 export type EvidenceMethod = 'read' | 'image' | 'verify';
 
 export interface PageEvidenceRecord {
@@ -229,6 +273,10 @@ export interface AgentContextStats {
   totalOutputTokens?: number;
   /** Number of LLM turns executed in this run. */
   turns?: number;
+  /** Number of specialist subagents dispatched during this run. */
+  subagentRuns?: number;
+  /** Number of independent adversarial verifier checks run during this run. */
+  verifierRuns?: number;
 }
 
 export type AgentUiAction =
@@ -270,6 +318,8 @@ export interface AgentMessage {
   attachmentIds?: string[];
   /** Context engineering telemetry captured for this assistant turn. */
   contextStats?: AgentContextStats;
+  /** Specialist subagents & independent verifier runs spawned during this assistant turn. */
+  subagents?: AgentSubagentRun[];
   toolTraces: AgentToolTrace[];
   artifactIds: string[];
   createdAt: string;
@@ -333,6 +383,8 @@ export interface AgentRunRequest {
   maxTurns?: number;
   /** Disable `inspect_page_image` when running with a text-only LLM endpoint (e.g. `deepseek-chat`). */
   disableVision?: boolean;
+  /** Adaptive multi-agent collaboration (`'auto'` enables `dispatch_subagents` & `verify_answer`; `'off'` keeps strict single-agent). */
+  multiAgentMode?: MultiAgentMode;
 }
 
 export type AgentEvent =
@@ -340,6 +392,7 @@ export type AgentEvent =
   | { type: 'text_delta'; runId: string; delta: string }
   | { type: 'tool_start'; runId: string; trace: AgentToolTrace }
   | { type: 'tool_end'; runId: string; trace: AgentToolTrace }
+  | { type: 'subagent_update'; runId: string; subagent: AgentSubagentRun }
   | { type: 'artifact_saved'; runId: string; artifact: AgentArtifact }
   | { type: 'navigate'; runId: string; pageIndex: number }
   | { type: 'context_stats'; runId: string; stats: AgentContextStats }

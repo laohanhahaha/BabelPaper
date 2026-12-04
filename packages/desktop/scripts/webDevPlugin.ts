@@ -607,6 +607,9 @@ export function webDevPlugin(repoRoot: string): Plugin {
                 attachmentIds: body.attachmentIds,
                 reasoningEffort: body.reasoningEffort,
                 webSearch: Boolean(body.webSearch),
+                ...(body.multiAgentMode === 'off' || body.multiAgentMode === 'auto'
+                  ? { multiAgentMode: body.multiAgentMode }
+                  : {}),
                 ...(body.skillId ? { skillId: body.skillId } : {}),
               },
               (event) => {

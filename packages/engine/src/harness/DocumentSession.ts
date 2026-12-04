@@ -1272,6 +1272,7 @@ export class DocumentSession {
       outline: this.getOutlineEntries(),
       pageCount: totalPages,
       embeddingProvider: provider,
+      ...(options.facets && options.facets.length > 0 ? { facets: options.facets } : {}),
     });
     return {
       query: clean,
