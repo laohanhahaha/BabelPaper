@@ -2,14 +2,14 @@
 // workspace `@babelpaper/engine` & `@babelpaper/core` via esbuild and runs it in Node.
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(resolve(root, 'packages/desktop/package.json'));
 const { build } = createRequire(require.resolve('vite'))('esbuild');
-const entry = resolve(root, 'packages/engine/out/rag-eval-runner.mjs');
+const entry = resolve(root, `packages/engine/out/rag-eval-runner-${process.pid}.mjs`);
 mkdirSync(dirname(entry), { recursive: true });
 
 await build({
@@ -44,5 +44,10 @@ child.on('error', (e) => {
   process.exitCode = 1;
 });
 child.on('exit', (code) => {
+  try {
+    rmSync(entry, { force: true });
+  } catch {
+    // ignore cleanup errors
+  }
   process.exitCode = code ?? 1;
 });

@@ -47,7 +47,7 @@ async function downloadFile(url, dest) {
     try {
       execFileSync('curl', ['-fsSL', '--retry', '2', '-A', 'BabelPaper-RAG-Eval/1.0', '-o', dest, url], {
         stdio: 'pipe',
-        timeout: 60_000,
+        timeout: 240_000,
       });
       return readFileSync(dest);
     } catch {
@@ -77,24 +77,29 @@ async function fetchFinanceBench(maxDocs) {
   console.log(`[fetch-public] Found ${rows.length} questions; downloading first ${uniqueDocs.length} real corporate PDFs...`);
 
   let okCount = 0;
-  for (const docName of uniqueDocs) {
-    const fileName = docName.toLowerCase().endsWith('.pdf') ? docName : `${docName}.pdf`;
-    const dest = join(pdfsDir, fileName);
-    if (existsSync(dest)) {
-      console.log(`  [cached] ${fileName}`);
-      okCount++;
-      continue;
+  let cursor = 0;
+  const concurrency = 6;
+  const worker = async () => {
+    while (cursor < uniqueDocs.length) {
+      const docName = uniqueDocs[cursor++];
+      const fileName = docName.toLowerCase().endsWith('.pdf') ? docName : `${docName}.pdf`;
+      const dest = join(pdfsDir, fileName);
+      if (existsSync(dest)) {
+        okCount++;
+        continue;
+      }
+      const pdfUrl = `https://raw.githubusercontent.com/patronus-ai/financebench/main/pdfs/${encodeURIComponent(fileName)}`;
+      try {
+        const buf = await downloadFile(pdfUrl, dest);
+        console.log(`  [ok] ${fileName} (${(buf.byteLength / 1024 / 1024).toFixed(2)} MB)`);
+        okCount++;
+      } catch (err) {
+        console.warn(`  [skip] ${fileName}: ${err.message}`);
+      }
     }
-    const pdfUrl = `https://raw.githubusercontent.com/patronus-ai/financebench/main/pdfs/${encodeURIComponent(fileName)}`;
-    try {
-      const buf = await downloadFile(pdfUrl, dest);
-      console.log(`  [ok] ${fileName} (${(buf.byteLength / 1024 / 1024).toFixed(2)} MB)`);
-      okCount++;
-    } catch (err) {
-      console.warn(`  [skip] ${fileName}: ${err.message}`);
-    }
-  }
-  console.log(`\nDone! Downloaded ${okCount} FinanceBench PDFs. Run:\n  pnpm eval:rag -- --suite financebench`);
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, uniqueDocs.length) }, () => worker()));
+  console.log(`\nDone! ${okCount}/${uniqueDocs.length} FinanceBench PDFs ready. Run:\n  pnpm eval:rag -- --suite financebench`);
 }
 
 async function fetchMMLongBenchMeta() {
@@ -111,6 +116,63 @@ async function fetchMMLongBenchMeta() {
   );
 }
 
+async function fetchRealManuals() {
+  const dir = join(dataRoot, 'real-manuals', 'pdfs');
+  mkdirSync(dir, { recursive: true });
+  const manuals = [
+    {
+      fileName: 'rp2350-datasheet.pdf',
+      label: 'Raspberry Pi RP2350 Datasheet (~1,368p)',
+      urls: [
+        'https://raw.githubusercontent.com/sparkfun/SparkFun_Thing_Plus_RP2350/main/docs/assets/component_documentation/rp2350-datasheet.pdf',
+        'https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf',
+      ],
+    },
+    {
+      fileName: 'riscv-spec.pdf',
+      label: 'RISC-V Official ISA Manual (~1,000p)',
+      urls: [
+        'https://github.com/riscv/riscv-isa-manual/releases/download/riscv-isa-release-4c5188d-2026-12-04/riscv-spec.pdf',
+      ],
+    },
+    {
+      fileName: 'stm32h7-rm0433.pdf',
+      label: 'STM32H7 Reference Manual RM0433 (~3,300p)',
+      urls: [
+        'https://www.st.com/resource/en/reference_manual/rm0433-stm32h742-stm32h743753-and-stm32h750-value-line-advanced-armbased-32bit-mcus-stmicroelectronics.pdf',
+      ],
+    },
+  ];
+
+  console.log(`[fetch-public] Downloading ${manuals.length} real ultra-long English hardware manuals -> ${dir}`);
+  let okCount = 0;
+  await Promise.all(
+    manuals.map(async (m) => {
+      const dest = join(dir, m.fileName);
+      if (existsSync(dest)) {
+        const sizeMb = (readFileSync(dest).byteLength / 1024 / 1024).toFixed(2);
+        console.log(`  [cached] ${m.fileName} (${sizeMb} MB) — ${m.label}`);
+        okCount++;
+        return;
+      }
+      let lastErr;
+      for (const url of m.urls) {
+        try {
+          console.log(`  [downloading] ${m.fileName} from ${url} ...`);
+          const buf = await downloadFile(url, dest);
+          console.log(`  [ok] ${m.fileName} (${(buf.byteLength / 1024 / 1024).toFixed(2)} MB) — ${m.label}`);
+          okCount++;
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      console.warn(`  [skip] ${m.fileName}: ${lastErr?.message ?? 'download failed'}`);
+    }),
+  );
+  console.log(`\nDone! ${okCount}/${manuals.length} real ultra-long manuals ready. Run:\n  pnpm eval:rag -- --suite real-manuals`);
+}
+
 const args = parseArgs(process.argv.slice(2));
 const dataset = (args.dataset ?? 'financebench').toLowerCase();
 const maxDocs = Math.max(1, Math.min(84, Number(args.docs ?? 6)));
@@ -119,7 +181,9 @@ if (dataset === 'financebench') {
   await fetchFinanceBench(maxDocs);
 } else if (dataset === 'mmlongbench') {
   await fetchMMLongBenchMeta();
+} else if (dataset === 'real-manuals') {
+  await fetchRealManuals();
 } else {
-  console.error('Supported --dataset values: financebench | mmlongbench');
+  console.error('Supported --dataset values: financebench | mmlongbench | real-manuals');
   process.exitCode = 1;
 }

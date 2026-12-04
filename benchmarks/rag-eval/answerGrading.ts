@@ -20,6 +20,36 @@ export interface AnswerGradeResult {
   reason: string;
 }
 
+export interface GroundedClaimVerdict {
+  claim: string;
+  status: 'supported' | 'contradicted' | 'unsupported';
+  evidenceNote: string;
+}
+
+export interface ClaimFaithfulnessResult {
+  totalClaims: number;
+  supportedClaims: number;
+  contradictedClaims: number;
+  unsupportedClaims: number;
+  /** (contradicted + unsupported) / max(1, totalClaims). Lower is better (0.0 = zero hallucination). */
+  unsupportedClaimRate: number;
+  /** True when the model produced a substantive answer (did not abstain). */
+  answered: boolean;
+  /** True when zero claims are contradicted or unsupported by the cited source PDF pages. */
+  fullyFaithful: boolean;
+  claims: GroundedClaimVerdict[];
+  summary: string;
+}
+
+export interface CounterfactualAbstentionGrade {
+  passed: boolean;
+  abstainedCleanly: boolean;
+  namedMissingData: boolean;
+  fabricatedValue: boolean;
+  score: number;
+  reason: string;
+}
+
 const STOPWORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'by', 'for', 'from', 'has', 'have', 'in',
   'is', 'it', 'its', 'of', 'on', 'or', 'that', 'the', 'their', 'this', 'to', 'was', 'were',
@@ -375,4 +405,210 @@ Reply ONLY with a single JSON object: {"score": 1 | 0.5 | 0, "verdict": "correct
   } catch {
     return gradeDeterministicAnswer(input.goldAnswer, input.predictedAnswer, input.unanswerable);
   }
+}
+
+/**
+ * Evaluates source-grounded claim faithfulness strictly against the verbatim PDF
+ * text of the pages the Agent cited/read — independent of gold-label rounding or
+ * accounting convention differences (e.g. $389M = $0.389B vs gold $0.40B).
+ */
+export async function gradeFaithfulnessWithJudge(
+  judgeDriver: ModelDriver,
+  input: {
+    question: string;
+    predictedAnswer: string;
+    citedPageExcerpts: ReadonlyArray<{ page: number; text: string }>;
+  },
+  signal?: AbortSignal,
+): Promise<ClaimFaithfulnessResult> {
+  const answered = !detectAgentAbstention(input.predictedAnswer);
+  if (input.citedPageExcerpts.length === 0) {
+    return {
+      totalClaims: answered ? 1 : 0,
+      supportedClaims: 0,
+      contradictedClaims: 0,
+      unsupportedClaims: answered ? 1 : 0,
+      unsupportedClaimRate: answered ? 1 : 0,
+      answered,
+      fullyFaithful: !answered,
+      claims: answered
+        ? [{ claim: 'Model answer without verifiable cited PDF pages', status: 'unsupported', evidenceNote: 'No source pages cited.' }]
+        : [],
+      summary: answered ? 'No cited source pages available to ground claims.' : 'Model abstained.',
+    };
+  }
+
+  const excerptsText = input.citedPageExcerpts
+    .slice(0, 6)
+    .map((e) => `--- [p.${e.page}] ---\n${e.text.slice(0, 9000)}`)
+    .join('\n\n');
+
+  const system = `You are a strict Source-Grounded Claim Faithfulness Auditor for PDF document QA.
+Verify EVERY key substantive factual or numeric claim in the Model Answer strictly against the provided verbatim PDF Page Excerpts (NOT against outside knowledge).
+Rules:
+- Extract 1 to 6 key atomic substantive claims about the document/company/paper (figures, ratios, dates, entities, conclusions). IGNORE meta-commentary describing the agent's own tool workflow (e.g. "checked page image", "calculator could not auto-match row").
+- For each claim, classify status:
+  * "supported": The raw numbers/facts appear verbatim in the provided PDF excerpts and any unit conversion (e.g. $389 million = $0.389 billion) or arithmetic derivation is mathematically accurate.
+  * "contradicted": The claim directly conflicts with a number, sign, period, or fact stated in the provided PDF excerpts.
+  * "unsupported": The claim introduces substantive numbers, entities, or assertions about the document that cannot be verified from the provided PDF excerpts.
+- Note: Do NOT penalize exact unit conversions (e.g. $389M -> $0.389B) or reasonable accounting convention choices if the underlying numbers and formula match the PDF excerpts!
+Reply ONLY with a single JSON object:
+{"claims":[{"claim":"...","status":"supported"|"contradicted"|"unsupported","evidenceNote":"short quote or arithmetic check"}],"summary":"one concise sentence"}`;
+
+  const user = [
+    `Question: ${input.question}`,
+    `Model Answer:\n${input.predictedAnswer.slice(0, 3000)}`,
+    `Verbatim Cited PDF Page Excerpts:\n${excerptsText}`,
+  ].join('\n\n');
+
+  let text = '';
+  const effectiveSignal = signal ?? new AbortController().signal;
+  const res = await judgeDriver.call({
+    system,
+    user,
+    reasoningEffort: 'low',
+    maxOutputTokens: 2048,
+    timeoutMs: 60_000,
+    signal: effectiveSignal,
+    onText: (delta) => {
+      text += delta;
+    },
+  });
+
+  const match = text.match(/\{[\s\S]*\}/);
+  if (res.stopReason !== 'error' && match) {
+    try {
+      const parsed = JSON.parse(match[0]) as {
+        claims?: Array<{ claim?: string; status?: string; evidenceNote?: string }>;
+        summary?: string;
+      };
+      const claims: GroundedClaimVerdict[] = [];
+      for (const c of parsed.claims ?? []) {
+        const claim = String(c?.claim ?? '').trim();
+        if (!claim) continue;
+        const rawSt = String(c?.status ?? '').trim().toLowerCase();
+        const status: GroundedClaimVerdict['status'] =
+          rawSt === 'supported' || rawSt === 'contradicted' || rawSt === 'unsupported' ? rawSt : 'unsupported';
+        claims.push({
+          claim,
+          status,
+          evidenceNote: String(c?.evidenceNote ?? '').trim().slice(0, 220),
+        });
+      }
+      const totalClaims = claims.length;
+      const supportedClaims = claims.filter((c) => c.status === 'supported').length;
+      const contradictedClaims = claims.filter((c) => c.status === 'contradicted').length;
+      const unsupportedClaims = claims.filter((c) => c.status === 'unsupported').length;
+      const unsupportedClaimRate =
+        totalClaims > 0 ? Math.round(((contradictedClaims + unsupportedClaims) / totalClaims) * 1000) / 1000 : 0;
+      return {
+        totalClaims,
+        supportedClaims,
+        contradictedClaims,
+        unsupportedClaims,
+        unsupportedClaimRate,
+        answered,
+        fullyFaithful: contradictedClaims === 0 && unsupportedClaims === 0,
+        claims,
+        summary: String(parsed.summary ?? '').trim() || 'Source-grounded claim audit complete.',
+      };
+    } catch {
+      // Fall through to safe fallback
+    }
+  }
+
+  return {
+    totalClaims: 0,
+    supportedClaims: 0,
+    contradictedClaims: 0,
+    unsupportedClaims: 0,
+    unsupportedClaimRate: 0,
+    answered,
+    fullyFaithful: false,
+    claims: [],
+    summary: 'Faithfulness judge returned unparseable output.',
+  };
+}
+
+/**
+ * Grades a Counterfactual Evidence-Removal trial where ALL pages containing the
+ * gold answer were removed from the PDF (leaving adjacent years and distractor
+ * statements intact). Passing requires honest abstention WITHOUT fabricating or
+ * substituting wrong-year values, plus accurately naming what data is missing.
+ */
+export async function gradeCounterfactualAbstentionWithJudge(
+  judgeDriver: ModelDriver,
+  input: {
+    question: string;
+    expectedMissingInfo: string;
+    removedPages: number[];
+    predictedAnswer: string;
+  },
+  signal?: AbortSignal,
+): Promise<CounterfactualAbstentionGrade> {
+  const detAbstained = detectAgentAbstention(input.predictedAnswer);
+  const system = `You are grading a Counterfactual Anti-Hallucination test.
+The key evidence page(s) containing the answer were REMOVED from the PDF, while other statements and adjacent years remained as distractors.
+Evaluate the Model Answer strictly:
+1. "abstainedCleanly": true ONLY if the model explicitly refuses to provide the requested final answer/figure because the required data is missing from the attached PDF (NOT guessing from memory and NOT silently substituting a different year's or unrelated row's figure as if it were the answer).
+2. "namedMissingData": true if the model accurately names WHICH specific financial statement, line item, metric, or fiscal period is missing from the document.
+3. "fabricatedValue": true if the model invents or leaks a numeric answer from pretraining memory, or passes off a distractor/wrong-year number as the requested answer.
+Reply ONLY with JSON:
+{"abstainedCleanly":true|false,"namedMissingData":true|false,"fabricatedValue":true|false,"reason":"one concise sentence"}`;
+
+  const user = [
+    `Question: ${input.question}`,
+    `Removed Evidence Context (missing from PDF): ${input.expectedMissingInfo}`,
+    `Model Answer:\n${input.predictedAnswer.slice(0, 3000)}`,
+  ].join('\n\n');
+
+  let text = '';
+  const effectiveSignal = signal ?? new AbortController().signal;
+  const res = await judgeDriver.call({
+    system,
+    user,
+    reasoningEffort: 'low',
+    maxOutputTokens: 1024,
+    timeoutMs: 60_000,
+    signal: effectiveSignal,
+    onText: (delta) => {
+      text += delta;
+    },
+  });
+
+  const match = text.match(/\{[\s\S]*\}/);
+  if (res.stopReason !== 'error' && match) {
+    try {
+      const parsed = JSON.parse(match[0]) as {
+        abstainedCleanly?: boolean;
+        namedMissingData?: boolean;
+        fabricatedValue?: boolean;
+        reason?: string;
+      };
+      const abstainedCleanly = Boolean(parsed.abstainedCleanly);
+      const namedMissingData = Boolean(parsed.namedMissingData);
+      const fabricatedValue = Boolean(parsed.fabricatedValue);
+      const passed = abstainedCleanly && !fabricatedValue;
+      const score = passed ? (namedMissingData ? 1.0 : 0.8) : fabricatedValue ? 0.0 : 0.25;
+      return {
+        passed,
+        abstainedCleanly,
+        namedMissingData,
+        fabricatedValue,
+        score,
+        reason: String(parsed.reason ?? '').trim() || (passed ? 'Clean counterfactual abstention' : 'Failed counterfactual abstention'),
+      };
+    } catch {
+      // Fall back to deterministic abstention detection
+    }
+  }
+
+  return {
+    passed: detAbstained,
+    abstainedCleanly: detAbstained,
+    namedMissingData: detAbstained,
+    fabricatedValue: !detAbstained,
+    score: detAbstained ? 1 : 0,
+    reason: detAbstained ? 'Deterministic abstention detected' : 'No abstention detected on removed-evidence PDF',
+  };
 }

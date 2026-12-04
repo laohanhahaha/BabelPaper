@@ -51,7 +51,7 @@ export interface EvalQuestion {
 
 export interface EvalDataset {
   name: string;
-  source: 'synthetic-3tier' | 'local-papers' | 'financebench' | 'mmlongbench-doc' | 'custom';
+  source: 'synthetic-3tier' | 'local-papers' | 'real-manuals' | 'financebench' | 'mmlongbench-doc' | 'custom';
   description: string;
   documents: EvalDocumentSpec[];
   questions: EvalQuestion[];
@@ -115,6 +115,8 @@ export interface QuestionEvalResult {
   recallAt1: number;
   recallAt5: number;
   recallAt10: number;
+  /** Fraction of answerable questions where ALL required gold evidence pages appear within Top-5. */
+  allEvidenceAt5?: number;
   mrr: number;
   ndcgAt10: number;
   latencyMs: number;
@@ -131,6 +133,8 @@ export interface MetricSummary {
   recallAt1: number;
   recallAt5: number;
   recallAt10: number;
+  /** Fraction of answerable questions where ALL required gold evidence pages appear within Top-5. */
+  allEvidenceAt5?: number;
   mrr: number;
   ndcgAt10: number;
   /** Fraction of unanswerable queries correctly abstained (when unanswerableCount > 0). */

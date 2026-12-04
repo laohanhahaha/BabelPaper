@@ -43,6 +43,7 @@ import {
   type EmbeddingProvider,
   type ModelDriver,
   type ModelProfile,
+  type MultiAgentMode,
   type ProviderKind,
 } from '../../packages/engine/src';
 import {
@@ -50,11 +51,14 @@ import {
   extractOrderedCitations,
   gradeAnswerWithJudge,
   gradeDeterministicAnswer,
+  gradeFaithfulnessWithJudge,
   type AnswerGradeResult,
+  type ClaimFaithfulnessResult,
 } from './answerGrading';
 import { aggregateMetrics, dedupePages, hitAtK, ndcgAtK, recallAtK, reciprocalRank } from './metrics';
 import type {
   EvalDataset,
+  EvalDocumentSpec,
   EvalQuestion,
   FullEvalReport,
   LengthTier,
@@ -73,6 +77,7 @@ export interface AgenticQuestionResult extends QuestionEvalResult {
   /** Fraction of gold pages verified via `read_pages` / `inspect_page_image` / `verify_quote`. */
   evidenceRecall: number;
   answerGrade: AnswerGradeResult;
+  faithfulness?: ClaimFaithfulnessResult;
   turns: number;
   toolCallsTotal: number;
   toolCounts: Record<string, number>;
@@ -81,6 +86,8 @@ export interface AgenticQuestionResult extends QuestionEvalResult {
   multiStepRewrite: boolean;
   usedVision: boolean;
   usedVerify: boolean;
+  subagentRuns?: number;
+  verifierRuns?: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -91,11 +98,21 @@ export interface AgenticTelemetrySummary {
   answerAccuracy: number;
   answerMeanScore: number;
   evidenceRecall: number;
+  /** Average unsupported+contradicted claim ratio against cited PDF excerpts (lower is better). */
+  unsupportedClaimRate?: number | null;
+  /** Fraction of evaluated answers with zero unsupported or contradicted claims. */
+  fullyFaithfulRate?: number | null;
+  /** Fraction of answerable questions where the model gave a substantive answer (did not abstain). */
+  answerCoverageRate?: number;
   avgTurns: number;
   avgToolCalls: number;
   multiStepRewriteRate: number;
   visionInspectRate: number;
   verifyQuoteRate: number;
+  subagentDispatchRate: number;
+  verifierAuditRate: number;
+  totalSubagentRuns: number;
+  totalVerifierRuns: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheReadTokens: number;
@@ -138,6 +155,8 @@ export interface AgenticEvalOptions {
   vecCacheDir?: string;
   /** Optional LLM-as-Judge driver (when set, grades answers semantically in addition to deterministic checks). */
   judgeDriver?: ModelDriver | null;
+  /** When true (and judgeDriver is set), also runs Source-Grounded Claim Faithfulness against cited PDF pages. */
+  faithfulness?: boolean;
   /** Max tool-loop turns per question (default 10). */
   maxTurns?: number;
   /** Reasoning effort passed to `DocumentAgent.run` (default `'low'`). */
@@ -146,6 +165,10 @@ export interface AgenticEvalOptions {
   concurrency?: number;
   /** Disable `inspect_page_image` for text-only models (auto-detected for `deepseek-chat` / `deepseek-reasoner`). */
   disableVision?: boolean;
+  /** Adaptive multi-agent mode (`'auto'` enables `dispatch_subagents` & `verify_answer`; `'off'` keeps strict single-agent). */
+  multiAgentMode?: MultiAgentMode;
+  /** Optional faster/cheaper ModelDriver factory for parallel read-only specialist subagents. */
+  workerDriverFactory?: () => Promise<ModelDriver | null>;
   /** Optional JSONL checkpoint path for crash-safe incremental saving and `--resume`. */
   checkpointPath?: string;
   /** Resume from existing `checkpointPath` entries when true. */
@@ -171,15 +194,23 @@ function safeCacheFile(vecCacheDir: string, docId: string): string {
   return join(vecCacheDir, `${safeId}.search.sqlite`);
 }
 
-function buildAgenticPrompt(q: EvalQuestion): string {
+function buildAgenticPrompt(q: EvalQuestion, multiAgentMode: MultiAgentMode): string {
   const hints: string[] = [
     q.question,
     '',
     'Requirements for this verification task:',
-    '1. Ground every fact and number in the attached PDF using your tools (`get_document_overview`, `search_document`, `lookup_symbol`, `read_pages`, `inspect_page_image`, `verify_quote`). Do NOT rely on prior memory.',
+    '1. Ground every fact and number in the attached PDF using your tools (`get_document_overview`, `search_document`, `lookup_symbol`, `read_pages`, `inspect_page_image`, `verify_quote`, `calculate_expression`). Do NOT rely on prior memory.',
     '2. If the first search misses or uses abbreviations/derived metrics, decompose into canonical section/statement titles and exact line items and run follow-up searches.',
-    '3. Cite EVERY evidence page you relied on using `[p.N]` (1-based PDF page number, e.g. `[p.58]`).',
-    '4. If the document genuinely does not contain the requested value or entity, state clearly that it is not found in the document instead of guessing.',
+    ...(multiAgentMode === 'auto'
+      ? [
+          '3. Issue parallel read-only tool calls in the same turn (using `facets` on `search_document` for multi-statement queries). ALWAYS use `calculate_expression` for ratios/averages/growth rates, passing `bindings` (`page`, `row`, `column`, `value`, `targetUnit`) for table-derived figures so the engine verifies cells, normalizes units, and detects competing sibling rows. Call `verify_answer` whenever `calculate_expression` emits an ambiguity warning OR the question involves multi-convention/evaluative judgment (e.g. quick ratio, working capital, ROA attribution, capital intensity, "best/healthy", or fiscal-year label offsets) — and if two valid conventions yield different conclusions, state your primary conclusion and clearly list the alternative convention.',
+          '4. Cite EVERY evidence page you relied on using `[p.N]` (1-based PDF page number, e.g. `[p.58]`).',
+          '5. If the document genuinely does not contain the requested value or entity, state clearly that it is not found in the document instead of guessing.',
+        ]
+      : [
+          '3. Cite EVERY evidence page you relied on using `[p.N]` (1-based PDF page number, e.g. `[p.58]`).',
+          '4. If the document genuinely does not contain the requested value or entity, state clearly that it is not found in the document instead of guessing.',
+        ]),
   ];
   return hints.join('\n');
 }
@@ -196,10 +227,19 @@ function summarizeTelemetry(results: readonly AgenticQuestionResult[]): AgenticT
   let rewriteCount = 0;
   let visionCount = 0;
   let verifyCount = 0;
+  let subagentDispatchQs = 0;
+  let verifierAuditQs = 0;
+  let totalSubagentRuns = 0;
+  let totalVerifierRuns = 0;
   let totalIn = 0;
   let totalOut = 0;
   let totalCache = 0;
   let errorCount = 0;
+  let answeredCount = 0;
+  let answerableTotal = 0;
+  let faithCount = 0;
+  let unsupportedRateSum = 0;
+  let fullyFaithfulCount = 0;
 
   for (const r of results) {
     if (r.answerGrade.passed) passedAnswers++;
@@ -207,12 +247,27 @@ function summarizeTelemetry(results: readonly AgenticQuestionResult[]): AgenticT
     if (!r.unanswerable) {
       evRecallSum += r.evidenceRecall;
       evRecallCount++;
+      answerableTotal++;
+      if (!r.abstained) answeredCount++;
+    }
+    if (r.faithfulness && r.faithfulness.totalClaims > 0) {
+      faithCount++;
+      unsupportedRateSum += r.faithfulness.unsupportedClaimRate;
+      if (r.faithfulness.fullyFaithful) fullyFaithfulCount++;
     }
     turnsSum += r.turns;
     toolSum += r.toolCallsTotal;
     if (r.multiStepRewrite) rewriteCount++;
     if (r.usedVision) visionCount++;
     if (r.usedVerify) verifyCount++;
+    if ((r.subagentRuns ?? 0) > 0) {
+      subagentDispatchQs++;
+      totalSubagentRuns += r.subagentRuns ?? 0;
+    }
+    if ((r.verifierRuns ?? 0) > 0) {
+      verifierAuditQs++;
+      totalVerifierRuns += r.verifierRuns ?? 0;
+    }
     totalIn += r.inputTokens;
     totalOut += r.outputTokens;
     totalCache += r.cacheReadTokens;
@@ -227,11 +282,18 @@ function summarizeTelemetry(results: readonly AgenticQuestionResult[]): AgenticT
     answerAccuracy: round3(passedAnswers / n),
     answerMeanScore: round3(scoreSum / n),
     evidenceRecall: evRecallCount > 0 ? round3(evRecallSum / evRecallCount) : 0,
+    unsupportedClaimRate: faithCount > 0 ? round3(unsupportedRateSum / faithCount) : null,
+    fullyFaithfulRate: faithCount > 0 ? round3(fullyFaithfulCount / faithCount) : null,
+    answerCoverageRate: answerableTotal > 0 ? round3(answeredCount / answerableTotal) : 1,
     avgTurns: Math.round((turnsSum / n) * 100) / 100,
     avgToolCalls: Math.round((toolSum / n) * 100) / 100,
     multiStepRewriteRate: round3(rewriteCount / n),
     visionInspectRate: round3(visionCount / n),
     verifyQuoteRate: round3(verifyCount / n),
+    subagentDispatchRate: round3(subagentDispatchQs / n),
+    verifierAuditRate: round3(verifierAuditQs / n),
+    totalSubagentRuns,
+    totalVerifierRuns,
     totalInputTokens: totalIn,
     totalOutputTokens: totalOut,
     totalCacheReadTokens: totalCache,
@@ -269,7 +331,7 @@ export async function runAgenticEvaluation(
 ): Promise<AgenticEvalReport> {
   const maxTurns = options.maxTurns ?? 10;
   const reasoningEffort = options.reasoningEffort ?? 'low';
-  const concurrency = Math.max(1, Math.min(6, options.concurrency ?? 2));
+  const concurrency = Math.max(1, Math.min(10, options.concurrency ?? 2));
   const checkpointMap =
     options.resume && options.checkpointPath ? loadCheckpoint(options.checkpointPath) : new Map<string, AgenticQuestionResult>();
 
@@ -290,12 +352,31 @@ export async function runAgenticEvaluation(
   const allResults: AgenticQuestionResult[] = [];
   let completedCount = 0;
 
-  // Run one document at a time (keeps RAM bounded while parallelizing questions inside each doc)
+  // Global concurrency semaphore so total active Agent runs never exceed `concurrency`
+  // even while opening up to `docPoolSize` documents concurrently (huge speedup on 84-PDF FinanceBench).
+  let activeSlots = 0;
+  const slotWaiters: Array<() => void> = [];
+  const acquireSlot = async (): Promise<void> => {
+    if (activeSlots < concurrency) {
+      activeSlots++;
+      return;
+    }
+    await new Promise<void>((resolve) => slotWaiters.push(resolve));
+  };
+  const releaseSlot = (): void => {
+    const next = slotWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      activeSlots--;
+    }
+  };
+
+  // Pre-load checkpointed results first so progress counts start accurately.
+  const docsToRun: Array<{ docSpec: EvalDocumentSpec; pendingQuestions: EvalQuestion[] }> = [];
   for (const docSpec of activeDocs) {
     const docQuestions = questionsByDoc.get(docSpec.docId) ?? [];
     if (docQuestions.length === 0) continue;
-
-    // If every question for this doc is already in checkpoint, skip opening the PDF entirely!
     const pendingQuestions = docQuestions.filter((q) => !checkpointMap.has(q.id));
     for (const q of docQuestions) {
       const cached = checkpointMap.get(q.id);
@@ -305,8 +386,12 @@ export async function runAgenticEvaluation(
         options.onQuestionDone?.(completedCount, totalQuestions, cached);
       }
     }
-    if (pendingQuestions.length === 0) continue;
+    if (pendingQuestions.length > 0) {
+      docsToRun.push({ docSpec, pendingQuestions });
+    }
+  }
 
+  const runDocBatch = async (docSpec: EvalDocumentSpec, pendingQuestions: EvalQuestion[]): Promise<void> => {
     if (!existsSync(docSpec.pdfPath)) {
       throw new Error(`PDF file not found for docId=${docSpec.docId}: ${docSpec.pdfPath}`);
     }
@@ -334,7 +419,10 @@ export async function runAgenticEvaluation(
       embeddingProvider: options.embeddingProvider ?? null,
     });
     const store = AgentStore.open(join(workDir, 'agent.sqlite'));
-    const agent = new DocumentAgent(harness, store, { pdfLoader });
+    const agent = new DocumentAgent(harness, store, {
+      pdfLoader,
+      ...(options.workerDriverFactory ? { workerDriver: options.workerDriverFactory } : {}),
+    });
 
     try {
       const pdfBytes = new Uint8Array(readFileSync(docSpec.pdfPath));
@@ -366,18 +454,27 @@ export async function runAgenticEvaluation(
         }
       }
 
-      // Bounded concurrency pool across questions for this document
+      // Bounded concurrency pool across questions for this document (gated by global semaphore)
       let cursor = 0;
       const worker = async () => {
         while (cursor < pendingQuestions.length) {
           const idx = cursor++;
           const q = pendingQuestions[idx]!;
-          const result = await evaluateSingleAgenticQuestion(agent, store, engineDocId, pageCount, q, {
-            maxTurns,
-            reasoningEffort,
-            disableVision: Boolean(options.disableVision),
-            judgeDriver: options.judgeDriver ?? null,
-          });
+          await acquireSlot();
+          let result: AgenticQuestionResult;
+          try {
+            result = await evaluateSingleAgenticQuestion(agent, store, engineDocId, pageCount, q, {
+              maxTurns,
+              reasoningEffort,
+              disableVision: Boolean(options.disableVision),
+              multiAgentMode: options.multiAgentMode ?? 'auto',
+              judgeDriver: options.judgeDriver ?? null,
+              faithfulness: Boolean(options.faithfulness),
+              searchDbPath,
+            });
+          } finally {
+            releaseSlot();
+          }
           allResults.push(result);
           // Only checkpoint error-free completions so `--resume` automatically retries transient/auth/billing errors.
           if (options.checkpointPath && !result.error) {
@@ -395,7 +492,18 @@ export async function runAgenticEvaluation(
       store.close();
       rmSync(workDir, { recursive: true, force: true });
     }
-  }
+  };
+
+  let docCursor = 0;
+  const docPoolSize = Math.min(concurrency, Math.max(1, docsToRun.length));
+  await Promise.all(
+    Array.from({ length: docPoolSize }, async () => {
+      while (docCursor < docsToRun.length) {
+        const item = docsToRun[docCursor++]!;
+        await runDocBatch(item.docSpec, item.pendingQuestions);
+      }
+    }),
+  );
 
   // Restore original dataset question order for deterministic reports
   const orderIndex = new Map(dataset.questions.map((q, i) => [q.id, i]));
@@ -471,7 +579,10 @@ async function evaluateSingleAgenticQuestion(
     maxTurns: number;
     reasoningEffort: ModelReasoningEffort;
     disableVision: boolean;
+    multiAgentMode: MultiAgentMode;
     judgeDriver: ModelDriver | null;
+    faithfulness?: boolean;
+    searchDbPath?: string;
   },
 ): Promise<AgenticQuestionResult> {
   const t0 = performance.now();
@@ -483,10 +594,11 @@ async function evaluateSingleAgenticQuestion(
       {
         sessionId: agSession.id,
         docId: engineDocId,
-        prompt: buildAgenticPrompt(q),
+        prompt: buildAgenticPrompt(q, opts.multiAgentMode),
         reasoningEffort: opts.reasoningEffort,
         maxTurns: opts.maxTurns,
         disableVision: opts.disableVision,
+        multiAgentMode: opts.multiAgentMode,
       },
       () => {},
     );
@@ -506,7 +618,11 @@ async function evaluateSingleAgenticQuestion(
 
     const toolCounts: Record<string, number> = {};
     const searchQueries: string[] = [];
-    for (const tr of reply.toolTraces) {
+    const allTraces = [
+      ...reply.toolTraces,
+      ...(reply.subagents ?? []).flatMap((sa) => sa.toolTraces),
+    ];
+    for (const tr of allTraces) {
       toolCounts[tr.name] = (toolCounts[tr.name] ?? 0) + 1;
       if (tr.name === 'search_document' && typeof tr.args.query === 'string') {
         searchQueries.push(tr.args.query);
@@ -514,20 +630,47 @@ async function evaluateSingleAgenticQuestion(
         searchQueries.push(`sym:${tr.args.symbol}`);
       }
     }
+    const subagentRuns = reply.contextStats?.subagentRuns ?? (reply.subagents?.filter((s) => s.role !== 'verifier').length ?? 0);
+    const verifierRuns = reply.contextStats?.verifierRuns ?? (reply.subagents?.filter((s) => s.role === 'verifier').length ?? 0);
 
-    const answerGrade = opts.judgeDriver
-      ? await gradeAnswerWithJudge(opts.judgeDriver, {
-          question: q.question,
-          goldAnswer: q.goldAnswer ?? '',
-          predictedAnswer: reply.content,
-          unanswerable,
-        })
-      : gradeDeterministicAnswer(q.goldAnswer, reply.content, unanswerable);
+    const citedExcerpts: Array<{ page: number; text: string }> = [];
+    if (opts.faithfulness && opts.judgeDriver && opts.searchDbPath) {
+      const idx = SearchIndex.open(opts.searchDbPath);
+      try {
+        const pagesToInspect = dedupePages([...citedPages, ...evidencePages]).slice(0, 5);
+        for (const p of pagesToInspect) {
+          const text = idx.getPageContent(p - 1);
+          if (text) citedExcerpts.push({ page: p, text });
+        }
+      } finally {
+        idx.close();
+      }
+    }
+
+    const [answerGrade, faithfulness] = await Promise.all([
+      opts.judgeDriver
+        ? gradeAnswerWithJudge(opts.judgeDriver, {
+            question: q.question,
+            goldAnswer: q.goldAnswer ?? '',
+            predictedAnswer: reply.content,
+            unanswerable,
+          })
+        : Promise.resolve(gradeDeterministicAnswer(q.goldAnswer, reply.content, unanswerable)),
+      opts.faithfulness && opts.judgeDriver
+        ? gradeFaithfulnessWithJudge(opts.judgeDriver, {
+            question: q.question,
+            predictedAnswer: reply.content,
+            citedPageExcerpts: citedExcerpts,
+          })
+        : Promise.resolve(undefined),
+    ]);
 
     const traceSummary = [
       `turns=${reply.contextStats?.turns ?? 1}`,
       `tools=${reply.toolTraces.length}`,
       searchQueries.length > 0 ? `queries=[${searchQueries.slice(0, 4).join(' -> ')}]` : null,
+      subagentRuns > 0 ? `subagents=${subagentRuns}` : null,
+      verifierRuns > 0 ? `verifier=${verifierRuns}` : null,
       (toolCounts.inspect_page_image ?? 0) > 0 ? `vision=${toolCounts.inspect_page_image}` : null,
       `qa=${answerGrade.passed ? 'PASS' : 'FAIL'}(${answerGrade.score})`,
     ]
@@ -548,6 +691,7 @@ async function evaluateSingleAgenticQuestion(
       evidenceRecall,
       predictedAnswer: reply.content,
       answerGrade,
+      ...(faithfulness ? { faithfulness } : {}),
       unanswerable,
       abstained,
       hitAt1: hitAtK(predictedPages, q.goldPages, 1),
@@ -560,12 +704,14 @@ async function evaluateSingleAgenticQuestion(
       ndcgAt10: ndcgAtK(predictedPages, q.goldPages, 10),
       latencyMs,
       turns: reply.contextStats?.turns ?? 1,
-      toolCallsTotal: reply.toolTraces.length,
+      toolCallsTotal: allTraces.length,
       toolCounts,
       searchQueries,
       multiStepRewrite: new Set(searchQueries.map((s) => s.toLowerCase().trim())).size >= 2,
       usedVision: (toolCounts.inspect_page_image ?? 0) > 0,
-      usedVerify: (toolCounts.verify_quote ?? 0) > 0,
+      usedVerify: (toolCounts.verify_quote ?? 0) > 0 || verifierRuns > 0,
+      subagentRuns,
+      verifierRuns,
       inputTokens: reply.contextStats?.totalInputTokens ?? 0,
       outputTokens: reply.contextStats?.totalOutputTokens ?? 0,
       cacheReadTokens: reply.contextStats?.cacheReadTokens ?? 0,
@@ -872,12 +1018,22 @@ export function formatAgenticMarkdownReport(report: AgenticEvalReport): string {
     '| Metric | Value |',
     '|---|---:|',
     `| End-to-End Answer Accuracy (Pass Rate) | **${pct(t.answerAccuracy)}** (mean score ${(t.answerMeanScore * 100).toFixed(1)}%) |`,
+    ...(t.unsupportedClaimRate !== undefined && t.unsupportedClaimRate !== null
+      ? [
+          `| Source-Grounded Unsupported Claim Rate | **${pct(t.unsupportedClaimRate)}** (Fully Faithful: **${pct(t.fullyFaithfulRate ?? null)}**) |`,
+        ]
+      : []),
+    ...(t.answerCoverageRate !== undefined
+      ? [`| Answerable Coverage Rate (Non-Abstention) | **${pct(t.answerCoverageRate)}** |`]
+      : []),
     `| Verified Evidence Page Recall (\`read_pages\`/\`inspect_page_image\`/\`verify_quote\`) | **${pct(t.evidenceRecall)}** |`,
     `| Avg LLM Turns / Question | ${t.avgTurns.toFixed(2)} |`,
     `| Avg Tool Calls / Question | ${t.avgToolCalls.toFixed(2)} |`,
     `| Multi-Step Query Rewrite Rate (\`>=2\` distinct search queries) | ${pct(t.multiStepRewriteRate)} |`,
     `| Visual Page Inspection Rate (\`inspect_page_image\`) | ${pct(t.visionInspectRate)} |`,
     `| Deterministic Quote Verification Rate (\`verify_quote\`) | ${pct(t.verifyQuoteRate)} |`,
+    `| Multi-Agent Parallel Dispatch Rate / Total Workers | ${pct(t.subagentDispatchRate)} (${t.totalSubagentRuns} workers) |`,
+    `| Independent Verifier Audit Rate / Total Audits | ${pct(t.verifierAuditRate)} (${t.totalVerifierRuns} audits) |`,
     `| Avg Tokens / Question (Input / Output) | ${t.avgInputTokensPerQ.toLocaleString()} / ${t.avgOutputTokensPerQ.toLocaleString()} |`,
     `| Total Tokens (Input / Output / Cache Read) | ${t.totalInputTokens.toLocaleString()} / ${t.totalOutputTokens.toLocaleString()} / ${t.totalCacheReadTokens.toLocaleString()} |`,
     `| Tool Call Breakdown | ${Object.entries(t.toolCallBreakdown).map(([k, v]) => `\`${k}\`: ${v}`).join(' · ') || '—'} |`,

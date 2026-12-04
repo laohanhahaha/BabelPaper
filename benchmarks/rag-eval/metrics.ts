@@ -93,6 +93,7 @@ export function aggregateMetrics(results: readonly QuestionEvalResult[]): Metric
     recallAt1: avg(answerable.map((r) => r.recallAt1)),
     recallAt5: avg(answerable.map((r) => r.recallAt5)),
     recallAt10: avg(answerable.map((r) => r.recallAt10)),
+    allEvidenceAt5: avg(answerable.map((r) => (r.recallAt5 >= 0.9999 ? 1 : 0))),
     mrr: avg(answerable.map((r) => r.mrr)),
     ndcgAt10: avg(answerable.map((r) => r.ndcgAt10)),
     unanswerableRejectRate:

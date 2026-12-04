@@ -1,0 +1,359 @@
+{
+  "name": "Real Official Ultra-Long Hardware & ISA Manuals (RP2350 1,347p + RISC-V 1,208p + STM32H7 RM0433 3,329p)",
+  "source": "real-manuals",
+  "description": "36 verbatim-verified engineering questions across 5,884 real pages of official hardware/ISA PDFs downloaded from GitHub (RP2350 Datasheet, RISC-V ISA Manual) and STMicroelectronics (STM32H7 RM0433). Covers exact register/CSR lookups, cross-chapter disambiguation, electrical/memory specs, Chinese-to-English cross-lingual queries, 2,000-page-span multi-hop address synthesis, and non-existent peripheral abstention.",
+  "documents": [
+    {
+      "docId": "rp2350-datasheet",
+      "title": "Raspberry Pi RP2350 Datasheet (1,347p)",
+      "pdfPath": "../data/real-manuals/pdfs/rp2350-datasheet.pdf",
+      "tier": "ultra-long",
+      "domain": "hardware",
+      "expectedPages": 1347
+    },
+    {
+      "docId": "riscv-spec",
+      "title": "RISC-V Official ISA Manual Vol I & II (1,208p)",
+      "pdfPath": "../data/real-manuals/pdfs/riscv-spec.pdf",
+      "tier": "ultra-long",
+      "domain": "hardware",
+      "expectedPages": 1208
+    },
+    {
+      "docId": "stm32h7-rm0433",
+      "title": "STM32H7 Reference Manual RM0433 Rev 9 (3,329p)",
+      "pdfPath": "../data/real-manuals/pdfs/stm32h7-rm0433.pdf",
+      "tier": "ultra-long",
+      "domain": "hardware",
+      "expectedPages": 3329
+    }
+  ],
+  "questions": [
+    {
+      "id": "rp2350-01",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "In the RP2350 datasheet, what is the base address of SIO_BASE, the offset of the CPUID register, and what value does CPUID return when read from core 0 versus core 1?",
+      "goldPages": [55, 62],
+      "goldAnswer": "SIO_BASE is 0xd0000000 (p.55); CPUID is at offset 0x000 and returns 0 when read from processor core 0 and 1 when read from processor core 1 (p.62)."
+    },
+    {
+      "id": "rp2350-02",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "What is the address offset of the UARTIBRD (Integer Baud Rate Register) and UARTFBRD (Fractional Baud Rate Register) in RP2350?",
+      "goldPages": [960],
+      "goldAnswer": "UARTIBRD is at offset 0x024 and UARTFBRD is at offset 0x028 (p.960)."
+    },
+    {
+      "id": "rp2350-03",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "In the RP2350 PIO: CTRL register (offset 0x000), what does bit 26 (NEXTPREV_CLKDIV_RESTART) do?",
+      "goldPages": [931],
+      "goldAnswer": "Bit 26 (NEXTPREV_CLKDIV_RESTART) in PIO: CTRL (offset 0x000) restarts the clock dividers of state machines in neighbouring PIO blocks as specified by NEXT_PIO_MASK and PREV_PIO_MASK when written 1 (p.931)."
+    },
+    {
+      "id": "rp2350-04",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "cross_chapter",
+      "question": "In the RP2350 APB peripheral address map, what are the base addresses of SPI0_BASE, SPI1_BASE, I2C0_BASE, and I2C1_BASE?",
+      "goldPages": [33],
+      "goldAnswer": "SPI0_BASE = 0x40080000, SPI1_BASE = 0x40088000, I2C0_BASE = 0x40090000, I2C1_BASE = 0x40098000 (p.33)."
+    },
+    {
+      "id": "rp2350-05",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "cross_chapter",
+      "question": "In the RP2350 AHB peripheral address map (Table 13), what are the base addresses of DMA_BASE, PIO0_BASE, PIO1_BASE, and PIO2_BASE?",
+      "goldPages": [34],
+      "goldAnswer": "DMA_BASE = 0x50000000, PIO0_BASE = 0x50200000, PIO1_BASE = 0x50300000, PIO2_BASE = 0x50400000 (p.34)."
+    },
+    {
+      "id": "rp2350-06",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "conceptual",
+      "question": "Can RP2350 run mixed Arm Cortex-M33 and Hazard3 RISC-V cores simultaneously, and which register selects the architecture for each processor socket?",
+      "goldPages": [329, 330],
+      "goldAnswer": "Yes. The ARCHSEL register has one bit per processor socket (core 0 and core 1), allowing mixed combinations such as Arm core 0 with RISC-V core 1 or RISC-V core 0 with Arm core 1 (p.329-330)."
+    },
+    {
+      "id": "rp2350-07",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "conceptual",
+      "question": "What is the maximum allowed voltage at a 5V-tolerant (FT) IO pin (V_PIN_FT) on RP2350 when IOVDD is 3.3V versus 0V, and what are the HBM ESD ratings for standard pins vs FT pins?",
+      "goldPages": [1325],
+      "goldAnswer": "V_PIN_FT maximum is 5.5 V when IOVDD = 3.3 V and 3.63 V when IOVDD = 0 V; HBM ESD rating is 2 kV for all standard pins and 4 kV for Digital (FT) pins (p.1325)."
+    },
+    {
+      "id": "rp2350-08",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "cross_lingual",
+      "question": "RP2350 芯片的 OTP 一次性可编程存储器总容量是多少？主要存放哪些安全与出厂校准信息？",
+      "goldPages": [1255],
+      "goldAnswer": "RP2350 提供 8 kB 的 OTP 一次性可编程存储，用于存放芯片唯一标识与晶振校准值、调试禁用与安全启动开关、安全启动公钥指纹和对称密钥等（p.1255）。"
+    },
+    {
+      "id": "rp2350-09",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "cross_lingual",
+      "question": "RP2350 片上只读存储器（ROM）的容量和起始映射地址分别是多少？包含哪些主要内置功能？",
+      "goldPages": [331],
+      "goldAnswer": "片上 ROM 容量为 32 kB，映射在起始地址 0x00000000，包含 Core 0 启动代码、Core 1 启动代码、Runtime APIs 以及 USB UF2 大容量存储引导加载程序（p.331）。"
+    },
+    {
+      "id": "rp2350-10",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "multi_hop",
+      "question": "By combining the RP2350 AHB peripheral address map with the PIO register list, calculate the exact physical memory addresses of PIO2's FSTAT and FLEVEL registers.",
+      "goldPages": [34, 926],
+      "goldAnswer": "PIO2_BASE is 0x50400000 (p.34); FSTAT is at offset 0x004 and FLEVEL is at offset 0x00c (p.926), so PIO2 FSTAT = 0x50400004 and PIO2 FLEVEL = 0x5040000c."
+    },
+    {
+      "id": "rp2350-11",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "multi_hop",
+      "question": "By combining the SIO bus segment address map (Table 14) with the SIO register definitions, what are the exact physical addresses of the Secure GPIO_IN and Non-secure GPIO_IN registers?",
+      "goldPages": [35, 55, 62],
+      "goldAnswer": "SIO_BASE is 0xd0000000 and SIO_NONSEC_BASE is 0xd0020000 (p.35); GPIO_IN is at offset 0x004 (p.55, p.62), giving Secure GPIO_IN = 0xd0000004 and Non-secure GPIO_IN = 0xd0020004."
+    },
+    {
+      "id": "rp2350-12",
+      "docId": "rp2350-datasheet",
+      "tier": "ultra-long",
+      "category": "unanswerable",
+      "question": "What is the base address and reset value of the CANFD0_CTRL register (CAN-FD controller 0) in the RP2350 datasheet?",
+      "goldPages": [],
+      "unanswerable": true
+    },
+
+    {
+      "id": "riscv-01",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "In the RISC-V ISA manual, what are the 12-bit CSR numbers for mvendorid, marchid, mimpid, mhartid, and mstatus?",
+      "goldPages": [685],
+      "goldAnswer": "mvendorid = 0xF11, marchid = 0xF12, mimpid = 0xF13, mhartid = 0xF14, and mstatus = 0x300 (Table 96, p.685)."
+    },
+    {
+      "id": "riscv-02",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "In the RISC-V Zba bit-manipulation extension, what is the exact semantic operation of the SH1ADD instruction?",
+      "goldPages": [279],
+      "goldAnswer": "SH1ADD rd, rs1, rs2 shifts rs1 left by 1 bit and adds it to rs2: X(rd) = X(rs2) + (X(rs1) << 1) (p.279)."
+    },
+    {
+      "id": "riscv-03",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "What are the CSR addresses for the Hypervisor registers hstatus, hedeleg, and hideleg in Table 95?",
+      "goldPages": [683],
+      "goldAnswer": "hstatus = 0x600, hedeleg = 0x602, and hideleg = 0x603 (Table 95, p.683)."
+    },
+    {
+      "id": "riscv-04",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "cross_chapter",
+      "question": "Compare the CSR addresses and privilege levels of sstatus, mstatus, and hstatus across the Supervisor, Machine, and Hypervisor CSR allocation tables.",
+      "goldPages": [681, 683, 685],
+      "goldAnswer": "sstatus is 0x100 (SRW, Table 94 p.681), hstatus is 0x600 (HRW, Table 95 p.683), and mstatus is 0x300 (MRW, Table 96 p.685)."
+    },
+    {
+      "id": "riscv-05",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "cross_chapter",
+      "question": "In RV64 (SXLEN=64), what are the exact bit ranges and widths of the MODE, ASID, and PPN fields in the Supervisor satp register (Figure 62)?",
+      "goldPages": [754],
+      "goldAnswer": "In RV64 satp (Figure 62, p.754): MODE occupies bits [63:60] (4 bits), ASID occupies bits [59:44] (16 bits), and PPN occupies bits [43:0] (44 bits)."
+    },
+    {
+      "id": "riscv-06",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "conceptual",
+      "question": "According to Section 3.1.1.4 of the RISC-V ISA manual, what three axioms must a global memory order satisfy under the RVWMO memory consistency model?",
+      "goldPages": [60],
+      "goldAnswer": "A global memory order conforming to preserved program order must satisfy the Load Value Axiom, the Atomicity Axiom, and the Progress Axiom (p.60)."
+    },
+    {
+      "id": "riscv-07",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "conceptual",
+      "question": "When mtvec.MODE is set to Vectored in RISC-V Machine mode, how is the target PC computed for synchronous exceptions versus asynchronous interrupts, and what concrete example address is given for a machine-mode timer interrupt?",
+      "goldPages": [709],
+      "goldAnswer": "Synchronous exceptions set PC to BASE, whereas interrupts set PC to BASE + 4 * cause; for example, a machine-mode timer interrupt (cause 7) sets PC to BASE + 0x1c (p.709)."
+    },
+    {
+      "id": "riscv-08",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "cross_lingual",
+      "question": "RISC-V 的 mcause 寄存器（Table 105）中，机器模式定时器中断（Machine timer interrupt）与机器模式外部中断（Machine external interrupt）的 Interrupt 位与 Exception Code 分别是多少？",
+      "goldPages": [717],
+      "goldAnswer": "二者 Interrupt 位均为 1；Machine timer interrupt 的 Exception Code 为 7，Machine external interrupt 的 Exception Code 为 11（Table 105，p.717）。"
+    },
+    {
+      "id": "riscv-09",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "cross_lingual",
+      "question": "在 RISC-V 向量扩展（Vector Extension）中，支持 ELEN=32 的小型实现最少只需要在 vtype 寄存器中保存多少位状态？具体由哪些字段组成？",
+      "goldPages": [295],
+      "goldAnswer": "最少只需 7 位状态：2 位用于 VMA 和 VTA，2 位用于 VSEW，3 位用于 VLMUL（p.295）。"
+    },
+    {
+      "id": "riscv-10",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "multi_hop",
+      "question": "Using the mtvec Vectored mode rule and Table 105 (mcause values), compute the exact PC offset (in both decimal and hex) added to BASE when a Machine External Interrupt occurs in Vectored mode.",
+      "goldPages": [709, 717],
+      "goldAnswer": "Machine external interrupt has mcause exception code 11 (Table 105, p.717). In Vectored mode PC = BASE + 4 * cause (p.709), so 4 * 11 = 44 = 0x2c (PC = BASE + 0x2c)."
+    },
+    {
+      "id": "riscv-11",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "multi_hop",
+      "question": "Combine the RV32A instruction listing (Appendix A) with the Zalrsc extension specification: what are the 7-bit opcode, 3-bit funct3, and 5-bit funct5 (bits 31:27) encodings of LR.W versus SC.W?",
+      "goldPages": [125, 574],
+      "goldAnswer": "Both LR.W and SC.W use opcode 0101111 and funct3 010; bits 31:27 are 00010 for LR.W (with rs2 = 00000) and 00011 for SC.W (p.125, p.574)."
+    },
+    {
+      "id": "riscv-12",
+      "docId": "riscv-spec",
+      "tier": "ultra-long",
+      "category": "unanswerable",
+      "question": "What is the 12-bit CSR number and bitfield definition of the mquantum_ctrl CSR in the RISC-V ISA manual?",
+      "goldPages": [],
+      "unanswerable": true
+    },
+
+    {
+      "id": "stm32h7-01",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "In STM32H7 RM0433, what is the address offset of PWR_CR3, and what are its reset values for silicon revision Y versus revision V?",
+      "goldPages": [307],
+      "goldAnswer": "PWR_CR3 is at address offset 0x00C; its reset value is 0x0000 0006 for rev Y and 0x0000 0046 for rev V (Section 6.8.4, p.307)."
+    },
+    {
+      "id": "stm32h7-02",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "What are the address offset and reset value of FDCAN_CCCR (FDCAN CC control register) in STM32H7 RM0433?",
+      "goldPages": [2524],
+      "goldAnswer": "FDCAN_CCCR has address offset 0x0018 and reset value 0x0000 0001 (Section 56.5.6, p.2524)."
+    },
+    {
+      "id": "stm32h7-03",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "exact_symbol",
+      "question": "In STM32H7 RM0433, what are the address offset formula and reset value of DMA_SxFCR (DMA stream x FIFO control register), and what is the exact offset for stream x = 5?",
+      "goldPages": [667],
+      "goldAnswer": "DMA_SxFCR has address offset 0x024 + 0x18 * x (x = 0 to 7) and reset value 0x0000 0021 (p.667). For x = 5, offset = 0x24 + 0x78 = 0x9C (156)."
+    },
+    {
+      "id": "stm32h7-04",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "cross_chapter",
+      "question": "Compare bit 0 and bit 16 of I2C_CR1 versus SPI_CR1 in STM32H7 RM0433 (both at offset 0x00).",
+      "goldPages": [2001, 2215],
+      "goldAnswer": "In I2C_CR1 (p.2001), bit 0 is PE (peripheral enable) and bit 16 is SBC (slave byte control); in SPI_CR1 (p.2215), bit 0 is SPE (serial peripheral enable) and bit 16 is IOLOCK."
+    },
+    {
+      "id": "stm32h7-05",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "cross_chapter",
+      "question": "In STM32H7 RM0433, what are the two address offsets through which RCC_APB2ENR can be accessed, and which bit enables SPI1 peripheral clocks?",
+      "goldPages": [468],
+      "goldAnswer": "RCC_APB2ENR can be accessed at offset 0x0F0 (RCC_APB2ENR) or 0x150 (RCC_C1_APB2ENR), reset value 0x0000 0000; SPI1EN is bit 12 (Table 73, p.468)."
+    },
+    {
+      "id": "stm32h7-06",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "conceptual",
+      "question": "How much embedded System SRAM, DTCM RAM, ITCM RAM, and Backup SRAM do STM32H742/743/753/750 devices feature, and at what base addresses are AXI SRAM and AHB SRAM1 mapped?",
+      "goldPages": [131, 136],
+      "goldAnswer": "Up to 864 KB System SRAM, 128 KB DTCM RAM, 64 KB ITCM RAM, and 4 KB Backup SRAM; AXI SRAM is mapped at 0x2400 0000 and AHB SRAM1 is mapped at 0x3000 0000 (p.131, p.136)."
+    },
+    {
+      "id": "stm32h7-07",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "conceptual",
+      "question": "What default Flash wait-state latency is configured in FLASH_ACR after power-on, and what are FLASH_ACR's address offset(s) and reset value?",
+      "goldPages": [160, 201],
+      "goldAnswer": "After power-on, a default of 7 wait states is configured in FLASH_ACR (p.160); FLASH_ACR has address offset 0x000 or 0x100 and reset value 0x0000 0037 (p.201)."
+    },
+    {
+      "id": "stm32h7-08",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "cross_lingual",
+      "question": "STM32H7 的 SPI_CFG1 寄存器地址偏移与复位值分别是多少？在 SPI 使能（enabled）状态下，该寄存器里哪些位不受写保护限制？",
+      "goldPages": [2218],
+      "goldAnswer": "SPI_CFG1 地址偏移为 0x08，复位值为 0x0007 0007；当 SPI 使能时该寄存器内容受写保护，唯独 TXDMAEN 和 RXDMAEN 两位除外（Section 50.11.3，p.2218）。"
+    },
+    {
+      "id": "stm32h7-09",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "cross_lingual",
+      "question": "STM32H7 的 RAMECC_MxCR 与 RAMECC_MxSR 寄存器地址偏移公式以及 RAMECC_MxCR 的复位值分别是多少？",
+      "goldPages": [144],
+      "goldAnswer": "RAMECC_MxCR 地址偏移公式为 0x20 * x、复位值 0x0000 0000；RAMECC_MxSR 地址偏移公式为 0x24 + 0x20 * (x - 1)（p.144）。"
+    },
+    {
+      "id": "stm32h7-10",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "multi_hop",
+      "question": "To configure and start SPI1 on STM32H7, combine Table 8 (Memory map), RCC_APB2ENR, SPI_CR1, and SPI_CFG1: what is SPI1's base address and bus, which RCC_APB2ENR bit enables its clock, and what are the exact physical addresses of SPI1_CR1 and SPI1_CFG1?",
+      "goldPages": [134, 468, 2215, 2218],
+      "goldAnswer": "SPI1 is on APB2 (D2) with base address 0x40013000 (p.134); its clock is enabled by RCC_APB2ENR bit 12 (SPI1EN, offset 0x0F0/0x150, p.468); SPI1_CR1 is at 0x40013000 (offset 0x00, p.2215) and SPI1_CFG1 is at 0x40013008 (offset 0x08, p.2218)."
+    },
+    {
+      "id": "stm32h7-11",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "multi_hop",
+      "question": "Combine Table 8 (Register boundary addresses) with the FDCAN register section in STM32H7 RM0433 to compute the exact physical addresses of FDCAN1_CCCR and FDCAN2_CCCR.",
+      "goldPages": [135, 2524],
+      "goldAnswer": "FDCAN1 base is 0x4000A000 and FDCAN2 base is 0x4000A400 on APB1 (p.135); FDCAN_CCCR is at offset 0x0018 (p.2524), giving FDCAN1_CCCR = 0x4000A018 and FDCAN2_CCCR = 0x4000A418."
+    },
+    {
+      "id": "stm32h7-12",
+      "docId": "stm32h7-rm0433",
+      "tier": "ultra-long",
+      "category": "unanswerable",
+      "question": "What are the address offset and reset value of the NPU_TENSOR_CR1 neural processing unit control register in STM32H7 RM0433?",
+      "goldPages": [],
+      "unanswerable": true
+    }
+  ]
+}

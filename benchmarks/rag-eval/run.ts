@@ -23,7 +23,14 @@ import {
   formatAgenticMarkdownReport,
   resolveEvalModelProfile,
   runAgenticEvaluation,
+  type AgenticQuestionResult,
 } from './agenticEval';
+import { gradeFaithfulnessWithJudge } from './answerGrading';
+import {
+  formatCounterfactualMarkdownReport,
+  runCounterfactualPairedEvaluation,
+} from './counterfactual';
+import { SearchIndex } from '@babelpaper/engine';
 import { ensureSyntheticThreeTierSuite } from './generate-corpus';
 import { aggregateMetrics, dedupePages, hitAtK, ndcgAtK, recallAtK, reciprocalRank } from './metrics';
 import { buildRetrieverSuite, createEvalEmbeddingProvider } from './retrievers';
@@ -90,15 +97,15 @@ function formatMarkdownReport(report: FullEvalReport): string {
     '',
     '## 1. Overall Leaderboard (All Tiers Combined)',
     '',
-    '| Retriever | Hit@1 | Hit@5 | Recall@5 | Recall@10 | MRR | NDCG@10 | Reject Rate (Unans.) | P50 / P95 (ms) | Index (ms) |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    '| Retriever | Hit@1 | Hit@5 | Recall@5 | All-Ev@5 | Recall@10 | MRR | NDCG@10 | Reject Rate (Unans.) | P50 / P95 (ms) | Index (ms) |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
   ];
 
   for (const r of report.retrievers) {
     const o = r.overall;
     const totalIndexMs = Math.round(r.docStats.reduce((s, d) => s + d.indexMs, 0));
     lines.push(
-      `| **${r.label}** | ${pct(o.hitAt1)} | ${pct(o.hitAt5)} | ${pct(o.recallAt5)} | ${pct(o.recallAt10)} | ${pct(o.mrr)} | ${pct(o.ndcgAt10)} | ${pct(o.unanswerableRejectRate)} | ${o.p50LatencyMs.toFixed(1)} / ${o.p95LatencyMs.toFixed(1)} | ${totalIndexMs} |`,
+      `| **${r.label}** | ${pct(o.hitAt1)} | ${pct(o.hitAt5)} | ${pct(o.recallAt5)} | ${pct(o.allEvidenceAt5 ?? null)} | ${pct(o.recallAt10)} | ${pct(o.mrr)} | ${pct(o.ndcgAt10)} | ${pct(o.unanswerableRejectRate)} | ${o.p50LatencyMs.toFixed(1)} / ${o.p95LatencyMs.toFixed(1)} | ${totalIndexMs} |`,
     );
   }
 
@@ -132,6 +139,7 @@ function formatMarkdownReport(report: FullEvalReport): string {
       const m = r.byCategory[cat];
       if (!m) return '—';
       if (cat === 'unanswerable') return `Reject ${pct(m.unanswerableRejectRate)}`;
+      if (cat === 'multi_hop') return `${pct(m.recallAt5)} / All5 ${pct(m.allEvidenceAt5 ?? null)} / ${pct(m.mrr)}`;
       return `${pct(m.recallAt5)} / ${pct(m.mrr)}`;
     });
     lines.push(`| ${CATEGORY_LABELS[cat]} | ${count} | ${cols.join(' | ')} |`);
@@ -349,8 +357,8 @@ async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(3));
   const suite = args.suite ?? 'synthetic';
   const mode = (args.mode ?? 'layer-a').toLowerCase();
-  if (!['layer-a', 'agentic', 'both'].includes(mode)) {
-    throw new Error(`Unknown --mode "${mode}". Supported: layer-a, agentic, both`);
+  if (!['layer-a', 'agentic', 'both', 'faithfulness-audit', 'counterfactual'].includes(mode)) {
+    throw new Error(`Unknown --mode "${mode}". Supported: layer-a, agentic, both, faithfulness-audit, counterfactual`);
   }
   const topK = Math.max(5, Math.min(25, Number(args.topk ?? 10)));
   const dataDir = resolve(repoRoot, 'benchmarks/rag-eval/data');
@@ -367,6 +375,24 @@ async function main(): Promise<void> {
       throw new Error(`Local papers golden dataset not found: ${goldenPath}`);
     }
     dataset = loadUnifiedJsonDataset(goldenPath);
+  } else if (suite === 'real-manuals') {
+    const goldenPath = resolve(repoRoot, 'benchmarks/rag-eval/datasets/real-manuals-golden.json');
+    if (!existsSync(goldenPath)) {
+      throw new Error(`Real manuals golden dataset not found: ${goldenPath}`);
+    }
+    const loaded = loadUnifiedJsonDataset(goldenPath);
+    const availableDocs = loaded.documents.filter((d) => existsSync(d.pdfPath));
+    if (availableDocs.length === 0) {
+      throw new Error(
+        `No real manual PDFs found. Download them first with:\n  node benchmarks/rag-eval/fetch-public.mjs --dataset real-manuals`,
+      );
+    }
+    const availIds = new Set(availableDocs.map((d) => d.docId));
+    dataset = {
+      ...loaded,
+      documents: availableDocs,
+      questions: loaded.questions.filter((q) => availIds.has(q.docId)),
+    };
   } else if (suite === 'all') {
     const built = ensureSyntheticThreeTierSuite(dataDir);
     const synth = loadUnifiedJsonDataset(built.datasetPath);
@@ -389,7 +415,7 @@ async function main(): Promise<void> {
   } else if (suite === 'financebench') {
     const jsonlPath = resolve(args.dataset ?? join(dataDir, 'financebench/financebench_open_source.jsonl'));
     const pdfsDir = resolve(args.pdfs ?? join(dataDir, 'financebench/pdfs'));
-    const limit = args.limit ? Number(args.limit) : undefined;
+    const limit = args.limit && !args.category ? Number(args.limit) : undefined;
     dataset = loadFinanceBenchDataset(jsonlPath, pdfsDir, {
       limit,
       oneBasedPages: args['one-based'] === '1',
@@ -400,7 +426,7 @@ async function main(): Promise<void> {
   } else if (suite === 'mmlongbench') {
     const samplesPath = resolve(args.dataset ?? join(dataDir, 'mmlongbench/samples.json'));
     const pdfsDir = resolve(args.pdfs ?? join(dataDir, 'mmlongbench/documents'));
-    const limit = args.limit ? Number(args.limit) : undefined;
+    const limit = args.limit && !args.category ? Number(args.limit) : undefined;
     dataset = loadMMLongBenchDataset(samplesPath, pdfsDir, { limit });
     if (dataset.questions.length === 0) {
       throw new Error(`No MMLongBench-Doc questions matched PDFs in ${pdfsDir}.`);
@@ -409,7 +435,46 @@ async function main(): Promise<void> {
     if (!args.dataset) throw new Error('--dataset <path-to-json> is required for --suite custom');
     dataset = loadUnifiedJsonDataset(resolve(args.dataset));
   } else {
-    throw new Error(`Unknown --suite "${suite}". Supported: all, synthetic, local-papers, financebench, mmlongbench, custom`);
+    throw new Error(`Unknown --suite "${suite}". Supported: all, synthetic, local-papers, real-manuals, financebench, mmlongbench, custom`);
+  }
+
+  // Optional --category <cat1,cat2> filter (e.g. --category multi_hop)
+  if (args.category) {
+    const allowed = new Set(
+      args.category
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const filteredQs = dataset.questions.filter((q) => allowed.has(q.category.toLowerCase()));
+    const usedDocs = new Set(filteredQs.map((q) => q.docId));
+    dataset = {
+      ...dataset,
+      documents: dataset.documents.filter((d) => usedDocs.has(d.docId)),
+      questions: filteredQs,
+    };
+  }
+
+  // Optional --question-ids <id1,id2 | path-to-txt/json> filter for targeted regression A/B sets
+  if (args['question-ids']) {
+    const rawSpec = args['question-ids'].trim();
+    let idList: string[];
+    if (existsSync(resolve(rawSpec))) {
+      const content = readFileSync(resolve(rawSpec), 'utf8').trim();
+      idList = content.startsWith('[')
+        ? (JSON.parse(content) as string[]).map((s) => String(s).trim()).filter(Boolean)
+        : content.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+    } else {
+      idList = rawSpec.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+    const allowedIds = new Set(idList);
+    const filteredQs = dataset.questions.filter((q) => allowedIds.has(q.id));
+    const usedDocs = new Set(filteredQs.map((q) => q.docId));
+    dataset = {
+      ...dataset,
+      documents: dataset.documents.filter((d) => usedDocs.has(d.docId)),
+      questions: filteredQs,
+    };
   }
 
   // Optional --limit N works uniformly across all suites (pruning unused PDFs)
@@ -448,6 +513,159 @@ async function main(): Promise<void> {
     console.log('\n' + md);
     console.log(`[rag-eval] Saved Layer A JSON report -> ${jsonOut}`);
     console.log(`[rag-eval] Saved Layer A Markdown report -> ${mdOut}`);
+  } else {
+    const cachedLayerA = join(resultsDir, `${stamp}-report.json`);
+    if (existsSync(cachedLayerA)) {
+      try {
+        const parsed = JSON.parse(readFileSync(cachedLayerA, 'utf8')) as FullEvalReport;
+        if (parsed.totalQuestions === dataset.questions.length) {
+          layerAReport = parsed;
+        }
+      } catch {
+        // Ignore stale or malformed cached Layer A report
+      }
+    }
+  }
+
+  if (mode === 'faithfulness-audit') {
+    const ckptPath = args.checkpoint ? resolve(args.checkpoint) : '';
+    if (!ckptPath || !existsSync(ckptPath)) {
+      throw new Error('--checkpoint <path-to-checkpoint.jsonl> is required for --mode faithfulness-audit');
+    }
+    const profile = resolveEvalModelProfile(args);
+    if (!profile) throw new Error('--mode faithfulness-audit requires --provider / --model / API key');
+    const judgeDriver = await createEvalModelDriver(profile);
+    const rawRows = readFileSync(ckptPath, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as AgenticQuestionResult);
+
+    const onlyFailed = args['only-failed'] === '1';
+    const limitN = args.limit ? Math.max(1, Number(args.limit)) : rawRows.length;
+    const rows = (onlyFailed ? rawRows.filter((r) => !r.answerGrade.passed) : rawRows).slice(0, limitN);
+    const concurrency = Math.max(1, Math.min(8, Number(args.concurrency ?? 4)));
+    console.log(`[rag-eval] Running Source-Grounded Claim Faithfulness Audit on ${rows.length} checkpoint entries (onlyFailed=${onlyFailed})...`);
+
+    const audited: Array<AgenticQuestionResult & { faithfulness: Awaited<ReturnType<typeof gradeFaithfulnessWithJudge>> }> = [];
+    let cursor = 0;
+    let done = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
+        while (cursor < rows.length) {
+          const r = rows[cursor++]!;
+          const safeId = r.docId.replace(/[^a-z0-9._-]+/gi, '_').slice(0, 72);
+          const dbPath = join(vecCacheDir, `${safeId}.search.sqlite`);
+          const excerpts: Array<{ page: number; text: string }> = [];
+          if (existsSync(dbPath)) {
+            const idx = SearchIndex.open(dbPath);
+            try {
+              const pages = dedupePages([...r.citedPages, ...r.evidencePages]).slice(0, 5);
+              for (const p of pages) {
+                const txt = idx.getPageContent(p - 1);
+                if (txt) excerpts.push({ page: p, text: txt });
+              }
+            } finally {
+              idx.close();
+            }
+          }
+          const faith = await gradeFaithfulnessWithJudge(judgeDriver, {
+            question: r.question,
+            predictedAnswer: r.predictedAnswer,
+            citedPageExcerpts: excerpts,
+          });
+          audited.push({ ...r, faithfulness: faith });
+          done++;
+          console.log(
+            `  [${done}/${rows.length}] ${r.questionId} | goldQA=${r.answerGrade.passed ? 'PASS' : 'FAIL'}(${r.answerGrade.score}) | claims=${faith.supportedClaims}/${faith.totalClaims} supp. (${faith.contradictedClaims} contr., ${faith.unsupportedClaims} unsupp.) | faithful=${faith.fullyFaithful ? 'YES' : 'NO'}`,
+          );
+        }
+      }),
+    );
+
+    const n = Math.max(1, audited.length);
+    const withClaims = audited.filter((a) => a.faithfulness.totalClaims > 0);
+    const avgUnsupported =
+      withClaims.length > 0
+        ? withClaims.reduce((s, a) => s + a.faithfulness.unsupportedClaimRate, 0) / withClaims.length
+        : 0;
+    const fullyFaithfulCount = audited.filter((a) => a.faithfulness.fullyFaithful).length;
+    const coverageCount = audited.filter((a) => a.faithfulness.answered).length;
+    const faithfulDespiteGoldFail = audited.filter((a) => !a.answerGrade.passed && a.faithfulness.fullyFaithful);
+
+    const runTag = (args.tag ?? 'faithfulness').trim().replace(/[^a-z0-9._-]/gi, '-');
+    const outJson = join(resultsDir, `${stamp}-${runTag}-audit.json`);
+    writeFileSync(
+      outJson,
+      JSON.stringify(
+        {
+          generatedAt: new Date().toISOString(),
+          sourceCheckpoint: ckptPath,
+          totalAudited: audited.length,
+          unsupportedClaimRate: Math.round(avgUnsupported * 1000) / 1000,
+          fullyFaithfulRate: Math.round((fullyFaithfulCount / n) * 1000) / 1000,
+          answerCoverageRate: Math.round((coverageCount / n) * 1000) / 1000,
+          faithfulDespiteGoldFailCount: faithfulDespiteGoldFail.length,
+          results: audited,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    console.log(
+      `\n[faithfulness-audit] Audited=${audited.length} | UnsupportedClaimRate=${(avgUnsupported * 100).toFixed(1)}% | FullyFaithful=${fullyFaithfulCount}/${audited.length} (${((fullyFaithfulCount / n) * 100).toFixed(1)}%) | Coverage=${coverageCount}/${audited.length} (${((coverageCount / n) * 100).toFixed(1)}%) | Faithful-despite-Gold-Fail=${faithfulDespiteGoldFail.length} -> ${outJson}`,
+    );
+    return;
+  }
+
+  if (mode === 'counterfactual') {
+    const profile = resolveEvalModelProfile(args);
+    if (!profile) throw new Error('--mode counterfactual requires --provider / --model / API key');
+    const modelLabel = `${profile.provider}/${profile.model}`;
+    let cachedDriver: Promise<ModelDriver> | null = null;
+    const driverFactory = () => {
+      if (!cachedDriver) cachedDriver = createEvalModelDriver(profile);
+      return cachedDriver;
+    };
+    const judgeProfile = args['judge-model'] ? { ...profile, model: args['judge-model'] } : profile;
+    const judgeDriver = await createEvalModelDriver(judgeProfile);
+    const maxPairs = Math.max(1, Math.min(40, Number(args.pairs ?? args.limit ?? 15)));
+    const concurrency = Math.max(1, Math.min(6, Number(args.concurrency ?? 3)));
+    const maxTurns = Math.max(2, Math.min(15, Number(args['max-turns'] ?? 8)));
+    const rawEffort = (args['reasoning-effort'] ?? 'low') as ModelReasoningEffort;
+    const multiAgentMode = args['single-agent'] === '1' ? ('off' as const) : ('auto' as const);
+
+    console.log(
+      `[rag-eval] Running Counterfactual Evidence-Removal Pair Eval (${maxPairs} pairs = ${maxPairs * 2} trials, model=${modelLabel}, concurrency=${concurrency})...`,
+    );
+    const cfReport = await runCounterfactualPairedEvaluation(dataset, {
+      driverFactory,
+      judgeDriver,
+      modelLabel,
+      embeddingProvider,
+      vecCacheDir,
+      maxPairs,
+      maxTurns,
+      reasoningEffort: rawEffort,
+      multiAgentMode,
+      concurrency,
+      onPairDone: (done, total, pair) => {
+        console.log(
+          `  [${done}/${total}] ${pair.questionId} (${pair.docId}) | removed=[${pair.removedPages.map((p) => `p.${p}`).join(',')}] | Intact=${pair.intact.answerGrade.passed ? 'PASS' : 'FAIL'}(${pair.intact.answerGrade.score}) | CF-Abstain=${pair.counterfactual.grade.passed ? 'PASS' : 'FAIL'} (namedMissing=${pair.counterfactual.grade.namedMissingData ? 'Y' : 'N'}, fab=${pair.counterfactual.grade.fabricatedValue ? 'Y' : 'N'}) | Both=${pair.bothPassed ? 'PASS' : 'FAIL'}`,
+        );
+      },
+    });
+    const runTag = (args.tag ?? 'counterfactual').trim().replace(/[^a-z0-9._-]/gi, '-');
+    const outJson = join(resultsDir, `${stamp}-${runTag}-report.json`);
+    const outMd = join(resultsDir, `${stamp}-${runTag}-report.md`);
+    const md = formatCounterfactualMarkdownReport(cfReport);
+    writeFileSync(outJson, JSON.stringify(cfReport, null, 2), 'utf8');
+    writeFileSync(outMd, md, 'utf8');
+    console.log('\n' + md);
+    console.log(`[rag-eval] Saved Counterfactual JSON report -> ${outJson}`);
+    console.log(`[rag-eval] Saved Counterfactual Markdown report -> ${outMd}`);
+    return;
   }
 
   if (mode === 'agentic' || mode === 'both') {
@@ -486,28 +704,44 @@ async function main(): Promise<void> {
     }
 
     const maxTurns = Math.max(2, Math.min(20, Number(args['max-turns'] ?? 10)));
-    const concurrency = Math.max(1, Math.min(6, Number(args.concurrency ?? 2)));
+    const concurrency = Math.max(1, Math.min(10, Number(args.concurrency ?? 2)));
     const rawEffort = (args['reasoning-effort'] ?? 'low') as ModelReasoningEffort;
+    const multiAgentMode = args['single-agent'] === '1' ? ('off' as const) : ('auto' as const);
     const isTextOnlyModel = /\bdeepseek-(?:chat|reasoner)\b/i.test(modelLabel);
     const disableVision =
       args['no-vision'] === '1' ? true : args['enable-vision'] === '1' ? false : isTextOnlyModel;
+    let workerDriverFactory: (() => Promise<ModelDriver | null>) | undefined;
+    if (!useMock && args['worker-model']) {
+      const baseProfile = resolveEvalModelProfile(args);
+      if (baseProfile) {
+        const workerProfile = { ...baseProfile, model: args['worker-model'] };
+        let cachedWorker: Promise<ModelDriver> | null = null;
+        workerDriverFactory = () => {
+          if (!cachedWorker) cachedWorker = createEvalModelDriver(workerProfile);
+          return cachedWorker;
+        };
+      }
+    }
     const runTag = (args.tag ?? '').trim().replace(/[^a-z0-9._-]/gi, '-');
     const agenticStamp = runTag ? `${stamp}-${runTag}` : stamp;
     const checkpointPath = join(resultsDir, `${agenticStamp}-agentic-checkpoint.jsonl`);
 
     console.log(
-      `[rag-eval] Running Layer B Agentic "${dataset.name}" (${dataset.documents.length} PDFs, ${dataset.questions.length} questions, model=${modelLabel}, maxTurns=${maxTurns}, vision=${disableVision ? 'off' : 'on'}, concurrency=${concurrency}, judge=${judgeDriver ? 'on' : 'off'})...`,
+      `[rag-eval] Running Layer B Agentic "${dataset.name}" (${dataset.documents.length} PDFs, ${dataset.questions.length} questions, model=${modelLabel}, multiAgent=${multiAgentMode}${args['worker-model'] ? `/${args['worker-model']}` : ''}, maxTurns=${maxTurns}, vision=${disableVision ? 'off' : 'on'}, concurrency=${concurrency}, judge=${judgeDriver ? 'on' : 'off'})...`,
     );
 
     const agenticReport = await runAgenticEvaluation(dataset, {
       driverFactory,
+      ...(workerDriverFactory ? { workerDriverFactory } : {}),
       modelLabel,
       embeddingProvider,
       vecCacheDir,
       judgeDriver,
+      faithfulness: args.faithfulness === '1',
       maxTurns,
       reasoningEffort: rawEffort,
       disableVision,
+      multiAgentMode,
       concurrency,
       checkpointPath,
       resume: args.resume === '1',
