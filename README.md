@@ -71,9 +71,11 @@ library/
 
 ## 系统架构
 
-> **四层安全隔离架构**：渲染层（React 19 + pdf.js）零明文密钥，经 `MessagePort v2` 与 `127.0.0.1` 令牌鉴权 SSE 桥调度独立 Node 24 核心引擎 `@babelpaper/engine`（4 路 Hybrid RRF 混合检索 + 自适应三层多 Agent 运行时），数据全部本地 `node:sqlite` 托管留存。
-
-![BabelPaper 系统架构图](docs/images/system-architecture.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/system-architecture-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/system-architecture-light.png">
+  <img alt="BabelPaper 系统架构" src="docs/images/system-architecture-light.png">
+</picture>
 
 ---
 
