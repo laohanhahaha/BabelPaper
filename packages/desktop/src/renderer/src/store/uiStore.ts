@@ -33,6 +33,13 @@ export interface TextSelection {
   anchor: { x: number; y: number };
 }
 
+/** Lightweight live selection span updated while dragging so the opposite pane mirrors coverage in real time. */
+export interface SelectionPreview {
+  side: Side;
+  nodeId: NodeId;
+  span: Span;
+}
+
 /** The segment shown in the details panel. */
 export interface ActiveSegment {
   nodeId: NodeId;
@@ -59,6 +66,7 @@ export interface UiState {
   searchOpen: boolean;
   hover: HoverTarget | null;
   selection: TextSelection | null;
+  selectionPreview: SelectionPreview | null;
   active: ActiveSegment | null;
   /** Node to flash after navigation; the nonce restarts the animation. */
   flash: { nodeId: NodeId; nonce: number } | null;
@@ -71,6 +79,7 @@ export interface UiState {
   applyFitZoom(zoom: number): void;
   set(partial: Partial<UiState>): void;
   setHover(hover: HoverTarget | null): void;
+  setSelectionPreview(preview: SelectionPreview | null): void;
   flashNode(nodeId: NodeId): void;
 }
 
@@ -92,6 +101,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   searchOpen: false,
   hover: null,
   selection: null,
+  selectionPreview: null,
   active: null,
   flash: null,
   currentPage: 0,
@@ -121,6 +131,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     const prev = get().hover;
     if (prev?.nodeId === hover?.nodeId && prev?.segment === hover?.segment && prev?.side === hover?.side) return;
     set({ hover });
+  },
+
+  setSelectionPreview(preview) {
+    const prev = get().selectionPreview;
+    if (
+      prev?.side === preview?.side &&
+      prev?.nodeId === preview?.nodeId &&
+      prev?.span[0] === preview?.span[0] &&
+      prev?.span[1] === preview?.span[1]
+    ) {
+      return;
+    }
+    set({ selectionPreview: preview });
   },
 
   flashNode(nodeId) {

@@ -265,6 +265,13 @@
 }
 .src-selection {
   fill: rgba(43, 108, 176, 0.28);
+  rx: 2;
+}
+.src-selection.synced {
+  fill: rgba(43, 108, 176, 0.2);
+  stroke: rgba(43, 108, 176, 0.52);
+  stroke-width: 0.9;
+  stroke-dasharray: 3 2;
 }
 .src-hl {
   mix-blend-mode: multiply;
@@ -411,6 +418,11 @@
 .term {
   text-decoration: underline dotted rgba(201, 100, 66, 0.35);
   text-underline-offset: 3px;
+}
+
+/* Live synced selection coverage on translated text when selecting on the source PDF. */
+::highlight(sel-sync) {
+  background-color: rgba(43, 108, 176, 0.24);
 }
 
 /* Annotations on translated text (CSS Custom Highlight API). */
@@ -942,7 +954,9 @@
 
 .selection-toolbar {
   position: fixed;
-  z-index: 50;
+  z-index: 1100;
+  width: max-content;
+  max-width: calc(100vw - 16px);
   display: flex;
   align-items: center;
   gap: 2px;

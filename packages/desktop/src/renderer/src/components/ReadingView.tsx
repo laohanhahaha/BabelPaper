@@ -816,15 +816,22 @@ export function ReadingView() {
     if (showSourceSplit) reportSourceScroll(false);
   }, [showSourceSplit, reportSourceScroll]);
 
-  // Also scroll source pane smoothly when hovering a block on another page (e.g. second half of a cross-page stitched sentence!)
-  const hoveredNodeId = useUiStore((s) => s.hover?.nodeId ?? null);
+  // Scroll source pane only when hovering a *target* block whose source position is outside the visible source viewport
+  // (e.g. second half of a cross-page stitched sentence), never fighting pointer interaction on the source pane itself.
+  const hoveredTargetNodeId = useUiStore((s) => (s.hover?.side === 'target' ? s.hover.nodeId : null));
   useEffect(() => {
-    if (!hoveredNodeId || !showSourceSplit || !syncScroll) return;
-    const b = useDocumentStore.getState().blocks[hoveredNodeId];
-    if (!b) return;
+    if (!hoveredTargetNodeId || !showSourceSplit || !syncScroll) return;
+    const sEl = sourceRef.current;
+    const b = useDocumentStore.getState().blocks[hoveredTargetNodeId];
+    if (!b || !sEl) return;
+    const pageTop = sourceGeo.offsets[b.pageIndex] ?? 0;
+    const blockY = pageTop + b.bbox[1] * zoom;
+    const visibleTop = sEl.scrollTop + 24;
+    const visibleBottom = sEl.scrollTop + sEl.clientHeight - 24;
+    if (blockY >= visibleTop && blockY <= visibleBottom) return;
     const pH = sourceHeights[b.pageIndex] ?? 800;
     syncSourceToPage(b.pageIndex, b.bbox[1] / Math.max(1, pH));
-  }, [hoveredNodeId, showSourceSplit, syncScroll, sourceHeights, syncSourceToPage]);
+  }, [hoveredTargetNodeId, showSourceSplit, syncScroll, sourceGeo.offsets, sourceHeights, zoom, syncSourceToPage]);
 
   useEffect(() => {
     const scrollToNode = (nodeId: NodeId): boolean => {
@@ -919,7 +926,10 @@ export function ReadingView() {
           }
         }}
         onMouseUp={(e) => captureTargetSelection(e)}
-        onMouseDown={() => useUiStore.getState().selection && useUiStore.getState().set({ selection: null })}
+        onMouseDown={() => {
+          const ui = useUiStore.getState();
+          if (ui.selection || ui.selectionPreview) ui.set({ selection: null, selectionPreview: null });
+        }}
       >
         <article className="manual-sheet">
           {pages.map((_, pageIndex) => (

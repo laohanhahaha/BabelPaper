@@ -16,6 +16,7 @@ export interface HighlightRange {
 }
 
 const registry = new Map<string, HighlightRange[]>();
+const selectionRegistry = new Map<string, Range>();
 let scheduled = 0;
 
 export function highlightName(kind: AnnotationKind, color: AnnotationColor, precision: MappingPrecision): string {
@@ -41,6 +42,10 @@ function flush(): void {
     if (/^(hl|ul)-/.test(key) && !groups.has(key)) highlights.delete(key);
   }
   for (const [name, ranges] of groups) highlights.set(name, new HighlightCtor(...ranges));
+
+  const selRanges = [...selectionRegistry.values()];
+  if (selRanges.length > 0) highlights.set('sel-sync', new HighlightCtor(...selRanges));
+  else highlights.delete('sel-sync');
 }
 
 function schedule(): void {
@@ -56,7 +61,17 @@ export function setBlockHighlights(nodeId: string, ranges: HighlightRange[]): vo
   schedule();
 }
 
+export function setSelectionHighlight(nodeId: string, range: Range | null): void {
+  if (!range) {
+    if (!selectionRegistry.delete(nodeId)) return;
+  } else {
+    selectionRegistry.set(nodeId, range);
+  }
+  schedule();
+}
+
 export function clearAllHighlights(): void {
   registry.clear();
+  selectionRegistry.clear();
   schedule();
 }

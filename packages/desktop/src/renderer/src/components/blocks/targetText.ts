@@ -6,7 +6,9 @@
 import { useLayoutEffect, type MouseEvent, type RefObject } from 'react';
 import {
   annotationSpanOn,
+  mapSpan,
   segmentAtTargetOffset,
+  segmentsText,
   type Block,
   type NodeId,
   type Segment,
@@ -14,26 +16,58 @@ import {
 import { useAnnotationStore } from '../../store/annotationStore';
 import { useDocumentStore } from '../../store/documentStore';
 import { useUiStore } from '../../store/uiStore';
-import { setBlockHighlights, type HighlightRange } from '../../controllers/highlights';
+import { setBlockHighlights, setSelectionHighlight, type HighlightRange } from '../../controllers/highlights';
 import { goto } from '../../controllers/navigation';
 import { usePopoverStore } from '../../controllers/popover';
 import { offsetAtPoint, rangeForOffsets } from '../../controllers/textOffsets';
 
 export function useTargetHighlights(nodeId: NodeId, segments: readonly Segment[], rootRef: RefObject<HTMLElement | null>): void {
   const annotations = useAnnotationStore((s) => s.annotations);
+  const syncedSourceSelection = useUiStore((s) => {
+    if (s.selectionPreview?.side === 'source' && s.selectionPreview.nodeId === nodeId) return s.selectionPreview;
+    if (s.selection?.side === 'source' && s.selection.nodeId === nodeId) return s.selection;
+    return null;
+  });
+
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return;
+    const totalLen = segmentsText(segments).length;
     const ranges: HighlightRange[] = [];
     for (const annotation of annotations) {
       if (annotation.nodeId !== nodeId) continue;
       const mapped = annotationSpanOn(annotation, 'target', segments);
-      const range = mapped.span ? rangeForOffsets(root, mapped.span[0], mapped.span[1]) : null;
+      const effectiveSpan = mapped.span ?? (totalLen > 0 ? ([0, totalLen] as const) : null);
+      const range = effectiveSpan ? rangeForOffsets(root, effectiveSpan[0], effectiveSpan[1]) : null;
       if (range) ranges.push({ range, kind: annotation.kind, color: annotation.color, precision: mapped.precision });
     }
     setBlockHighlights(nodeId, ranges);
   }, [annotations, nodeId, segments, rootRef]);
-  useLayoutEffect(() => () => setBlockHighlights(nodeId, []), [nodeId]);
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || !syncedSourceSelection) {
+      setSelectionHighlight(nodeId, null);
+      return;
+    }
+    const totalLen = segmentsText(segments).length;
+    if (totalLen === 0) {
+      setSelectionHighlight(nodeId, null);
+      return;
+    }
+    const mapped = mapSpan(syncedSourceSelection.span, 'source', segments);
+    const effectiveSpan = mapped.span ?? ([0, totalLen] as const);
+    const range = rangeForOffsets(root, effectiveSpan[0], effectiveSpan[1]);
+    setSelectionHighlight(nodeId, range);
+  }, [syncedSourceSelection, nodeId, segments, rootRef]);
+
+  useLayoutEffect(
+    () => () => {
+      setBlockHighlights(nodeId, []);
+      setSelectionHighlight(nodeId, null);
+    },
+    [nodeId],
+  );
 }
 
 /** Opens the reference entry for a citation key. */

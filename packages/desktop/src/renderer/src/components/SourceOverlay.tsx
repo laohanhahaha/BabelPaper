@@ -8,6 +8,7 @@ import { memo, useCallback, useRef, useState, type MouseEvent, type ReactElement
 import { useShallow } from 'zustand/react/shallow';
 import {
   annotationSpanOn,
+  mapSpan,
   type BBox,
   type Block,
   type Segment,
@@ -52,13 +53,23 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
   const hover = useUiStore((s) => (s.hover && blocks.some((b) => b.id === s.hover!.nodeId) ? s.hover : null));
   const active = useUiStore((s) => (s.active && blocks.some((b) => b.id === s.active!.nodeId) ? s.active : null));
   const selection = useUiStore((s) =>
-    s.selection?.side === 'source' && blocks.some((b) => b.id === s.selection!.nodeId) ? s.selection : null,
+    s.selection && blocks.some((b) => b.id === s.selection!.nodeId) ? s.selection : null,
+  );
+  const selectionPreview = useUiStore((s) =>
+    s.selectionPreview?.side === 'target' && blocks.some((b) => b.id === s.selectionPreview!.nodeId)
+      ? s.selectionPreview
+      : null,
   );
   const annotations = useAnnotationStore((s) => s.annotations);
   // Only mapped highlights need translation updates. Background sentences
   // otherwise rerendered every mounted source overlay in the document.
-  const mappedIds = new Set([hover?.nodeId, active?.nodeId,
-    ...annotations.filter((a) => a.side === 'target' && blocks.some((b) => b.id === a.nodeId)).map((a) => a.nodeId)]);
+  const mappedIds = new Set([
+    hover?.nodeId,
+    active?.nodeId,
+    selection?.side === 'target' ? selection.nodeId : undefined,
+    selectionPreview?.nodeId,
+    ...annotations.filter((a) => a.side === 'target' && blocks.some((b) => b.id === a.nodeId)).map((a) => a.nodeId),
+  ]);
   useDocumentStore(useShallow((s) => Object.fromEntries(
     [...mappedIds].filter((id): id is string => !!id).map((id) => [id, s.translations[id]]))));
 
@@ -96,7 +107,7 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
     const [x, y] = toPage(event);
     const block = blockAt(blocks, x, y);
     const offset = block ? sourceOffsetAt(block, x, y) : null;
-    useUiStore.getState().set({ selection: null });
+    useUiStore.getState().set({ selection: null, selectionPreview: null });
     window.getSelection()?.removeAllRanges();
     if (!block || offset === null) return;
     event.preventDefault();
@@ -115,6 +126,11 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
       if (end !== null && end !== current.end) {
         dragRef.current = { ...current, end };
         setDrag(dragRef.current);
+        const s0 = Math.min(current.start, end);
+        const s1 = Math.max(current.start, end);
+        useUiStore.getState().setSelectionPreview(
+          s1 - s0 >= 1 ? { side: 'source', nodeId: current.block.id, span: [s0, s1] } : null,
+        );
       }
     };
     const onUp = (e: globalThis.MouseEvent) => {
@@ -124,6 +140,7 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
       const current = dragRef.current;
       dragRef.current = null;
       setDrag(null);
+      useUiStore.getState().setSelectionPreview(null);
       if (current) finishDrag(current, e);
     };
     window.addEventListener('mousemove', onMove);
@@ -140,13 +157,27 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
       inspectAt(block.id, 'source', start, segmentsOf(block));
       return;
     }
+    let anchor = { x: event.clientX, y: event.clientY };
+    const overlayRect = ref.current?.getBoundingClientRect();
+    const spanRects = sourceSpanRects(block, [start, end]);
+    if (overlayRect && spanRects.length > 0) {
+      const topRect = spanRects[0]!;
+      const minX = Math.min(...spanRects.map((r) => r[0]));
+      const maxX = Math.max(...spanRects.map((r) => r[2]));
+      anchor = {
+        x: overlayRect.left + (((minX + maxX) / 2) - origin[0]) * zoom,
+        y: overlayRect.top + (topRect[1] - origin[1]) * zoom,
+      };
+    }
     useUiStore.getState().set({
+      active: null,
+      selectionPreview: null,
       selection: {
         side: 'source',
         nodeId: block.id,
         span: [start, end],
         text: block.sourceText.slice(start, end),
-        anchor: { x: event.clientX, y: event.clientY },
+        anchor,
       },
     });
   };
@@ -191,15 +222,29 @@ export const SourceOverlay = memo(function SourceOverlay({ blocks, origin, width
     sourceSpanRects(activeBlock, activeSegment.sourceRange).forEach((r, i) => shapes.push(rect(r, `active-${i}`, 'src-active-seg')));
   }
 
-  let selectionSpan: { block: Block; span: Span } | null = null;
+  let selectionSpan: { block: Block; span: Span | null; synced: boolean } | null = null;
   if (drag && drag.start !== drag.end) {
-    selectionSpan = { block: drag.block, span: [Math.min(drag.start, drag.end), Math.max(drag.start, drag.end)] };
-  } else if (selection) {
+    selectionSpan = {
+      block: drag.block,
+      span: [Math.min(drag.start, drag.end), Math.max(drag.start, drag.end)],
+      synced: false,
+    };
+  } else if (selection?.side === 'source') {
     const block = blocks.find((b) => b.id === selection.nodeId);
-    if (block) selectionSpan = { block, span: selection.span };
+    if (block) selectionSpan = { block, span: selection.span, synced: false };
+  } else {
+    const counterpart = selectionPreview ?? (selection?.side === 'target' ? selection : null);
+    if (counterpart) {
+      const block = blocks.find((b) => b.id === counterpart.nodeId);
+      if (block) {
+        const mapped = mapSpan(counterpart.span, 'target', segmentsOf(block));
+        selectionSpan = { block, span: mapped.span, synced: true };
+      }
+    }
   }
   if (selectionSpan) {
-    sourceSpanRects(selectionSpan.block, selectionSpan.span).forEach((r, i) => shapes.push(rect(r, `sel-${i}`, 'src-selection')));
+    const cls = selectionSpan.synced ? 'src-selection synced' : 'src-selection';
+    sourceSpanRects(selectionSpan.block, selectionSpan.span).forEach((r, i) => shapes.push(rect(r, `sel-${i}`, cls)));
   }
 
   return (

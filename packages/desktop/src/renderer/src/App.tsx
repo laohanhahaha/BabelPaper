@@ -24,6 +24,7 @@ import { Notices } from './components/Notices';
 import { IconArrowUp, IconPlus, IconReticle } from './components/icons';
 import { useDocumentTranslation } from './controllers/documentTranslation';
 import { useLayoutPlanning } from './controllers/layoutPlanning';
+import { useTargetSelectionSync } from './controllers/targetSelection';
 
 const CAPSULE_ACCEPT =
   'image/*,.pdf,.csv,.tsv,.xlsx,.docx,.pptx,.json,.yaml,.yml,.xml,.svd,.dts,.dtsi,.md,.txt,.log,.h,.hpp,.c,.cpp,.py,.ts,.js';
@@ -371,6 +372,7 @@ function CenterStage() {
 export function App() {
   const { ready, bootstrapping } = useStartup();
   useShortcuts();
+  useTargetSelectionSync();
   useDocumentTranslation();
   useLayoutPlanning();
   const hasDoc = useDocumentStore((s) => !!s.doc);

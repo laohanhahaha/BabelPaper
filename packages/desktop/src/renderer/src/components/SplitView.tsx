@@ -364,7 +364,10 @@ export function SplitView() {
         ref={targetRef}
         onScroll={onScroll('target')}
         onMouseUp={(e) => captureTargetSelection(e)}
-        onMouseDown={() => useUiStore.getState().selection && useUiStore.getState().set({ selection: null })}
+        onMouseDown={() => {
+          const ui = useUiStore.getState();
+          if (ui.selection || ui.selectionPreview) ui.set({ selection: null, selectionPreview: null });
+        }}
       >
         <div
           className="pane-content virtual"

@@ -10,7 +10,7 @@ import type { OpenedFile } from '../../shared/ipc';
 
 export async function openFile(file: OpenedFile, persistUpload = false, preferredSessionId?: string): Promise<void> {
   clearAllHighlights();
-  useUiStore.getState().set({ selection: null, active: null, hover: null, currentPage: 0 });
+  useUiStore.getState().set({ selection: null, selectionPreview: null, active: null, hover: null, currentPage: 0 });
   useAnnotationStore.getState().load(null);
   if (persistUpload && isWebDevServer) {
     await uploadWebPaper(file.name, file.data);

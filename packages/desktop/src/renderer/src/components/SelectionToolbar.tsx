@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { AnnotationColor, AnnotationKind } from '@babelpaper/core';
 import { useAnnotationStore } from '../store/annotationStore';
 import { useAgentStore } from '../store/agentStore';
@@ -22,7 +23,7 @@ export function annotateSelection(kind: AnnotationKind, color: AnnotationColor =
     revisionId: useDocumentStore.getState().translations[selection.nodeId]?.revisionId,
   });
   window.getSelection()?.removeAllRanges();
-  set({ selection: null });
+  set({ selection: null, selectionPreview: null });
   if (kind === 'note') {
     useAnnotationStore.getState().setEditing(created.id);
     set({ rightOpen: true, rightTab: 'annotations' });
@@ -43,13 +44,15 @@ export function SelectionToolbar() {
     const { width, height } = ref.current.getBoundingClientRect();
     const left = Math.min(window.innerWidth - width - 8, Math.max(8, selection.anchor.x - width / 2));
     const above = selection.anchor.y - height - 14;
-    setPos({ left, top: above > 48 ? above : selection.anchor.y + 18 });
+    const rawTop = above > 54 ? above : selection.anchor.y + 18;
+    const top = Math.min(window.innerHeight - height - 8, Math.max(8, rawTop));
+    setPos({ left, top });
   }, [selection]);
 
   useEffect(() => {
     if (!selection) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') useUiStore.getState().set({ selection: null });
+      if (e.key === 'Escape') useUiStore.getState().set({ selection: null, selectionPreview: null });
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -57,11 +60,11 @@ export function SelectionToolbar() {
 
   if (!selection) return null;
 
-  return (
+  const toolbar = (
     <div
       ref={ref}
       className="selection-toolbar liquid-glass"
-      style={pos ? { left: pos.left, top: pos.top } : { visibility: 'hidden' }}
+      style={pos ? { left: pos.left, top: pos.top } : { left: 0, top: 0, visibility: 'hidden' }}
       onMouseDown={(e) => e.preventDefault()}
     >
       <button
@@ -75,7 +78,7 @@ export function SelectionToolbar() {
             '',
           );
           window.getSelection()?.removeAllRanges();
-          useUiStore.getState().set({ selection: null, agentSheetOpen: true });
+          useUiStore.getState().set({ selection: null, selectionPreview: null, agentSheetOpen: true });
         }}
       >
         <IconSparkle size={13} /> 问 Agent
@@ -110,7 +113,7 @@ export function SelectionToolbar() {
         title="复制"
         onClick={() => {
           void navigator.clipboard.writeText(selection.text);
-          useUiStore.getState().set({ selection: null });
+          useUiStore.getState().set({ selection: null, selectionPreview: null });
         }}
       >
         <IconCopy />
@@ -120,11 +123,13 @@ export function SelectionToolbar() {
         title="重译这段"
         onClick={() => {
           if (docId) void engine.retranslate(docId, selection.nodeId);
-          useUiStore.getState().set({ selection: null });
+          useUiStore.getState().set({ selection: null, selectionPreview: null });
         }}
       >
         <IconRefresh />
       </button>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(toolbar, document.body) : toolbar;
 }
