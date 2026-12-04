@@ -71,39 +71,9 @@ library/
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-  subgraph Renderer["Renderer (React 19 + Zustand + pdf.js)"]
-    Home["启动页 / 项目选择"]
-    Reader["双栏 PDF / 译文阅读器"]
-    AgentUI["Document Agent 面板与附件上传"]
-    SearchUI["FTS5 / 符号检索弹窗"]
-  end
+> **四层安全隔离架构**：渲染层（React 19 + pdf.js）零明文密钥，经 `MessagePort v2` 与 `127.0.0.1` 令牌鉴权 SSE 桥调度独立 Node 24 核心引擎 `@babelpaper/engine`（4 路 Hybrid RRF 混合检索 + 自适应三层多 Agent 运行时），数据全部本地 `node:sqlite` 托管留存。
 
-  subgraph IPC["本机通信层"]
-    Port["MessagePort (v2 实时翻译协议)"]
-    LocalAPI["Localhost 127.0.0.1 HTTP/SSE 桥\n(随机端口 · 256-bit 令牌校验 · HTTP 206 Range)"]
-  end
-
-  subgraph Engine["@babelpaper/engine (Electron utilityProcess / Node 24)"]
-    Harness["DocumentHarness / DocumentSession"]
-    Agent["DocumentAgent (自适应三层多 Agent + 表格溯源沙箱 + 上下文管理)"]
-    FTS["SearchIndex & hybridSearch\n(FTS5 + 符号表 + 向量 4路 RRF + 覆盖重排)"]
-    Search["多源学术文献 & 联网搜索适配器"]
-    Attach["多格式解析与只读 SQLite 表格查询"]
-    Lib["ManagedLibrary"]
-  end
-
-  Renderer <--> Port <--> Harness
-  Renderer <--> LocalAPI <--> Agent
-  LocalAPI <--> Lib
-  Agent --> Harness
-  Agent --> FTS
-  Agent --> Search
-  Agent --> Attach
-  Harness --> FTS
-  Harness --> Lib
-```
+![BabelPaper 系统架构图](docs/images/system-architecture.png)
 
 ---
 
