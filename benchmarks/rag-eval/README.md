@@ -29,9 +29,9 @@ pnpm eval:rag:agentic -- --suite financebench --limit 15 \
   --provider deepseek --model deepseek-chat --api-key <KEY> \
   --judge --concurrency 2
 
-# Any OpenAI / Gemini / Anthropic / OpenAI-compatible endpoint works:
+# Any OpenAI / Gemini / Anthropic / OpenAI-compatible endpoint works (with optional --fast priority tier & --tag report isolation):
 pnpm eval:rag:agentic -- --suite financebench --limit 15 \
-  --provider openai --model gpt-4o-mini --api-key <KEY> --judge
+  --provider openai --model gpt-4o-mini --api-key <KEY> --fast --judge --tag gpt-fast
 
 # Resume an interrupted Layer B run from checkpoint:
 pnpm eval:rag:agentic -- --suite financebench --limit 15 --provider deepseek --resume

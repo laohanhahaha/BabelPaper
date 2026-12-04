@@ -347,7 +347,7 @@ Reply ONLY with a single JSON object: {"score": 1 | 0.5 | 0, "verdict": "correct
     system,
     user,
     reasoningEffort: 'low',
-    maxOutputTokens: 512,
+    maxOutputTokens: 2048,
     timeoutMs: 60_000,
     signal: effectiveSignal,
     onText: (delta) => {

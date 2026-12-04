@@ -74,6 +74,10 @@ const isolatedAuthContext = {
   fileExists: async () => false,
 };
 
+function isDeepSeekFlashModelId(modelId: string): boolean {
+  return /^deepseek-(?:v[\d.]+-)?flash(?:$|-)/i.test(modelId.trim());
+}
+
 async function buildModels(profile: ModelProfile): Promise<{ models: Models; model: Model<Api> }> {
   const pi = await import('@earendil-works/pi-ai');
   const models = pi.createModels({ authContext: isolatedAuthContext });
@@ -86,7 +90,7 @@ async function buildModels(profile: ModelProfile): Promise<{ models: Models; mod
     const stepFun = profile.provider === 'stepfun' || ['api.stepfun.com', 'api.stepfun.ai'].includes(new URL(profile.baseUrl).hostname);
     const deepSeek = profile.provider === 'deepseek' || new URL(profile.baseUrl).hostname === 'api.deepseek.com';
     const step5 = stepFun && profile.model === 'step-5-preview';
-    const deepSeekFlash = deepSeek && profile.model === 'deepseek-flash';
+    const deepSeekFlash = deepSeek && isDeepSeekFlashModelId(profile.model);
     const model: Model<'openai-completions'> = {
       id: profile.model,
       name: profile.model,
@@ -553,7 +557,7 @@ export class PiModelDriver implements ModelDriver {
   }
 
   private isDeepSeekFlash(): boolean {
-    return this.piModel.id === 'deepseek-flash' && this.isDeepSeekProvider();
+    return isDeepSeekFlashModelId(this.piModel.id) && this.isDeepSeekProvider();
   }
 
   private toResult(

@@ -491,7 +491,9 @@ async function main(): Promise<void> {
     const isTextOnlyModel = /\bdeepseek-(?:chat|reasoner)\b/i.test(modelLabel);
     const disableVision =
       args['no-vision'] === '1' ? true : args['enable-vision'] === '1' ? false : isTextOnlyModel;
-    const checkpointPath = join(resultsDir, `${stamp}-agentic-checkpoint.jsonl`);
+    const runTag = (args.tag ?? '').trim().replace(/[^a-z0-9._-]/gi, '-');
+    const agenticStamp = runTag ? `${stamp}-${runTag}` : stamp;
+    const checkpointPath = join(resultsDir, `${agenticStamp}-agentic-checkpoint.jsonl`);
 
     console.log(
       `[rag-eval] Running Layer B Agentic "${dataset.name}" (${dataset.documents.length} PDFs, ${dataset.questions.length} questions, model=${modelLabel}, maxTurns=${maxTurns}, vision=${disableVision ? 'off' : 'on'}, concurrency=${concurrency}, judge=${judgeDriver ? 'on' : 'off'})...`,
@@ -520,8 +522,8 @@ async function main(): Promise<void> {
     });
 
     const mdB = formatAgenticMarkdownReport(agenticReport);
-    const jsonOutB = join(resultsDir, `${stamp}-agentic-report.json`);
-    const mdOutB = join(resultsDir, `${stamp}-agentic-report.md`);
+    const jsonOutB = join(resultsDir, `${agenticStamp}-agentic-report.json`);
+    const mdOutB = join(resultsDir, `${agenticStamp}-agentic-report.md`);
     writeFileSync(jsonOutB, JSON.stringify(agenticReport, null, 2), 'utf8');
     writeFileSync(mdOutB, mdB, 'utf8');
 

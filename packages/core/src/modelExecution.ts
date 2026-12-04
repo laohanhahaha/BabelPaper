@@ -94,7 +94,7 @@ export function inferModelCapabilities(provider: string, modelId: string): Infer
   if (p === 'stepfun' || /step-5/.test(id)) {
     return { effortPreset: 'low-high', contextWindowTokens: 1_024_000, supportsServiceTier: false };
   }
-  if (/deepseek-flash/.test(id)) {
+  if (/deepseek-(?:v[\d.]+-)?flash/.test(id)) {
     return { effortPreset: 'off-low-high', contextWindowTokens: 1_048_576, supportsServiceTier: false };
   }
   if (p === 'deepseek' || /deepseek-(reasoner|r1)/.test(id)) {
