@@ -14,7 +14,8 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { AgentStore } from '../agent/AgentStore';
-import type { LibraryDocumentStats, LibraryStats } from '../agent/types';
+import type { LibraryDocumentStats, LibrarySearchHit, LibrarySearchResult, LibraryStats } from '../agent/types';
+import { SearchIndex } from '../index/SearchIndex';
 import { sha256 } from '../util';
 
 export interface ManagedLibraryOptions {
@@ -201,6 +202,67 @@ export class ManagedLibrary {
     const pdfPath = this.sourcePdfPath(docId);
     if (!existsSync(pdfPath)) return null;
     return new Uint8Array(readFileSync(pdfPath));
+  }
+
+  /** Searches across all indexed managed documents in `library.sqlite` using each document's persisted SQLite FTS5 + symbol index. */
+  searchLibrary(
+    query: string,
+    options: { mode?: 'auto' | 'exact' | 'symbol'; maxResults?: number; maxPerDoc?: number; tag?: string } = {},
+  ): LibrarySearchResult {
+    const trimmed = query.trim();
+    const mode = options.mode ?? 'auto';
+    const maxResults = Math.max(1, Math.min(80, Math.trunc(options.maxResults ?? 30)));
+    const maxPerDoc = Math.max(1, Math.min(10, Math.trunc(options.maxPerDoc ?? 4)));
+    const tagFilter = options.tag?.trim().toLowerCase() || '';
+
+    const allDocs = this.store.listWorkspaceTree().filter((doc) => {
+      if (!tagFilter) return true;
+      return (doc.tags ?? []).some((t) => t.toLowerCase() === tagFilter);
+    });
+
+    if (!trimmed) {
+      return { query: trimmed, mode, totalDocs: allDocs.length, indexedDocs: 0, matches: [] };
+    }
+
+    let indexedDocs = 0;
+    const hits: LibrarySearchHit[] = [];
+
+    for (const doc of allDocs) {
+      const idxPath = join(this.docDir(doc.docId), 'search.sqlite');
+      if (!existsSync(idxPath)) continue;
+      let index: SearchIndex | null = null;
+      try {
+        index = SearchIndex.open(idxPath);
+        if (index.getIndexedPages().size <= 0) continue;
+        indexedDocs += 1;
+        const found = index.search(trimmed, { mode, maxResults: maxPerDoc });
+        for (const match of found) {
+          hits.push({
+            docId: doc.docId,
+            title: doc.title,
+            fileName: doc.fileName,
+            pageIndex: match.pageIndex,
+            heading: match.heading,
+            snippet: match.snippet,
+            matchCount: match.matchCount,
+            score: match.score,
+          });
+        }
+      } catch {
+        // Ignore locked or uninitialized index on a sibling document.
+      } finally {
+        index?.close();
+      }
+    }
+
+    hits.sort((a, b) => b.score - a.score || b.matchCount - a.matchCount || a.pageIndex - b.pageIndex);
+    return {
+      query: trimmed,
+      mode,
+      totalDocs: allDocs.length,
+      indexedDocs,
+      matches: hits.slice(0, maxResults),
+    };
   }
 
   /** Removes a document from workspace or completely purges its managed folder + SQLite records. */

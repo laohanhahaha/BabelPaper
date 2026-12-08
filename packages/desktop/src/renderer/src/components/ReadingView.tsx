@@ -867,8 +867,15 @@ export function ReadingView() {
         if (manualRef.current) manualRef.current.scrollTop = p;
       },
     });
+    const savedPage = useUiStore.getState().currentPage;
     restoreAnchor();
-    reportManualScroll(true);
+    if (savedPage > 0) {
+      requestAnimationFrame(() => {
+        if (!scrollToPage(savedPage)) reportManualScroll(true);
+      });
+    } else {
+      reportManualScroll(true);
+    }
     return () => {
       const el = manualRef.current;
       rememberAnchor(el ? (rows.current.find((r) => r.bottom >= el.scrollTop + el.clientHeight / 3)?.nodeId ?? null) : null);

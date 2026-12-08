@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { normalizeModelExecutionLimits, normalizeContextWindowTokens } from '@babelpaper/core';
 import {
   DEFAULT_DARK_BRIGHTNESS,
+  DEFAULT_EMBEDDING_SETTINGS,
   DEFAULT_LIGHT_BRIGHTNESS,
   DEFAULT_SEARCH_SETTINGS,
   DEFAULT_SETTINGS,
@@ -11,7 +12,7 @@ import {
   type ApiKeyStatus,
   type AppSettings,
 } from '../shared/ipc';
-import { isValidKeyScope } from '../shared/providerResolution';
+import { isValidKeyScope, normalizeEmbeddingSettings } from '../shared/providerResolution';
 
 const settingsPath = () => join(app.getPath('userData'), 'settings.json');
 const secretsPath = () => join(app.getPath('userData'), 'secrets.json');
@@ -40,21 +41,27 @@ function withoutBudget(model: AppSettings['model']): AppSettings['model'] {
 
 export function loadSettings(): AppSettings {
   const stored = readJson<Partial<AppSettings>>(settingsPath(), {});
+  const libraryDir = typeof stored.libraryDir === 'string' && stored.libraryDir.trim() ? stored.libraryDir.trim() : undefined;
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
     model: withoutBudget({ ...DEFAULT_SETTINGS.model, ...stored.model }),
     search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
+    embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
+    libraryDir,
     lightBrightness: clampBrightness(stored.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS),
     darkBrightness: clampBrightness(stored.darkBrightness, DEFAULT_DARK_BRIGHTNESS),
   };
 }
 
 export function saveSettings(settings: AppSettings): void {
+  const libraryDir = typeof settings.libraryDir === 'string' && settings.libraryDir.trim() ? settings.libraryDir.trim() : undefined;
   writeJson(settingsPath(), {
     ...settings,
     model: withoutBudget(settings.model),
     search: { ...DEFAULT_SEARCH_SETTINGS, ...settings.search },
+    embedding: normalizeEmbeddingSettings(settings.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
+    libraryDir,
     lightBrightness: clampBrightness(settings.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS),
     darkBrightness: clampBrightness(settings.darkBrightness, DEFAULT_DARK_BRIGHTNESS),
   });

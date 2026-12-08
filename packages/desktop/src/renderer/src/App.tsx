@@ -8,6 +8,7 @@ import { createEngine } from './engine';
 import { openFile, openPdf } from './actions';
 import { babel, hasEngineApi, initEngineApi, isWebDevServer, readDroppedFile, resetWebEngineCache } from './platform';
 import { goBack, gotoPage } from './controllers/navigation';
+import { saveReadingProgress } from './controllers/readingProgress';
 import { annotateSelection, SelectionToolbar } from './components/SelectionToolbar';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
@@ -74,6 +75,57 @@ function useStartup(): { ready: boolean; bootstrapping: boolean } {
     void startOpen();
   }, []);
 
+  // Listen for OS file-association / second-instance PDF open requests while running.
+  useEffect(() => {
+    if (!babel.onOpenFile) return;
+    return babel.onOpenFile((file) => {
+      void openFile(file, true);
+    });
+  }, []);
+
+  // Persist per-document reading page, zoom, and layout mode (debounced) so reopening restores exact position.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedulePersist = () => {
+      const docState = useDocumentStore.getState();
+      if (!docState.doc || docState.loading) return;
+      const docId = docState.doc.docId;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        const latestDoc = useDocumentStore.getState();
+        if (!latestDoc.doc || latestDoc.loading || latestDoc.doc.docId !== docId) return;
+        const ui = useUiStore.getState();
+        saveReadingProgress(docId, {
+          pageIndex: ui.currentPage,
+          zoom: ui.zoom,
+          fitWidth: ui.fitWidth,
+          layoutMode: ui.layoutMode,
+        });
+        if (hasEngineApi) {
+          const existing = useAgentStore.getState().projects.find((p) => p.docId === docId);
+          if (existing && (existing.lastPage ?? 0) !== ui.currentPage) {
+            void useAgentStore.getState().updateProjectMeta(docId, { lastPage: ui.currentPage });
+          }
+        }
+      }, 250);
+    };
+    const unsubUi = useUiStore.subscribe((state, prev) => {
+      if (
+        state.currentPage !== prev.currentPage ||
+        state.zoom !== prev.zoom ||
+        state.fitWidth !== prev.fitWidth ||
+        state.layoutMode !== prev.layoutMode
+      ) {
+        schedulePersist();
+      }
+    });
+    return () => {
+      unsubUi();
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
   // In web dev mode, honour `?page=<1-based>` as soon as pages are loaded.
   useEffect(() => {
     if (!isWebDevServer) return;
@@ -108,6 +160,9 @@ function useShortcuts(): void {
       if (mod && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void openPdf();
+      } else if (hasEngineApi && mod && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'k')) {
+        e.preventDefault();
+        ui.set({ searchOpen: true });
       } else if (e.key === 'Escape' && !ui.settingsOpen && !ui.searchOpen && !ui.selection) {
         if (ui.agentSheetOpen) {
           e.preventDefault();
@@ -118,9 +173,6 @@ function useShortcuts(): void {
         }
       } else if (!hasDoc) {
         return;
-      } else if (hasEngineApi && mod && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'k')) {
-        e.preventDefault();
-        ui.set({ searchOpen: true });
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         if (ui.workspaceMode === 'reader') {

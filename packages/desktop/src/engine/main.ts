@@ -15,15 +15,17 @@ import {
   DocumentAgent,
   DocumentHarness,
   FakeModelDriver,
+  HttpEmbeddingProvider,
   ManagedLibrary,
   type EngineConfig,
   type HarnessClient,
 } from '@babelpaper/engine';
+import type { ResolvedEmbeddingRuntimeConfig } from '../shared/providerResolution';
 import { startLocalApiServer, type LocalApiHandle } from './localApiServer';
 
 export type HostMessage =
   | { type: 'init'; projectsDir: string; libraryDir: string; fakeModel: boolean }
-  | { type: 'configure'; config: EngineConfig }
+  | { type: 'configure'; config: EngineConfig; embedding?: ResolvedEmbeddingRuntimeConfig | null }
   | { type: 'connect' }
   | { type: 'evidenceResult'; requestId: string; result?: RenderedEvidence; error?: string }
   /** Settle in-flight attempts, close the project databases and exit. */
@@ -155,15 +157,27 @@ process.parentPort.on('message', (event) => {
     }
     case 'configure': {
       const electronFetch = net.fetch as unknown as typeof globalThis.fetch;
-      const cfg: EngineConfig = message.config.searchConfig
-        ? {
-            ...message.config,
-            searchConfig: {
-              ...message.config.searchConfig,
-              fetch: electronFetch,
-            },
-          }
-        : message.config;
+      const embeddingProvider = message.embedding
+        ? new HttpEmbeddingProvider({
+            protocol: message.embedding.protocol,
+            baseUrl: message.embedding.baseUrl,
+            model: message.embedding.model,
+            apiKey: message.embedding.apiKey,
+            fetch: electronFetch,
+          })
+        : null;
+      const cfg: EngineConfig = {
+        ...message.config,
+        embeddingProvider,
+        ...(message.config.searchConfig
+          ? {
+              searchConfig: {
+                ...message.config.searchConfig,
+                fetch: electronFetch,
+              },
+            }
+          : {}),
+      };
       pendingConfig = cfg;
       harness?.configure(cfg);
       break;

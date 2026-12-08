@@ -979,6 +979,97 @@ export class DocumentSession {
     this.pump();
   }
 
+  /**
+   * Commits a user's manual edit to a block (or single sentence inside it) as a
+   * persisted revision in `project.babel`, re-anchoring target-side annotations
+   * and bumping generation so any stale in-flight model stream cannot overwrite it.
+   */
+  editTranslation(nodeId: NodeId, text: string, segmentIndex?: number): void {
+    const block = this.blocks.get(nodeId);
+    if (!block || !isTranslatable(block.kind)) {
+      throw new Error('找不到可编辑的段落');
+    }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      throw new Error('译文内容不能为空');
+    }
+
+    const existingJob = this.queue.get(nodeId);
+    if (existingJob) {
+      this.queue.delete(nodeId);
+      this.finishQueuedJob(existingJob, 'cancelled');
+    }
+    const generation = (this.generations.get(nodeId) ?? 0) + 1;
+    this.generations.set(nodeId, generation);
+    const running = this.inflight.get(nodeId);
+    if (running) {
+      running.controller.abort();
+      this.inflight.delete(nodeId);
+      this.orphans.add(running);
+    }
+
+    const oldId = this.activeRevisions.get(nodeId);
+    const oldRev = oldId ? this.store.getRevision(oldId) : null;
+    const oldSegments = oldId ? this.store.getSegments(oldId) : [];
+
+    let nextSegments: Segment[];
+    if (segmentIndex !== undefined && oldSegments.some((s) => s.index === segmentIndex)) {
+      nextSegments = oldSegments.map((seg) =>
+        seg.index === segmentIndex
+          ? { ...seg, inlines: [{ type: 'text' as const, text: trimmed }] }
+          : seg,
+      );
+    } else {
+      nextSegments = [
+        {
+          index: 0,
+          sourceRange: [0, block.sourceText.length],
+          inlines: [{ type: 'text', text: trimmed }],
+        },
+      ];
+    }
+
+    const revisionId = newId();
+    this.commit((emit) => {
+      this.store.setHeadGeneration(nodeId, generation);
+      const stale = this.store.findCandidate(nodeId, generation - 1);
+      if (stale) this.store.setRevisionStatus(stale.revisionId, 'discarded');
+      this.store.insertRevision({
+        revisionId,
+        nodeId,
+        sourceRevision: oldRev?.sourceRevision ?? 1,
+        generation,
+        status: 'candidate',
+        inputHash: hashOf([nodeId, nextSegments, 'manual-edit-v1']),
+        promptVersion: oldRev?.promptVersion ?? PROMPT_VERSION,
+        provider: 'manual',
+        model: 'manual-edit',
+        plan: oldRev?.plan ?? '[]',
+      });
+      for (const seg of nextSegments) {
+        this.store.insertSegment(revisionId, seg);
+      }
+      this.store.activateRevision(nodeId, revisionId);
+      emit({ type: 'blockCommitted', docId: this.docId, nodeId, segments: nextSegments, revisionId });
+      for (const annotation of this.store.getAnnotations(nodeId)) {
+        if (annotation.side !== 'target') continue;
+        const updated = {
+          ...annotation,
+          span: mapSpan(annotation.sourceSpan ?? null, 'source', nextSegments).span,
+          revisionId,
+          reanchored: true,
+        };
+        this.store.saveAnnotation(updated);
+        emit({ type: 'annotationSaved', docId: this.docId, annotation: updated });
+      }
+    });
+
+    this.activeRevisions.set(nodeId, revisionId);
+    this.states.set(nodeId, 'committed');
+    this.completedLayoutRevision = null;
+    this.publishActivity();
+  }
+
   /** Keep queued work for resume, and prevent viewport/settings changes from undoing a user pause. */
   cancel(): void {
     this.store.setUserPaused(true);

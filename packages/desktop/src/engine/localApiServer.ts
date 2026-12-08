@@ -19,10 +19,13 @@ import {
   DocumentHarness,
   ManagedLibrary,
   ProjectStore,
+  buildPrintablePagesFromBlocks,
+  buildPrintableTranslationHtml,
   pdfLoader,
   summarizeAttachmentBytes,
   type AgentRunRequest,
   type MemoryLayer,
+  type PdfExportMode,
   type PresentationTheme,
   type SaveCustomSkillInput,
   type UpsertMemoryInput,
@@ -154,6 +157,55 @@ export async function startLocalApiServer(deps: {
         return;
       }
 
+      if (req.method === 'GET' && path === '/api/web/library/search') {
+        const q = url.searchParams.get('q') ?? '';
+        const modeParam = url.searchParams.get('mode');
+        const mode = modeParam === 'exact' || modeParam === 'symbol' ? modeParam : 'auto';
+        const limit = Math.max(1, Math.min(80, Number(url.searchParams.get('limit') ?? 30)));
+        const tag = url.searchParams.get('tag') ?? undefined;
+        sendJson(res, 200, library.searchLibrary(q, { mode, maxResults: limit, tag }));
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/import') {
+        const rawName = basename(url.searchParams.get('name') ?? 'document.pdf') || 'document.pdf';
+        const fileName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+        const data = new Uint8Array(await readBody(req));
+        if (data.byteLength === 0) {
+          sendJson(res, 400, { error: 'Empty PDF payload' });
+          return;
+        }
+        const imported = library.importPdfBytes(data);
+        const existing = store.getDocument(imported.docId);
+        let pageCount = existing?.pageCount ?? 0;
+        let title = existing?.title || fileName.replace(/\.pdf$/i, '');
+        if (!existing || pageCount <= 0) {
+          try {
+            const loaded = await pdfLoader.load(data, fileName);
+            pageCount = loaded.pages.length;
+            if (!existing?.title && loaded.title?.trim()) title = loaded.title.trim();
+          } catch {
+            // Keep imported PDF persisted even if metadata sniffing fails.
+          }
+        }
+        store.upsertDocument({
+          docId: imported.docId,
+          fileName: existing?.fileName || fileName,
+          title,
+          source: existing?.source ?? 'upload',
+          pageCount,
+          sizeBytes: data.byteLength,
+        });
+        sendJson(res, 200, {
+          docId: imported.docId,
+          title,
+          pageCount,
+          deduplicated: imported.deduplicated,
+          projects: store.listWorkspaceTree(),
+        });
+        return;
+      }
+
       if (req.method === 'GET' && path === '/api/web/workspace') {
         sendJson(res, 200, { projects: store.listWorkspaceTree() });
         return;
@@ -171,6 +223,126 @@ export async function startLocalApiServer(deps: {
             return;
           }
           servePdfWithRange(req, res, pdfPath);
+          return;
+        }
+
+        if (req.method === 'GET' && sub === 'print-html') {
+          const modeParam = url.searchParams.get('mode');
+          const mode: PdfExportMode = modeParam === 'bilingual' ? 'bilingual' : 'target';
+          const onlyTranslated = url.searchParams.get('onlyTranslated') !== '0';
+          const autoPrint = url.searchParams.get('autoprint') === '1';
+          const pagesParam = url.searchParams.get('pages');
+          const pageFilter = pagesParam
+            ? new Set(
+                pagesParam
+                  .split(',')
+                  .map((s) => Math.trunc(Number(s.trim())))
+                  .filter((n) => Number.isInteger(n) && n >= 0),
+              )
+            : undefined;
+
+          const docMeta = store.getDocument(docId);
+          const activeSession = harness.getSession(docId);
+          let title = docMeta?.title ?? docId;
+          let fileName = docMeta?.fileName ?? `${docId}.pdf`;
+          let totalPages = docMeta?.pageCount ?? 0;
+          let blocks: import('@babelpaper/core').Block[] = [];
+          const segmentsByNodeId = new Map<string, readonly import('@babelpaper/core').Segment[]>();
+          const figureImagesByNodeId = new Map<string, string>();
+          let glossary: Array<{ source: string; target: string }> = [];
+          let annotations: Array<{ quote: string; note?: string; pageIndex?: number }> = [];
+
+          if (activeSession) {
+            const snap = activeSession.snapshot();
+            title = docMeta?.title || snap.doc.title || title;
+            totalPages = snap.pages.length || totalPages;
+            blocks = snap.pageBlocks.flatMap((pb) => pb ?? []);
+            for (const [nodeId, tr] of Object.entries(snap.translations)) {
+              if (tr.segments.length > 0) segmentsByNodeId.set(nodeId, tr.segments);
+            }
+            glossary = snap.glossary.map((g) => ({ source: g.source, target: g.target }));
+            annotations = snap.annotations.map((a) => ({
+              quote: a.quote,
+              note: a.note,
+              pageIndex: activeSession.getBlock(a.nodeId)?.pageIndex,
+            }));
+
+            // Embed cropped original figures/tables/formulas (capped at 24 crops for fast responsive PDF printing).
+            const pageDims = new Map(snap.pages.map((p) => [p.index, p]));
+            let cropped = 0;
+            for (const b of blocks) {
+              if (cropped >= 24) break;
+              if (pageFilter && !pageFilter.has(b.pageIndex)) continue;
+              if (b.kind !== 'figure' && b.kind !== 'table' && b.kind !== 'equation') continue;
+              const pageInfo = pageDims.get(b.pageIndex);
+              if (!pageInfo || pageInfo.width <= 0 || pageInfo.height <= 0) continue;
+              const [bx0, by0, bx1, by1] = b.bbox;
+              const x0 = Math.max(0, Math.min(1, bx0 / pageInfo.width));
+              const y0 = Math.max(0, Math.min(1, by0 / pageInfo.height));
+              const x1 = Math.max(x0 + 0.02, Math.min(1, bx1 / pageInfo.width));
+              const y1 = Math.max(y0 + 0.02, Math.min(1, by1 / pageInfo.height));
+              try {
+                const img = await activeSession.previewPageImage(b.pageIndex, [x0, y0, x1, y1]);
+                if (img?.data) {
+                  figureImagesByNodeId.set(b.id, `data:${img.mimeType || 'image/png'};base64,${img.data}`);
+                  cropped++;
+                }
+              } catch {
+                // Skip figure crop failure cleanly.
+              }
+            }
+          } else {
+            const dbFile = join(library.docDir(docId), 'project.babel');
+            if (existsSync(dbFile)) {
+              const ps = ProjectStore.open(dbFile);
+              try {
+                const proj = ps.getProject();
+                if (proj) {
+                  title = docMeta?.title || proj.title || title;
+                  fileName = docMeta?.fileName || proj.fileName || fileName;
+                  totalPages = proj.pageCount || totalPages;
+                }
+                blocks = ps.getBlocks();
+                for (const [nodeId, segs] of ps.getActiveSegmentsByNode()) {
+                  segmentsByNodeId.set(nodeId, segs);
+                }
+                glossary = ps.getGlossary().map((g) => ({ source: g.source, target: g.target }));
+                const blocksById = new Map(blocks.map((b) => [b.id, b]));
+                annotations = ps.getAnnotations().map((a) => ({
+                  quote: a.quote,
+                  note: a.note,
+                  pageIndex: blocksById.get(a.nodeId)?.pageIndex,
+                }));
+              } finally {
+                ps.close();
+              }
+            }
+          }
+
+          const printablePages = buildPrintablePagesFromBlocks({
+            blocks,
+            segmentsByNodeId,
+            onlyTranslated,
+            pageFilter: pageFilter && pageFilter.size > 0 ? pageFilter : undefined,
+            figureImagesByNodeId,
+          });
+          const html = buildPrintableTranslationHtml({
+            title,
+            fileName,
+            mode,
+            totalPages: Math.max(totalPages, printablePages.length),
+            onlyTranslated,
+            pages: printablePages,
+            glossary,
+            annotations,
+            autoPrint,
+          });
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(html);
           return;
         }
 
@@ -223,8 +395,13 @@ export async function startLocalApiServer(deps: {
         }
 
         if (req.method === 'PATCH' && !sub) {
-          const body = JSON.parse((await readBody(req)).toString('utf8')) as { title?: string };
-          if (body.title?.trim()) store.renameDocument(docId, body.title.trim());
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            title?: string;
+            pinned?: boolean;
+            tags?: string[];
+            lastPage?: number;
+          };
+          store.updateDocumentMeta(docId, body);
           sendJson(res, 200, { projects: store.listWorkspaceTree() });
           return;
         }

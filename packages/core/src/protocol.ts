@@ -114,6 +114,8 @@ export interface EngineClient {
   /** Legacy viewport hints are ignored; scrolling does not change translation work. */
   reprioritize(docId: string, visible: NodeId[], nearby: NodeId[]): Promise<void>;
   retranslate(docId: string, nodeId: NodeId): Promise<void>;
+  /** Saves a manual user edit to a translated block (or specific sentence index) as a committed revision. */
+  editTranslation?(docId: string, nodeId: NodeId, text: string, segmentIndex?: number): Promise<void>;
   /** Pauses queued work until resume; current requests finish and committed blocks are kept. */
   cancel(docId: string): Promise<void>;
   /** Continues a user pause or work paused by an auth or quota problem. */

@@ -9,7 +9,25 @@ import {
   type ModelEffortPreset,
   type ModelServiceTier,
 } from '@babelpaper/core';
-import type { ModelSettings, ProviderId, ProviderProfile, SavedModelEntry } from './ipc';
+import {
+  DEFAULT_EMBEDDING_SETTINGS,
+  type EmbeddingKeyMode,
+  type EmbeddingProtocol,
+  type EmbeddingSettings,
+  type ModelSettings,
+  type ProviderId,
+  type ProviderProfile,
+  type SavedModelEntry,
+} from './ipc';
+
+export const EMBEDDING_KEY_SCOPE = 'embedding:api';
+
+export interface ResolvedEmbeddingRuntimeConfig {
+  protocol: EmbeddingProtocol;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+}
 
 export interface ResolvedActiveModelConfig {
   /** Keychain scope string passed to `getApiKey(keyScope)`. */
@@ -78,6 +96,72 @@ function findActiveInProfiles(
   }
 
   return { profile: profiles[0]!, entry: profiles[0]!.models[0] };
+}
+
+export function normalizeEmbeddingSettings(input?: Partial<EmbeddingSettings> | null): EmbeddingSettings {
+  const protocol: EmbeddingProtocol = input?.protocol === 'gemini' ? 'gemini' : 'openai';
+  const keyMode: EmbeddingKeyMode =
+    input?.keyMode === 'inherit' || input?.keyMode === 'none' || input?.keyMode === 'dedicated'
+      ? input.keyMode
+      : DEFAULT_EMBEDDING_SETTINGS.keyMode;
+  return {
+    enabled: Boolean(input?.enabled),
+    protocol,
+    baseUrl: typeof input?.baseUrl === 'string' ? input.baseUrl.trim() : DEFAULT_EMBEDDING_SETTINGS.baseUrl,
+    model: typeof input?.model === 'string' ? input.model.trim() : DEFAULT_EMBEDDING_SETTINGS.model,
+    keyMode,
+  };
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1' || parsed.hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export function resolveEmbeddingRuntimeConfig(
+  embedding: Partial<EmbeddingSettings> | undefined,
+  model: ModelSettings,
+  getKey: (scope: string) => string | null,
+  options: { requireEnabled?: boolean } = {},
+): ResolvedEmbeddingRuntimeConfig | null {
+  const normalized = normalizeEmbeddingSettings(embedding);
+  if ((options.requireEnabled ?? true) && !normalized.enabled) return null;
+  if (!normalized.model) return null;
+
+  const active = resolveActiveModelConfig(model);
+  let baseUrl = normalized.baseUrl;
+  if (!baseUrl) {
+    if (normalized.protocol === 'gemini') {
+      baseUrl = 'https://generativelanguage.googleapis.com/v1beta';
+    } else if (normalized.keyMode === 'inherit' && active.baseUrl) {
+      baseUrl = active.baseUrl;
+    } else {
+      baseUrl = 'https://api.openai.com/v1';
+    }
+  }
+  if (!/^https?:\/\//i.test(baseUrl)) return null;
+
+  let apiKey: string | undefined;
+  if (normalized.keyMode === 'dedicated') {
+    apiKey = getKey(EMBEDDING_KEY_SCOPE)?.trim() || undefined;
+  } else if (normalized.keyMode === 'inherit') {
+    apiKey = getKey(active.keyScope)?.trim() || undefined;
+  }
+
+  if (normalized.keyMode !== 'none' && !apiKey && !isLoopbackUrl(baseUrl)) {
+    return null;
+  }
+
+  return {
+    protocol: normalized.protocol,
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    model: normalized.model,
+    apiKey,
+  };
 }
 
 export function resolveActiveModelConfig(model: ModelSettings): ResolvedActiveModelConfig {

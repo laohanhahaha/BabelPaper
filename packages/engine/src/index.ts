@@ -123,6 +123,14 @@ export {
   type SaveCustomSkillInput,
 } from './agent/skillEngine';
 export {
+  buildPrintablePagesFromBlocks,
+  buildPrintableTranslationHtml,
+  type PdfExportMode,
+  type PrintableBlock,
+  type PrintablePage,
+  type PrintableTranslationInput,
+} from './export/bilingualPrintHtml';
+export {
   buildPresentationSpecFromWalkthrough,
   generatePptxBuffer,
   parsePresentationArtifact,
@@ -195,6 +203,8 @@ export type {
   EvidenceMethod,
   FigureCropSpec,
   LibraryDocumentStats,
+  LibrarySearchHit,
+  LibrarySearchResult,
   LibraryStats,
   MemoryLayer,
   MemoryRecallResult,

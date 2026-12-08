@@ -12,8 +12,17 @@ import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore, useEngine } from '../store/documentStore';
 import { useUiStore, type RightTab } from '../store/uiStore';
 import { useSettingsStore } from '../store/settingsStore';
-import { fetchDocStats, hasEngineApi, isWebDevServer, resetWebEngineCache, translateDocPages, type WebDocStats } from '../platform';
+import {
+  exportDocumentPdf,
+  fetchDocStats,
+  hasEngineApi,
+  isWebDevServer,
+  resetWebEngineCache,
+  translateDocPages,
+  type WebDocStats,
+} from '../platform';
 import { goto } from '../controllers/navigation';
+import { parsePageRangeInput } from '../controllers/pageRange';
 import { useTranslationProgress } from './TitleBar';
 import { TranslateAllDialog } from './TranslateAllDialog';
 import { IconArtifact, IconCopy, IconDownload, IconPause, IconRefresh, IconSparkle, IconTrash } from './icons';
@@ -81,6 +90,9 @@ function InspectorOverview() {
   const [confirmAll, setConfirmAll] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionNote, setActionNote] = useState<string | null>(null);
+  const [rangeInput, setRangeInput] = useState('');
+  const [exportOnlyTranslated, setExportOnlyTranslated] = useState(true);
+  const [exportingPdf, setExportingPdf] = useState<'target' | 'bilingual' | null>(null);
   const [docStats, setDocStats] = useState<WebDocStats | null>(null);
 
   const docId = doc?.docId ?? null;
@@ -113,7 +125,7 @@ function InspectorOverview() {
   const analyzedPages = pageBlocks.filter((b) => b !== undefined).length;
   const pct = progress.total > 0 ? Math.round((progress.committed / progress.total) * 100) : 0;
 
-  // Derive current chapter page range from TOC (capped to 10 pages per on-demand click).
+  // Derive current chapter page range from TOC (up to 40 pages per click; arbitrary ranges supported below).
   const chapterRange = (() => {
     if (outline.length === 0) return { label: `第 ${currentPage + 1} 页`, pages: [currentPage] };
     let idx = 0;
@@ -124,15 +136,57 @@ function InspectorOverview() {
     const start = outline[idx]!.pageIndex;
     const nextEntry = outline.slice(idx + 1).find((e) => e.pageIndex > start);
     const rawEnd = nextEntry ? nextEntry.pageIndex - 1 : pages.length - 1;
-    const end = Math.min(rawEnd, start + 9);
+    const capped = rawEnd - start >= 40;
+    const end = Math.min(rawEnd, start + 39);
     const list: number[] = [];
     for (let p = start; p <= end; p++) list.push(p);
     return {
-      label: start === end ? `第 ${start + 1} 页` : `第 ${start + 1}–${end + 1} 页`,
+      label:
+        start === end
+          ? `第 ${start + 1} 页`
+          : `第 ${start + 1}–${end + 1} 页${capped ? '（前 40 页）' : ''}`,
       title: outline[idx]!.title,
       pages: list,
     };
   })();
+
+  const handleRangeTranslate = () => {
+    const parsed = parsePageRangeInput(rangeInput, pages.length);
+    if (parsed.error) {
+      setActionNote(parsed.error);
+      return;
+    }
+    void triggerPages(parsed.pages, parsed.label);
+  };
+
+  const handleExportPdf = async (mode: 'target' | 'bilingual') => {
+    setExportingPdf(mode);
+    setActionNote(null);
+    try {
+      const parsedPages = rangeInput.trim() ? parsePageRangeInput(rangeInput, pages.length) : null;
+      if (parsedPages?.error) {
+        setActionNote(parsedPages.error);
+        return;
+      }
+      const res = await exportDocumentPdf({
+        docId: doc.docId,
+        title: doc.title,
+        mode,
+        onlyTranslated: exportOnlyTranslated,
+        pages: parsedPages && parsedPages.pages.length > 0 ? parsedPages.pages : undefined,
+      });
+      if (res.canceled) return;
+      setActionNote(
+        res.path
+          ? `已导出${mode === 'bilingual' ? '双语对照' : '中文译文'} PDF：${res.path}`
+          : `已打开${mode === 'bilingual' ? '双语对照' : '中文译文'}打印预览`,
+      );
+    } catch (err) {
+      setActionNote(err instanceof Error ? err.message : '导出 PDF 失败');
+    } finally {
+      setExportingPdf(null);
+    }
+  };
 
   const triggerPages = async (targetPages: number[], label: string) => {
     setBusy(true);
@@ -253,6 +307,56 @@ function InspectorOverview() {
               </button>
             )}
           </div>
+          <form
+            className="ov-actions-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleRangeTranslate();
+            }}
+          >
+            <input
+              className="st-input compact"
+              style={{ flex: 1, minWidth: 0 }}
+              placeholder={`页码范围，如 1-${Math.min(10, Math.max(1, pages.length))} 或 3,8-12`}
+              value={rangeInput}
+              onChange={(e) => setRangeInput(e.target.value)}
+            />
+            <button type="submit" className="btn" disabled={busy || !rangeInput.trim()}>
+              翻译范围
+            </button>
+          </form>
+          {hasEngineApi && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+              <div className="ov-actions-row">
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ flex: 1 }}
+                  disabled={exportingPdf !== null}
+                  onClick={() => void handleExportPdf('target')}
+                >
+                  <IconDownload size={12} /> {exportingPdf === 'target' ? '导出中…' : '导出中文 PDF'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ flex: 1 }}
+                  disabled={exportingPdf !== null}
+                  onClick={() => void handleExportPdf('bilingual')}
+                >
+                  <IconDownload size={12} /> {exportingPdf === 'bilingual' ? '导出中…' : '导出双语 PDF'}
+                </button>
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-2)' }}>
+                <input
+                  type="checkbox"
+                  checked={exportOnlyTranslated}
+                  onChange={(e) => setExportOnlyTranslated(e.target.checked)}
+                />
+                <span>仅导出已译页{rangeInput.trim() ? '（同时应用上方页码范围）' : ''}</span>
+              </label>
+            </div>
+          )}
           {actionNote && <p className="ov-note">{actionNote}</p>}
         </div>
       </section>
@@ -544,20 +648,54 @@ function Details() {
   const layoutEnabled = useSettingsStore((s) => s.settings.model.modelLayout);
   const pageReady = useDocumentStore((s) => !!block && !!s.pageBlocks[block.pageIndex]?.every((b) => !isTranslatable(b.kind) || s.translations[b.id]?.state === 'committed'));
   const [planError, setPlanError] = useState('');
+  const [editScope, setEditScope] = useState<'sentence' | 'block' | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState('');
   const engine = useEngine();
   useEffect(() => setPlanError(''), [block?.pageIndex, mode]);
+  useEffect(() => {
+    setEditScope(null);
+    setEditError('');
+  }, [active?.nodeId, active?.segment]);
 
   if (!active || !block) {
     return (
       <div className="panel-empty">
         <p>点击译文或原文中的任意句子</p>
-        <p className="muted small">这里会显示该句的原文、译文和用到的术语。</p>
+        <p className="muted small">这里会显示该句的原文、译文，并支持内联手动校对写回工程。</p>
       </div>
     );
   }
   const segment = translation?.segments.find((s) => s.index === active.segment);
   const source = segment?.sourceRange ? block.sourceText.slice(segment.sourceRange[0], segment.sourceRange[1]) : block.sourceText;
   const terms = segment?.inlines.filter((i) => i.type === 'term') ?? [];
+  const fullBlockTarget = translation?.segments.length ? segmentsText(translation.segments) : '';
+
+  const startEdit = (scope: 'sentence' | 'block') => {
+    setEditError('');
+    setEditScope(scope);
+    setEditDraft(scope === 'sentence' && segment ? segmentText(segment) : fullBlockTarget);
+  };
+
+  const commitEdit = async () => {
+    if (!docId || !engine.editTranslation || !editDraft.trim()) return;
+    setSavingEdit(true);
+    setEditError('');
+    try {
+      await engine.editTranslation(
+        docId,
+        block.id,
+        editDraft.trim(),
+        editScope === 'sentence' && segment ? segment.index : undefined,
+      );
+      setEditScope(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   return (
     <div className="details">
@@ -567,8 +705,45 @@ function Details() {
       </section>
       <section>
         <h3>译文</h3>
-        <p className="details-target">{segment ? segmentText(segment) : '尚未翻译'}</p>
-        {simulated && <p className="muted small">当前为模拟引擎，译文是占位文本。</p>}
+        {editScope ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <textarea
+              className="st-input"
+              rows={editScope === 'block' ? 5 : 3}
+              style={{ width: '100%', resize: 'vertical', lineHeight: 1.55 }}
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitEdit();
+                } else if (e.key === 'Escape') {
+                  setEditScope(null);
+                }
+              }}
+              autoFocus
+            />
+            {editError && <p role="alert" className="memory-error">{editError}</p>}
+            <div className="details-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={savingEdit || !editDraft.trim()}
+                onClick={() => void commitEdit()}
+              >
+                {savingEdit ? '保存中…' : '保存修改 (Ctrl+Enter)'}
+              </button>
+              <button type="button" className="btn" disabled={savingEdit} onClick={() => setEditScope(null)}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <p className="details-target">{segment ? segmentText(segment) : '尚未翻译'}</p>
+            {simulated && <p className="muted small">当前为模拟引擎，译文是占位文本。</p>}
+          </>
+        )}
       </section>
       <section>
         <h3>本页排版</h3>
@@ -600,6 +775,16 @@ function Details() {
         </section>
       )}
       <div className="details-actions">
+        {docId && engine.editTranslation && segment && !editScope && (
+          <button type="button" className="btn primary" onClick={() => startEdit('sentence')}>
+            微调此句
+          </button>
+        )}
+        {docId && engine.editTranslation && fullBlockTarget && !editScope && (
+          <button type="button" className="btn" onClick={() => startEdit('block')}>
+            编辑整段
+          </button>
+        )}
         <button className="btn" onClick={() => docId && void engine.retranslate(docId, block.id)}>
           <IconRefresh size={14} /> 重译此段
         </button>

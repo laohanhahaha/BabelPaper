@@ -7,7 +7,7 @@
  */
 
 import { app, MessageChannelMain, utilityProcess, type UtilityProcess, type WebContents } from 'electron';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { EngineConfig } from '@babelpaper/engine';
 import type { HostMessage } from '../engine/main';
 import { getApiKey, loadSettings } from './settings';
@@ -15,7 +15,11 @@ import { renderEvidence } from './evidenceRenderer';
 import type { EvidenceRenderInput } from '@babelpaper/core';
 
 import { DEFAULT_SEARCH_SETTINGS, type EngineApiInfo } from '../shared/ipc';
-import { resolveActiveModelConfig } from '../shared/providerResolution';
+import {
+  resolveActiveModelConfig,
+  resolveEmbeddingRuntimeConfig,
+  type ResolvedEmbeddingRuntimeConfig,
+} from '../shared/providerResolution';
 
 let child: UtilityProcess | null = null;
 let stopping = false;
@@ -49,8 +53,17 @@ export function getEngineApiInfo(): Promise<EngineApiInfo | null> {
 /** Development aid: BABEL_FAKE_MODEL=1 translates with placeholder text and no network. */
 export const fakeModel = !!process.env.BABEL_FAKE_MODEL && !app.isPackaged;
 
-function currentConfig(): EngineConfig {
-  const { model, search } = loadSettings();
+export function getDefaultLibraryDir(): string {
+  return resolve(join(app.getPath('userData'), 'library'));
+}
+
+export function getActiveLibraryDir(): string {
+  const custom = loadSettings().libraryDir?.trim();
+  return custom ? resolve(custom) : getDefaultLibraryDir();
+}
+
+function currentConfigPayload(): { config: EngineConfig; embedding: ResolvedEmbeddingRuntimeConfig | null } {
+  const { model, search, embedding } = loadSettings();
   const resolved = resolveActiveModelConfig(model);
   const apiKey = getApiKey(resolved.keyScope);
   const mergedSearch = { ...DEFAULT_SEARCH_SETTINGS, ...search };
@@ -59,41 +72,45 @@ function currentConfig(): EngineConfig {
     const key = getApiKey(`search:${name}`);
     if (key) searchApiKeys[name] = key;
   }
+  const resolvedEmbedding = resolveEmbeddingRuntimeConfig(embedding, model, getApiKey);
   return {
-    profile: apiKey
-      ? {
-          provider: resolved.provider,
-          model: resolved.translationModel,
-          baseUrl: resolved.baseUrl,
-          apiKey,
-          contextWindowTokens: resolved.contextWindowTokens,
-          executionLimits: model.executionLimits,
-          effortPreset: resolved.effortPreset,
-          serviceTier: resolved.serviceTier,
-        }
-      : null,
-    layoutProfile: apiKey
-      ? {
-          provider: resolved.provider,
-          model: resolved.layoutModel,
-          baseUrl: resolved.baseUrl,
-          apiKey,
-          contextWindowTokens: resolved.contextWindowTokens,
-          executionLimits: model.executionLimits,
-          effortPreset: resolved.effortPreset,
-          serviceTier: resolved.serviceTier,
-        }
-      : null,
-    layoutEnabled: model.modelLayout ?? true,
-    sourceRepairEnabled: !!model.sourceLayoutRepair,
-    visualReviewEnabled: model.visualReview ?? true,
-    concurrency: model.concurrency,
-    searchConfig: {
-      webProvider: mergedSearch.webProvider,
-      literatureSources: mergedSearch.literatureSources,
-      maxResults: mergedSearch.maxResults,
-      apiKeys: searchApiKeys,
+    config: {
+      profile: apiKey
+        ? {
+            provider: resolved.provider,
+            model: resolved.translationModel,
+            baseUrl: resolved.baseUrl,
+            apiKey,
+            contextWindowTokens: resolved.contextWindowTokens,
+            executionLimits: model.executionLimits,
+            effortPreset: resolved.effortPreset,
+            serviceTier: resolved.serviceTier,
+          }
+        : null,
+      layoutProfile: apiKey
+        ? {
+            provider: resolved.provider,
+            model: resolved.layoutModel,
+            baseUrl: resolved.baseUrl,
+            apiKey,
+            contextWindowTokens: resolved.contextWindowTokens,
+            executionLimits: model.executionLimits,
+            effortPreset: resolved.effortPreset,
+            serviceTier: resolved.serviceTier,
+          }
+        : null,
+      layoutEnabled: model.modelLayout ?? true,
+      sourceRepairEnabled: !!model.sourceLayoutRepair,
+      visualReviewEnabled: model.visualReview ?? true,
+      concurrency: model.concurrency,
+      searchConfig: {
+        webProvider: mergedSearch.webProvider,
+        literatureSources: mergedSearch.literatureSources,
+        maxResults: mergedSearch.maxResults,
+        apiKeys: searchApiKeys,
+      },
     },
+    embedding: resolvedEmbedding,
   };
 }
 
@@ -125,10 +142,11 @@ function start(): UtilityProcess {
   send({
     type: 'init',
     projectsDir: join(app.getPath('userData'), 'projects'),
-    libraryDir: join(app.getPath('userData'), 'library'),
+    libraryDir: getActiveLibraryDir(),
     fakeModel,
   });
-  send({ type: 'configure', config: currentConfig() });
+  const payload = currentConfigPayload();
+  send({ type: 'configure', config: payload.config, embedding: payload.embedding });
   proc.on('exit', (code) => {
     for (const controller of captures.values()) controller.abort();
     if (child === proc) {
@@ -150,7 +168,18 @@ export function startEngine(): void {
 
 /** Pushes changed settings or keys to the engine. */
 export function reconfigureEngine(): void {
-  send({ type: 'configure', config: currentConfig() });
+  const payload = currentConfigPayload();
+  send({ type: 'configure', config: payload.config, embedding: payload.embedding });
+}
+
+/** Stops the current engine cleanly, starts a fresh one (e.g. after library relocation), and notifies renderers. */
+export async function restartEngine(): Promise<void> {
+  await stopEngine();
+  stopping = false;
+  start();
+  for (const contents of connected) {
+    if (!contents.isDestroyed()) contents.send('engine:restarted');
+  }
 }
 
 /** Gives a renderer a fresh port to the engine. */

@@ -14,6 +14,7 @@ import {
 } from '../../shared/ipc';
 import type {
   AgentAttachment,
+  LibrarySearchResult,
   LibraryStats,
   MemoryLayer,
   MemoryRecord,
@@ -34,6 +35,12 @@ export const hasEngineApi =
 let cachedEngineApi: EngineApiInfo | null = null;
 let engineApiPromise: Promise<EngineApiInfo | null> | null = null;
 let restartBound = false;
+
+/** Clears cached engine API endpoint info (e.g. immediately after relocating library & restarting engine). */
+export function resetEngineApiCache(): void {
+  cachedEngineApi = null;
+  engineApiPromise = null;
+}
 
 /** Initializes the localhost-only token-authenticated Engine API endpoint in Electron desktop mode. */
 export async function initEngineApi(): Promise<EngineApiInfo | null> {
@@ -104,6 +111,7 @@ export interface WebSearchResult {
   totalPages: number;
   truncated: boolean;
   ftsIndexed?: number;
+  usedVector?: boolean;
   matches: WebSearchMatch[];
 }
 
@@ -136,6 +144,24 @@ export async function uploadWebPaper(name: string, data: Uint8Array): Promise<vo
     headers: { 'Content-Type': 'application/pdf' },
     body: copy.buffer,
   }).catch(() => undefined);
+}
+
+/** Imports a PDF directly into the local Managed Library without opening it as the active tab. */
+export async function importManagedPdf(
+  name: string,
+  data: Uint8Array,
+): Promise<{ docId: string; title: string; pageCount: number; deduplicated: boolean } | null> {
+  if (!hasEngineApi || data.byteLength === 0) return null;
+  if (!isWebDevServer) await initEngineApi();
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  const res = await engineApiFetch(`/api/web/library/import?name=${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/pdf' },
+    body: copy.buffer,
+  });
+  if (!res.ok) return null;
+  return (await res.json()) as { docId: string; title: string; pageCount: number; deduplicated: boolean };
 }
 
 export async function fetchWebPaper(name: string): Promise<OpenedFile> {
@@ -187,6 +213,24 @@ export async function fetchLibraryStats(): Promise<LibraryStats | null> {
 
 export function exportManagedDocUrl(docId: string): string {
   return engineApiUrl(`/api/web/workspace/${encodeURIComponent(docId)}/export`, true);
+}
+
+/** Exports translated or bilingual PDF via Electron native `printToPDF` (or opens printable view in browser dev mode). */
+export async function exportDocumentPdf(
+  input: import('../../shared/ipc').PdfExportRequest,
+): Promise<import('../../shared/ipc').PdfExportResult> {
+  if (babel.exportTranslatedPdf) {
+    return babel.exportTranslatedPdf(input);
+  }
+  const qs = new URLSearchParams({
+    mode: input.mode,
+    onlyTranslated: input.onlyTranslated === false ? '0' : '1',
+    autoprint: '1',
+  });
+  if (input.pages && input.pages.length > 0) qs.set('pages', input.pages.join(','));
+  const url = engineApiUrl(`/api/web/workspace/${encodeURIComponent(input.docId)}/print-html?${qs.toString()}`, true);
+  window.open(url, '_blank', 'noopener,noreferrer');
+  return { saved: true };
 }
 
 export function attachmentFileUrl(attachmentId: string): string {
@@ -387,6 +431,24 @@ export async function searchDocText(
   return (await res.json()) as WebSearchResult;
 }
 
+/** Searches across all indexed documents in the local Managed Library. */
+export async function searchManagedLibrary(
+  query: string,
+  options: { limit?: number; mode?: WebSearchMode; tag?: string } = {},
+): Promise<LibrarySearchResult> {
+  const mode = options.mode ?? 'auto';
+  if (!hasEngineApi) return { query, mode, totalDocs: 0, indexedDocs: 0, matches: [] };
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(options.limit ?? 30),
+    mode,
+  });
+  if (options.tag?.trim()) params.set('tag', options.tag.trim());
+  const res = await engineApiFetch(`/api/web/library/search?${params.toString()}`);
+  if (!res.ok) throw new Error('全库检索失败');
+  return (await res.json()) as LibrarySearchResult;
+}
+
 function pickFileInBrowser(): Promise<OpenedFile | null> {
   return new Promise((resolve) => {
     const input = document.createElement('input');
@@ -396,6 +458,25 @@ function pickFileInBrowser(): Promise<OpenedFile | null> {
       const file = input.files?.[0];
       if (!file) return resolve(null);
       resolve({ path: file.name, name: file.name, data: new Uint8Array(await file.arrayBuffer()) });
+    };
+    input.click();
+  });
+}
+
+function pickFilesInBrowser(): Promise<OpenedFile[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = 'application/pdf,.pdf';
+    input.onchange = async () => {
+      const files = Array.from(input.files ?? []);
+      if (files.length === 0) return resolve([]);
+      const opened: OpenedFile[] = [];
+      for (const file of files) {
+        opened.push({ path: file.name, name: file.name, data: new Uint8Array(await file.arrayBuffer()) });
+      }
+      resolve(opened);
     };
     input.click();
   });
@@ -441,6 +522,7 @@ async function initialWebFile(): Promise<OpenedFile | null> {
 const webDevApi: BabelApi = {
   platform: 'web',
   openPdfDialog: pickFileInBrowser,
+  openPdfsDialog: pickFilesInBrowser,
   getInitialFile: initialWebFile,
   getSettings: async () => {
     const res = await fetch('/api/web/settings');
@@ -487,6 +569,18 @@ const webDevApi: BabelApi = {
     const payload = (await res.json()) as { models?: import('../../shared/ipc').RemoteModelInfo[] };
     return payload.models ?? [];
   },
+  testEmbeddingConnection: async (input) => {
+    const res = await fetch('/api/web/embedding/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error || `Embedding 连接测试失败（HTTP ${res.status}）`);
+    }
+    return (await res.json()) as import('../../shared/ipc').EmbeddingTestResult;
+  },
   getUpdateStatus: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
   checkForUpdates: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
   downloadUpdate: async () => ({ phase: 'disabled', currentVersion: 'Web 开发版' }),
@@ -498,6 +592,7 @@ const webDevApi: BabelApi = {
 const browserFallback: BabelApi = {
   platform: 'web',
   openPdfDialog: pickFileInBrowser,
+  openPdfsDialog: pickFilesInBrowser,
   getInitialFile: async () => null,
   getSettings: async () => {
     try {

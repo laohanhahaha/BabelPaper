@@ -445,6 +445,27 @@ export class ProjectStore {
     ).map((r) => JSON.parse(r.segment) as Segment);
   }
 
+  /** Returns active committed translation segments keyed by `nodeId` in a single query. */
+  getActiveSegmentsByNode(): Map<string, Segment[]> {
+    const rows = this.all<{ node_id: string; segment: string }>(
+      `SELECT h.node_id, s.segment
+       FROM node_heads h
+       JOIN translation_segments s ON s.revision_id = h.active_revision
+       WHERE h.active_revision IS NOT NULL
+       ORDER BY h.node_id, s.seg_index`,
+    );
+    const out = new Map<string, Segment[]>();
+    for (const row of rows) {
+      let list = out.get(row.node_id);
+      if (!list) {
+        list = [];
+        out.set(row.node_id, list);
+      }
+      list.push(JSON.parse(row.segment) as Segment);
+    }
+    return out;
+  }
+
   // -------------------------------------------------------- document memory
 
   getAnnotations(nodeId?: string): Annotation[] {

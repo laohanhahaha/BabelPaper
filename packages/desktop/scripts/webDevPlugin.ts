@@ -25,9 +25,12 @@ import {
   DocumentAgent,
   DocumentHarness,
   FakeModelDriver,
+  HttpEmbeddingProvider,
   ManagedLibrary,
   PiModelDriver,
   ProjectStore,
+  buildPrintablePagesFromBlocks,
+  buildPrintableTranslationHtml,
   fetchProviderModels,
   pdfLoader,
   summarizeAttachmentBytes,
@@ -36,18 +39,26 @@ import {
   type HarnessClient,
   type MemoryLayer,
   type ModelProfile,
+  type PdfExportMode,
   type PresentationTheme,
   type SaveCustomSkillInput,
   type UpsertMemoryInput,
 } from '@babelpaper/engine';
 import {
+  DEFAULT_EMBEDDING_SETTINGS,
   DEFAULT_SEARCH_SETTINGS,
   DEFAULT_SETTINGS,
   type ApiKeyStatus,
   type AppSettings,
+  type EmbeddingSettings,
   type ProviderId,
 } from '../src/shared/ipc';
-import { isValidKeyScope, resolveActiveModelConfig } from '../src/shared/providerResolution';
+import {
+  isValidKeyScope,
+  normalizeEmbeddingSettings,
+  resolveActiveModelConfig,
+  resolveEmbeddingRuntimeConfig,
+} from '../src/shared/providerResolution';
 
 const PROVIDERS = new Set<ProviderId>(['anthropic', 'openai', 'gemini', 'openai-compatible', 'deepseek', 'stepfun']);
 
@@ -160,6 +171,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
       ...stored,
       model: mergedModel,
       search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
+      embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
     };
   };
 
@@ -178,7 +190,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
   };
 
   const buildEngineConfig = (): EngineConfig => {
-    const { model, search } = loadSettings();
+    const { model, search, embedding } = loadSettings();
     const resolved = resolveActiveModelConfig(model);
     const secrets = loadSecrets();
     const apiKey = forceFake ? undefined : secrets[resolved.keyScope];
@@ -188,6 +200,17 @@ export function webDevPlugin(repoRoot: string): Plugin {
       const key = secrets[`search:${name}`];
       if (key) searchApiKeys[name] = key;
     }
+    const resolvedEmbedding = forceFake
+      ? null
+      : resolveEmbeddingRuntimeConfig(embedding, model, (scope) => secrets[scope] ?? null);
+    const embeddingProvider = resolvedEmbedding
+      ? new HttpEmbeddingProvider({
+          protocol: resolvedEmbedding.protocol,
+          baseUrl: resolvedEmbedding.baseUrl,
+          model: resolvedEmbedding.model,
+          apiKey: resolvedEmbedding.apiKey,
+        })
+      : null;
     const profile: ModelProfile | null = apiKey
       ? {
           provider: resolved.provider,
@@ -219,6 +242,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
       sourceRepairEnabled: !!model.sourceLayoutRepair,
       visualReviewEnabled: false,
       concurrency: model.concurrency,
+      embeddingProvider,
       searchConfig: {
         webProvider: mergedSearch.webProvider,
         literatureSources: mergedSearch.literatureSources,
@@ -342,6 +366,17 @@ export function webDevPlugin(repoRoot: string): Plugin {
         return true;
       }
 
+      if (req.method === 'GET' && path === '/api/web/library/search') {
+        const { library: lib } = ensureAgent();
+        const q = url.searchParams.get('q') ?? '';
+        const modeParam = url.searchParams.get('mode');
+        const mode = modeParam === 'exact' || modeParam === 'symbol' ? modeParam : 'auto';
+        const limit = Math.max(1, Math.min(80, Number(url.searchParams.get('limit') ?? 30)));
+        const tag = url.searchParams.get('tag') ?? undefined;
+        sendJson(res, 200, lib.searchLibrary(q, { mode, maxResults: limit, tag }));
+        return true;
+      }
+
       if (req.method === 'GET' && path === '/api/web/workspace') {
         const { store } = ensureAgent();
         sendJson(res, 200, { projects: store.listWorkspaceTree() });
@@ -374,6 +409,98 @@ export function webDevPlugin(repoRoot: string): Plugin {
             return true;
           }
           servePdfWithRange(req, res, pdfPath);
+          return true;
+        }
+
+        if (req.method === 'GET' && sub === 'print-html') {
+          const modeParam = url.searchParams.get('mode');
+          const mode: PdfExportMode = modeParam === 'bilingual' ? 'bilingual' : 'target';
+          const onlyTranslated = url.searchParams.get('onlyTranslated') !== '0';
+          const autoPrint = url.searchParams.get('autoprint') === '1';
+          const pagesParam = url.searchParams.get('pages');
+          const pageFilter = pagesParam
+            ? new Set(
+                pagesParam
+                  .split(',')
+                  .map((s) => Math.trunc(Number(s.trim())))
+                  .filter((n) => Number.isInteger(n) && n >= 0),
+              )
+            : undefined;
+
+          const docMeta = store.getDocument(docId);
+          const activeSession = h.getSession(docId);
+          let title = docMeta?.title ?? docId;
+          let fileName = docMeta?.fileName ?? `${docId}.pdf`;
+          let totalPages = docMeta?.pageCount ?? 0;
+          let blocks: import('@babelpaper/core').Block[] = [];
+          const segmentsByNodeId = new Map<string, readonly import('@babelpaper/core').Segment[]>();
+          let glossary: Array<{ source: string; target: string }> = [];
+          let annotations: Array<{ quote: string; note?: string; pageIndex?: number }> = [];
+
+          if (activeSession) {
+            const snap = activeSession.snapshot();
+            title = docMeta?.title || snap.doc.title || title;
+            totalPages = snap.pages.length || totalPages;
+            blocks = snap.pageBlocks.flatMap((pb) => pb ?? []);
+            for (const [nodeId, tr] of Object.entries(snap.translations)) {
+              if (tr.segments.length > 0) segmentsByNodeId.set(nodeId, tr.segments);
+            }
+            glossary = snap.glossary.map((g) => ({ source: g.source, target: g.target }));
+            annotations = snap.annotations.map((a) => ({
+              quote: a.quote,
+              note: a.note,
+              pageIndex: activeSession.getBlock(a.nodeId)?.pageIndex,
+            }));
+          } else {
+            const dbFile = join(lib.docDir(docId), 'project.babel');
+            if (existsSync(dbFile)) {
+              const ps = ProjectStore.open(dbFile);
+              try {
+                const proj = ps.getProject();
+                if (proj) {
+                  title = docMeta?.title || proj.title || title;
+                  fileName = docMeta?.fileName || proj.fileName || fileName;
+                  totalPages = proj.pageCount || totalPages;
+                }
+                blocks = ps.getBlocks();
+                for (const [nodeId, segs] of ps.getActiveSegmentsByNode()) {
+                  segmentsByNodeId.set(nodeId, segs);
+                }
+                glossary = ps.getGlossary().map((g) => ({ source: g.source, target: g.target }));
+                const blocksById = new Map(blocks.map((b) => [b.id, b]));
+                annotations = ps.getAnnotations().map((a) => ({
+                  quote: a.quote,
+                  note: a.note,
+                  pageIndex: blocksById.get(a.nodeId)?.pageIndex,
+                }));
+              } finally {
+                ps.close();
+              }
+            }
+          }
+
+          const printablePages = buildPrintablePagesFromBlocks({
+            blocks,
+            segmentsByNodeId,
+            onlyTranslated,
+            pageFilter: pageFilter && pageFilter.size > 0 ? pageFilter : undefined,
+          });
+          const html = buildPrintableTranslationHtml({
+            title,
+            fileName,
+            mode,
+            totalPages: Math.max(totalPages, printablePages.length),
+            onlyTranslated,
+            pages: printablePages,
+            glossary,
+            annotations,
+            autoPrint,
+          });
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(html);
           return true;
         }
 
@@ -425,8 +552,13 @@ export function webDevPlugin(repoRoot: string): Plugin {
         }
 
         if (req.method === 'PATCH' && !sub) {
-          const body = JSON.parse((await readBody(req)).toString('utf8')) as { title?: string };
-          if (body.title?.trim()) store.renameDocument(docId, body.title.trim());
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            title?: string;
+            pinned?: boolean;
+            tags?: string[];
+            lastPage?: number;
+          };
+          store.updateDocumentMeta(docId, body);
           sendJson(res, 200, { projects: store.listWorkspaceTree() });
           return true;
         }
@@ -844,6 +976,75 @@ export function webDevPlugin(repoRoot: string): Plugin {
         writeJson(settingsPath, body);
         await reconfigure();
         sendJson(res, 200, { ok: true, simulated: currentSimulated });
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/import') {
+        ensureHarness();
+        const lib = library!;
+        const store = lib.store;
+        const rawName = basename(url.searchParams.get('name') ?? 'document.pdf') || 'document.pdf';
+        const fileName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+        const data = new Uint8Array(await readBody(req));
+        if (data.byteLength === 0) {
+          sendJson(res, 400, { error: 'Empty PDF payload' });
+          return true;
+        }
+        const imported = lib.importPdfBytes(data);
+        const existing = store.getDocument(imported.docId);
+        let pageCount = existing?.pageCount ?? 0;
+        let title = existing?.title || fileName.replace(/\.pdf$/i, '');
+        if (!existing || pageCount <= 0) {
+          try {
+            const loaded = await pdfLoader.load(data, fileName);
+            pageCount = loaded.pages.length;
+            if (!existing?.title && loaded.title?.trim()) title = loaded.title.trim();
+          } catch {
+            // Keep imported PDF persisted even if metadata sniffing fails.
+          }
+        }
+        store.upsertDocument({
+          docId: imported.docId,
+          fileName: existing?.fileName || fileName,
+          title,
+          source: existing?.source ?? 'upload',
+          pageCount,
+          sizeBytes: data.byteLength,
+        });
+        sendJson(res, 200, {
+          docId: imported.docId,
+          title,
+          pageCount,
+          deduplicated: imported.deduplicated,
+          projects: store.listWorkspaceTree(),
+        });
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/embedding/test') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as Partial<EmbeddingSettings>;
+        const settings = loadSettings();
+        const secrets = loadSecrets();
+        const runtime = resolveEmbeddingRuntimeConfig(body, settings.model, (scope) => secrets[scope] ?? null, {
+          requireEnabled: false,
+        });
+        if (!runtime) {
+          sendJson(res, 400, { error: '请填写完整的 Embedding 地址、模型名及所需 API Key' });
+          return true;
+        }
+        try {
+          const startedAt = Date.now();
+          const provider = new HttpEmbeddingProvider(runtime);
+          const vec = await provider.embedQuery('BabelPaper vector retrieval health check');
+          sendJson(res, 200, {
+            ok: true,
+            dims: vec.length,
+            latencyMs: Date.now() - startedAt,
+            model: runtime.model,
+          });
+        } catch (error) {
+          sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+        }
         return true;
       }
 

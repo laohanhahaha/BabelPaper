@@ -13,7 +13,7 @@ import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore } from '../store/documentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore } from '../store/uiStore';
-import { openFile, openPdf } from '../actions';
+import { importAdditionalPdfs, openFile, openPdf } from '../actions';
 import {
   fetchManagedDocPdf,
   fetchWebPaper,
@@ -195,9 +195,18 @@ export function Welcome() {
         setDragging(false);
         const files = Array.from(e.dataTransfer.files);
         if (files.length === 0) return;
-        // If user dropped a single PDF with no prompt typed yet, open it straight away.
-        if (files.length === 1 && files[0]!.name.toLowerCase().endsWith('.pdf') && !prompt.trim() && extraFiles.length === 0) {
-          await openTargetNow({ kind: 'localPdf', file: files[0]! });
+        // If user dropped PDF(s) with no prompt typed yet, open the first & batch-import the rest.
+        if (
+          !prompt.trim() &&
+          extraFiles.length === 0 &&
+          files.every((f) => f.name.toLowerCase().endsWith('.pdf'))
+        ) {
+          const [first, ...rest] = files;
+          if (first) await openTargetNow({ kind: 'localPdf', file: first });
+          if (rest.length > 0) {
+            const extraOpened = await Promise.all(rest.map((f) => readDroppedFile(f)));
+            void importAdditionalPdfs(extraOpened);
+          }
           return;
         }
         handleFilesPicked(files);

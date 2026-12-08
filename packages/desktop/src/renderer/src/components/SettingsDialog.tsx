@@ -13,6 +13,7 @@ import {
 import type { LibraryStats } from '@babelpaper/engine';
 import {
   DEFAULT_DARK_BRIGHTNESS,
+  DEFAULT_EMBEDDING_SETTINGS,
   DEFAULT_LIGHT_BRIGHTNESS,
   DEFAULT_SEARCH_SETTINGS,
   MAX_BRIGHTNESS,
@@ -20,6 +21,11 @@ import {
   clampBrightness,
   type ApiKeyStatus,
   type AppSettings,
+  type DirectoryInspectResult,
+  type EmbeddingKeyMode,
+  type EmbeddingProtocol,
+  type EmbeddingSettings,
+  type LibraryRelocateMode,
   type LiteratureSourceId,
   type PaperTone,
   type ProviderId,
@@ -30,10 +36,11 @@ import {
   type UpdateStatus,
   type WebSearchProviderId,
 } from '../../../shared/ipc';
+import { EMBEDDING_KEY_SCOPE, normalizeEmbeddingSettings } from '../../../shared/providerResolution';
 import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore, type SettingsTab } from '../store/uiStore';
-import { babel, fetchLibraryStats, hasEngineApi } from '../platform';
+import { babel, fetchLibraryStats, hasEngineApi, initEngineApi, resetEngineApiCache } from '../platform';
 import {
   PROVIDER_CATALOG,
   PROVIDER_SHORT_LABELS,
@@ -321,6 +328,7 @@ function initialDraftFromStored(stored: AppSettings): AppSettings {
       activeProfileId,
     },
     search: normalizeSearchSettings(stored.search),
+    embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
   };
 }
 
@@ -415,6 +423,13 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     setDraft((d) => ({
       ...d,
       search: { ...normalizeSearchSettings(d.search), ...patch },
+    }));
+  };
+
+  const setEmbedding = (patch: Partial<EmbeddingSettings>) => {
+    setDraft((d) => ({
+      ...d,
+      embedding: { ...normalizeEmbeddingSettings(d.embedding), ...patch },
     }));
   };
 
@@ -703,6 +718,8 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
   const normalizedNextSearch = useMemo(() => normalizeSearchSettings(draft.search), [draft.search]);
   const storedNormalizedSearch = useMemo(() => normalizeSearchSettings(stored.search), [stored.search]);
+  const normalizedNextEmbedding = useMemo(() => normalizeEmbeddingSettings(draft.embedding), [draft.embedding]);
+  const storedNormalizedEmbedding = useMemo(() => normalizeEmbeddingSettings(stored.embedding), [stored.embedding]);
 
   const modelDirty = useMemo(
     () => JSON.stringify(normalizedNextModel) !== JSON.stringify(storedNormalizedModel),
@@ -712,7 +729,11 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     () => JSON.stringify(normalizedNextSearch) !== JSON.stringify(storedNormalizedSearch),
     [normalizedNextSearch, storedNormalizedSearch],
   );
-  const hasUnsavedChanges = modelDirty || searchDirty;
+  const embeddingDirty = useMemo(
+    () => JSON.stringify(normalizedNextEmbedding) !== JSON.stringify(storedNormalizedEmbedding),
+    [normalizedNextEmbedding, storedNormalizedEmbedding],
+  );
+  const hasUnsavedChanges = modelDirty || searchDirty || embeddingDirty;
 
   const applyModelChanges = async () => {
     setSaving(true);
@@ -724,6 +745,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
         paperTone: draft.paperTone,
         model: normalizedNextModel,
         search: normalizedNextSearch,
+        embedding: normalizedNextEmbedding,
       });
       if (normalizedNextSearch.enabledByDefault !== prevDefault) {
         useAgentStore.getState().setWebSearchEnabled(normalizedNextSearch.enabledByDefault);
@@ -754,7 +776,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
   const navItems: Array<{ id: SettingsTab; label: string }> = [
     { id: 'appearance', label: '外观与布局' },
     { id: 'models', label: '模型服务' },
-    { id: 'search', label: '联网与文献' },
+    { id: 'search', label: '检索与联网' },
     ...(hasEngineApi ? [{ id: 'memory' as const, label: '记忆与技能' }] : []),
     { id: 'translation', label: '翻译与排版' },
     ...(hasEngineApi ? [{ id: 'library' as const, label: '文档库与存储' }] : []),
@@ -1522,7 +1544,12 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
               )}
 
               {tab === 'search' && (
-                <SearchSettingsSection search={normalizedNextSearch} onChange={setSearch} />
+                <SearchSettingsSection
+                  search={normalizedNextSearch}
+                  embedding={normalizedNextEmbedding}
+                  onChange={setSearch}
+                  onEmbeddingChange={setEmbedding}
+                />
               )}
 
               {tab === 'translation' && (
@@ -1921,16 +1948,87 @@ function ScopedApiKeyBar({
   );
 }
 
+const EMBEDDING_PRESETS: Array<{
+  id: string;
+  label: string;
+  protocol: EmbeddingProtocol;
+  baseUrl: string;
+  model: string;
+  keyMode: EmbeddingKeyMode;
+}> = [
+  {
+    id: 'siliconflow',
+    label: 'SiliconFlow · BGE-M3',
+    protocol: 'openai',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'BAAI/bge-m3',
+    keyMode: 'dedicated',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI · 3-small',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'text-embedding-3-small',
+    keyMode: 'inherit',
+  },
+  {
+    id: 'ollama',
+    label: '本地 Ollama（零 Key）',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'nomic-embed-text',
+    keyMode: 'none',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini · embedding-004',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'text-embedding-004',
+    keyMode: 'inherit',
+  },
+];
+
 function SearchSettingsSection({
   search,
+  embedding,
   onChange,
+  onEmbeddingChange,
 }: {
   search: SearchSettings;
+  embedding: EmbeddingSettings;
   onChange: (patch: Partial<SearchSettings>) => void;
+  onEmbeddingChange: (patch: Partial<EmbeddingSettings>) => void;
 }) {
   const [sourceHint, setSourceHint] = useState<string | null>(null);
+  const [testingEmbed, setTestingEmbed] = useState(false);
+  const [embedTestMsg, setEmbedTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const selectedProvider =
     WEB_SEARCH_PROVIDERS.find((p) => p.id === search.webProvider) ?? WEB_SEARCH_PROVIDERS[0]!;
+
+  const handleTestEmbedding = async () => {
+    if (!babel.testEmbeddingConnection) return;
+    setTestingEmbed(true);
+    setEmbedTestMsg(null);
+    try {
+      const res = await babel.testEmbeddingConnection(embedding);
+      setEmbedTestMsg({
+        ok: true,
+        text: `连接正常 · ${res.model}（${res.dims} 维 · ${res.latencyMs} ms）`,
+      });
+    } catch (err) {
+      setEmbedTestMsg({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+            : String(err),
+      });
+    } finally {
+      setTestingEmbed(false);
+    }
+  };
 
   const toggleLiteratureSource = (id: LiteratureSourceId, nextEnabled: boolean) => {
     const current = search.literatureSources;
@@ -1952,9 +2050,181 @@ function SearchSettingsSection({
   return (
     <section className="st-pane">
       <header className="st-header">
-        <h2>联网与文献</h2>
-        <p>适配主流模型厂商原生服务端联网工具，并内置五大开放学术文献检索与通用搜索 API。</p>
+        <h2>检索与联网</h2>
+        <p>配置本地 4 路混合检索的语义向量接口，以及模型原生联网与五大开放学术文献库。</p>
       </header>
+
+      <div className="st-block">
+        <div className="st-block-title">本地文档语义向量检索（4 路 Hybrid RRF）</div>
+        <div className="st-group">
+          <ToggleRow
+            title="启用稠密向量语义通道"
+            desc="开启后在 FTS5 全文、技术符号表与目录通道基础上叠加语义向量，显著提升中文搜英文论文及同义表述召回。"
+            checked={embedding.enabled}
+            onChange={(enabled) => {
+              setEmbedTestMsg(null);
+              onEmbeddingChange({ enabled });
+            }}
+          />
+
+          {embedding.enabled && (
+            <>
+              <div className="st-row st-row-stack">
+                <div className="st-row-text">
+                  <strong>常用预设一键填入</strong>
+                  <span>支持 SiliconFlow、OpenAI、Gemini、DashScope 及本机 Ollama（无需 Key）。</span>
+                </div>
+                <div className="st-inline-actions" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  {EMBEDDING_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className="st-pill-btn tactile"
+                      onClick={() => {
+                        setEmbedTestMsg(null);
+                        onEmbeddingChange({
+                          protocol: preset.protocol,
+                          baseUrl: preset.baseUrl,
+                          model: preset.model,
+                          keyMode: preset.keyMode,
+                        });
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="st-row">
+                <div className="st-row-text">
+                  <strong>接口协议</strong>
+                  <span>绝大多数云端服务与 Ollama 均使用 OpenAI 兼容 `/v1/embeddings`。</span>
+                </div>
+                <div className="st-seg-pills">
+                  {(
+                    [
+                      ['openai', 'OpenAI 兼容'],
+                      ['gemini', 'Gemini 原生'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`st-seg-btn tactile${embedding.protocol === id ? ' on' : ''}`}
+                      onClick={() => {
+                        setEmbedTestMsg(null);
+                        onEmbeddingChange({ protocol: id });
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="st-row">
+                <div className="st-row-text">
+                  <strong>Embedding Base URL</strong>
+                  <span>自动补全 `/embeddings`（Ollama 本地填 `http://127.0.0.1:11434/v1`）。</span>
+                </div>
+                <input
+                  className="st-input compact"
+                  style={{ width: 280 }}
+                  placeholder="https://api.siliconflow.cn/v1"
+                  value={embedding.baseUrl}
+                  onChange={(e) => {
+                    setEmbedTestMsg(null);
+                    onEmbeddingChange({ baseUrl: e.target.value });
+                  }}
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="st-row">
+                <div className="st-row-text">
+                  <strong>向量模型 ID</strong>
+                  <span>推荐使用中英双语表现出色的 `BAAI/bge-m3` 或 `text-embedding-3-small`。</span>
+                </div>
+                <input
+                  className="st-input compact"
+                  style={{ width: 280 }}
+                  placeholder="BAAI/bge-m3"
+                  value={embedding.model}
+                  onChange={(e) => {
+                    setEmbedTestMsg(null);
+                    onEmbeddingChange({ model: e.target.value });
+                  }}
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="st-row">
+                <div className="st-row-text">
+                  <strong>鉴权方式</strong>
+                  <span>可单独保存加密 Key、复用当前主模型 Key，或对本地 Ollama 免鉴权。</span>
+                </div>
+                <div className="st-seg-pills">
+                  {(
+                    [
+                      ['dedicated', '独立 Key'],
+                      ['inherit', '复用主模型'],
+                      ['none', '无需 Key'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`st-seg-btn tactile${embedding.keyMode === id ? ' on' : ''}`}
+                      onClick={() => {
+                        setEmbedTestMsg(null);
+                        onEmbeddingChange({ keyMode: id });
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {embedding.keyMode === 'dedicated' && (
+                <div className="st-row st-row-stack">
+                  <div className="st-row-text">
+                    <strong>Embedding API Key</strong>
+                    <span>仅保存在系统加密钥匙串中，绝不暴露给渲染进程。</span>
+                  </div>
+                  <ScopedApiKeyBar scope={EMBEDDING_KEY_SCOPE} placeholder="sk-..." />
+                </div>
+              )}
+
+              {babel.testEmbeddingConnection && (
+                <div className="st-row">
+                  <div className="st-row-text">
+                    <strong>连通性检测</strong>
+                    <span>
+                      {embedTestMsg ? (
+                        <span style={{ color: embedTestMsg.ok ? 'var(--accent)' : 'var(--danger, #e5534b)' }}>
+                          {embedTestMsg.text}
+                        </span>
+                      ) : (
+                        '发送一条短文本测试向量维度与响应延迟（独立 Key 请先点「保存密钥」）。'
+                      )}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="st-pill-btn tactile"
+                    disabled={testingEmbed || !embedding.model.trim()}
+                    onClick={() => void handleTestEmbedding()}
+                  >
+                    {testingEmbed ? '测试中…' : '测试连接'}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
 
       <div className="st-block">
         <div className="st-block-title">通用联网策略</div>
@@ -2148,8 +2418,19 @@ function formatMb(bytes: number): string {
 }
 
 function LibrarySection() {
+  const settings = useSettingsStore((s) => s.settings);
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [copied, setCopied] = useState(false);
+  const [pickedDir, setPickedDir] = useState<DirectoryInspectResult | null>(null);
+  const [relocateMode, setRelocateMode] = useState<LibraryRelocateMode>('migrate');
+  const [removeOld, setRemoveOld] = useState(false);
+  const [relocating, setRelocating] = useState(false);
+  const [relocateMsg, setRelocateMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const reloadStats = async () => {
+    const next = await fetchLibraryStats().catch(() => null);
+    if (next) setStats(next);
+  };
 
   useEffect(() => {
     let active = true;
@@ -2161,13 +2442,53 @@ function LibrarySection() {
     };
   }, []);
 
+  const handlePickDirectory = async () => {
+    if (!babel.pickLibraryDirectory) return;
+    setRelocateMsg(null);
+    const inspected = await babel.pickLibraryDirectory();
+    if (!inspected) return;
+    setPickedDir(inspected);
+    setRemoveOld(false);
+    setRelocateMode(inspected.hasExistingLibrary ? 'switch' : 'migrate');
+  };
+
+  const executeRelocate = async (targetDir: string, mode: LibraryRelocateMode, cleanOld: boolean) => {
+    if (!babel.relocateLibrary) return;
+    setRelocating(true);
+    setRelocateMsg(null);
+    try {
+      const res = await babel.relocateLibrary({ targetDir, mode, removeOld: cleanOld });
+      setPickedDir(null);
+      resetEngineApiCache();
+      await initEngineApi();
+      await useSettingsStore.getState().load();
+      await Promise.all([reloadStats(), useAgentStore.getState().loadLibrary()]);
+      const summary =
+        mode === 'migrate'
+          ? `已迁移 ${res.copiedFiles} 个文件至新目录并重启引擎${res.removedOld ? '（已清理原目录）' : '（原目录已保留作备份）'}。`
+          : '已切换至所选文档库目录并重启引擎。';
+      setRelocateMsg({ ok: true, text: summary });
+    } catch (err) {
+      setRelocateMsg({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+            : String(err),
+      });
+    } finally {
+      setRelocating(false);
+    }
+  };
+
+  const isCustomDir = Boolean(settings.libraryDir?.trim());
   const pdfPct = stats && stats.totalBytes > 0 ? Math.min(100, (stats.pdfBytes / stats.totalBytes) * 100) : 0;
 
   return (
     <section className="st-pane">
       <header className="st-header">
         <h2>文档库与存储</h2>
-        <p>导入的 PDF 按 SHA-256 哈希去重托管在本地项目目录，原文件移动或改名不会断链。</p>
+        <p>导入的 PDF 按 SHA-256 哈希去重托管在本地项目目录，支持一键迁移至非系统盘，原文件移动或改名不会断链。</p>
       </header>
 
       {stats ? (
@@ -2202,12 +2523,32 @@ function LibrarySection() {
 
               <div className="st-row">
                 <div className="st-row-text">
-                  <strong>本地托管目录</strong>
+                  <strong>本地托管目录{isCustomDir ? '（自定义）' : '（默认）'}</strong>
                   <span className="st-mono-path" title={stats.rootDir}>
                     {stats.rootDir}
                   </span>
                 </div>
-                <div className="st-inline-actions">
+                <div className="st-inline-actions" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  {babel.pickLibraryDirectory && babel.relocateLibrary && (
+                    <button
+                      type="button"
+                      className="st-pill-btn tactile"
+                      disabled={relocating}
+                      onClick={() => void handlePickDirectory()}
+                    >
+                      更改目录…
+                    </button>
+                  )}
+                  {isCustomDir && babel.relocateLibrary && (
+                    <button
+                      type="button"
+                      className="st-pill-btn tactile"
+                      disabled={relocating}
+                      onClick={() => void executeRelocate('', 'migrate', false)}
+                    >
+                      恢复默认
+                    </button>
+                  )}
                   {babel.openFolder && (
                     <button
                       type="button"
@@ -2232,6 +2573,87 @@ function LibrarySection() {
                   </button>
                 </div>
               </div>
+
+              {pickedDir && (
+                <div className="st-row st-row-stack">
+                  <div className="st-row-text">
+                    <strong>确认更改托管目录</strong>
+                    <span className="st-mono-path" title={pickedDir.path}>
+                      目标：{pickedDir.path}
+                    </span>
+                    {pickedDir.conflictReason ? (
+                      <span className="field-error">{pickedDir.conflictReason}</span>
+                    ) : pickedDir.hasExistingLibrary ? (
+                      <span>检测到该目录已有 `library.sqlite`，可直接切换打开现有文档库。</span>
+                    ) : !pickedDir.isEmpty ? (
+                      <span className="field-error">
+                        目标目录非空且不含已有文档库，建议新建一个空子文件夹（例如 `D:\BabelPaper-Library`）后再迁移。
+                      </span>
+                    ) : (
+                      <span>迁移前会自动安全关闭 SQLite 连接、跨盘复制全部 PDF 与索引并校验完整性。</span>
+                    )}
+                  </div>
+
+                  {!pickedDir.conflictReason && (pickedDir.isEmpty || pickedDir.hasExistingLibrary) && (
+                    <>
+                      <div className="st-seg-pills">
+                        <button
+                          type="button"
+                          className={`st-seg-btn tactile${relocateMode === 'migrate' ? ' on' : ''}`}
+                          onClick={() => setRelocateMode('migrate')}
+                        >
+                          迁移现有文档到此目录
+                        </button>
+                        <button
+                          type="button"
+                          className={`st-seg-btn tactile${relocateMode === 'switch' ? ' on' : ''}`}
+                          onClick={() => setRelocateMode('switch')}
+                        >
+                          直接切换（不复制旧数据）
+                        </button>
+                      </div>
+
+                      {relocateMode === 'migrate' && (
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--ink-2)' }}>
+                          <input
+                            type="checkbox"
+                            checked={removeOld}
+                            onChange={(e) => setRemoveOld(e.target.checked)}
+                          />
+                          <span>迁移校验通过后清理原目录旧副本（默认保留作为备份）</span>
+                        </label>
+                      )}
+
+                      <div className="st-inline-actions">
+                        <button
+                          type="button"
+                          className="st-pill-btn tactile"
+                          disabled={relocating}
+                          onClick={() => setPickedDir(null)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="st-pill-btn primary tactile"
+                          disabled={relocating}
+                          onClick={() => void executeRelocate(pickedDir.path, relocateMode, removeOld)}
+                        >
+                          {relocating ? '正在迁移并重启引擎…' : '确认更改'}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {relocateMsg && (
+                <div className="st-row">
+                  <span style={{ fontSize: 12, color: relocateMsg.ok ? 'var(--accent)' : 'var(--danger, #e5534b)' }}>
+                    {relocateMsg.text}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </>

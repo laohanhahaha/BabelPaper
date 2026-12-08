@@ -83,6 +83,10 @@ export interface AgentWorkspaceState {
   loadLibrary(): Promise<void>;
   refreshWorkspace(): Promise<void>;
   renameProject(docId: string, title: string): Promise<void>;
+  updateProjectMeta(
+    docId: string,
+    patch: { title?: string; pinned?: boolean; tags?: string[]; lastPage?: number },
+  ): Promise<void>;
   removeProject(docId: string, purgeFiles?: boolean): Promise<void>;
   loadForDocument(docId: string | null, preferredSessionId?: string): Promise<void>;
   createSession(docId: string, title?: string): Promise<AgentSession | null>;
@@ -166,14 +170,21 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
 
   async renameProject(docId, title) {
     if (!hasEngineApi || !title.trim()) return;
+    await get().updateProjectMeta(docId, { title: title.trim() });
+  },
+
+  async updateProjectMeta(docId, patch) {
+    if (!hasEngineApi) return;
     const res = await engineApiFetch(`/api/web/workspace/${encodeURIComponent(docId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: title.trim() }),
-    });
-    if (res.ok) {
+      body: JSON.stringify(patch),
+    }).catch(() => null);
+    if (res?.ok) {
       const data = (await res.json()) as { projects?: WorkspaceDocument[] };
-      set({ projects: data.projects ?? [] });
+      if (Array.isArray(data.projects)) {
+        set({ projects: data.projects });
+      }
     }
   },
 

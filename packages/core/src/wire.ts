@@ -30,6 +30,8 @@ export type EngineCommand =
   | { type: 'requestTranslation'; docId: string; nodeIds: NodeId[] | 'all'; priority: TranslationPriority }
   | { type: 'reprioritize'; docId: string; visible: NodeId[]; nearby: NodeId[] }
   | { type: 'retranslate'; docId: string; nodeId: NodeId }
+  /** Commits a user-edited manual translation revision for a block or single sentence. */
+  | { type: 'editTranslation'; docId: string; nodeId: NodeId; text: string; segmentIndex?: number }
   /** Pauses queued work until resume; in-flight requests finish and commit. */
   | { type: 'cancel'; docId: string }
   /** Resumes a user pause or work paused by an auth or quota problem. */

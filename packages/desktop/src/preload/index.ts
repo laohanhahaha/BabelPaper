@@ -4,14 +4,24 @@ import type { BabelApi } from '../shared/ipc';
 const api: BabelApi = {
   platform: process.platform,
   openPdfDialog: () => ipcRenderer.invoke('dialog:openPdf'),
+  openPdfsDialog: () => ipcRenderer.invoke('dialog:openPdfs'),
   getInitialFile: () => ipcRenderer.invoke('file:initial'),
+  onOpenFile: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, file: import('../shared/ipc').OpenedFile) => listener(file);
+    ipcRenderer.on('file:open', handler);
+    return () => ipcRenderer.removeListener('file:open', handler);
+  },
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   getApiKeyStatus: (provider) => ipcRenderer.invoke('apiKey:status', provider),
   setApiKey: (provider, key) => ipcRenderer.invoke('apiKey:set', provider, key),
   clearApiKey: (provider) => ipcRenderer.invoke('apiKey:clear', provider),
   fetchRemoteModels: (input) => ipcRenderer.invoke('models:fetch', input),
+  testEmbeddingConnection: (input) => ipcRenderer.invoke('embedding:test', input),
   openFolder: (path) => ipcRenderer.invoke('shell:openPath', path),
+  pickLibraryDirectory: () => ipcRenderer.invoke('dialog:pickLibraryDir'),
+  relocateLibrary: (input) => ipcRenderer.invoke('library:relocate', input),
+  exportTranslatedPdf: (input) => ipcRenderer.invoke('export:pdf', input),
   syncTitleBarOverlay: (input) => ipcRenderer.send('window:syncTitleBar', input),
   getUpdateStatus: () => ipcRenderer.invoke('update:get'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),

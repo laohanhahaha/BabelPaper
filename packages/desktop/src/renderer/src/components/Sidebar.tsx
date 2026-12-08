@@ -17,7 +17,7 @@ import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore, type LeftTab } from '../store/uiStore';
 import { openFile, openPdf } from '../actions';
-import { exportManagedDocUrl, fetchManagedDocPdf, fetchWebPaper, hasEngineApi, isWebDevServer } from '../platform';
+import { exportDocumentPdf, exportManagedDocUrl, fetchManagedDocPdf, fetchWebPaper, hasEngineApi, isWebDevServer } from '../platform';
 import { goto, gotoPage } from '../controllers/navigation';
 import { PdfRegion } from './PdfRegion';
 import {
@@ -100,12 +100,11 @@ export function Sidebar() {
           <button
             type="button"
             className="rail-nav-item"
-            disabled={!doc}
-            title="全书检索寄存器/关键词 (Ctrl+F)"
+            title="全书 / 全库检索寄存器与关键词 (Ctrl+F)"
             onClick={() => setUi({ searchOpen: true })}
           >
             <IconSearch size={14} />
-            <span>全文搜索</span>
+            <span>全文 / 全库搜索</span>
             <span className="rail-nav-kbd">Ctrl+F</span>
           </button>
         )}
@@ -162,16 +161,20 @@ function DocumentProjectsTree() {
   const createSession = useAgentStore((s) => s.createSession);
   const deleteSession = useAgentStore((s) => s.deleteSession);
   const renameProject = useAgentStore((s) => s.renameProject);
+  const updateProjectMeta = useAgentStore((s) => s.updateProjectMeta);
   const removeProject = useAgentStore((s) => s.removeProject);
 
   const [showFilter, setShowFilter] = useState(false);
   const [filter, setFilter] = useState('');
+  const [activeTag, setActiveTag] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [addSearch, setAddSearch] = useState('');
   const [menuDocId, setMenuDocId] = useState<string | null>(null);
   const [confirmPurgeDocId, setConfirmPurgeDocId] = useState<string | null>(null);
   const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [taggingDocId, setTaggingDocId] = useState<string | null>(null);
+  const [tagDraft, setTagDraft] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -225,17 +228,27 @@ function DocumentProjectsTree() {
     }
   };
 
+  const allTags = Array.from(
+    new Set(projects.flatMap((p) => p.tags ?? []).map((t) => t.trim()).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+
   const q = filter.trim().toLowerCase();
+  const tagFiltered = activeTag
+    ? projects.filter((p) => (p.tags ?? []).some((t) => t.toLowerCase() === activeTag.toLowerCase()))
+    : projects;
   const visibleProjects = q
-    ? projects
+    ? tagFiltered
         .map((p) => {
-          const docMatches = p.title.toLowerCase().includes(q) || p.fileName.toLowerCase().includes(q);
+          const docMatches =
+            p.title.toLowerCase().includes(q) ||
+            p.fileName.toLowerCase().includes(q) ||
+            (p.tags ?? []).some((t) => t.toLowerCase().includes(q));
           const matchedSessions = p.sessions.filter((s) => s.title.toLowerCase().includes(q));
           if (!docMatches && matchedSessions.length === 0) return null;
           return docMatches ? p : { ...p, sessions: matchedSessions };
         })
         .filter((p): p is WorkspaceDocument => p !== null)
-    : projects;
+    : tagFiltered;
 
   const existingFileNames = new Set(projects.map((p) => p.fileName.toLowerCase()));
   const sampleCandidates = library.filter(
@@ -327,11 +340,44 @@ function DocumentProjectsTree() {
       {showFilter && (
         <input
           className="rail-filter proj-filter-input"
-          placeholder="筛选文档名或会话标题…"
+          placeholder="筛选文档名、标签或会话标题…"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           autoFocus
         />
+      )}
+
+      {allTags.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 4,
+            padding: '2px 2px 6px',
+          }}
+          role="tablist"
+          aria-label="按标签筛选"
+        >
+          <button
+            type="button"
+            className={`cmd-search-mode${activeTag === null ? ' on' : ''}`}
+            style={{ fontSize: 11, padding: '2px 7px' }}
+            onClick={() => setActiveTag(null)}
+          >
+            全部
+          </button>
+          {allTags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              className={`cmd-search-mode${activeTag === tag ? ' on' : ''}`}
+              style={{ fontSize: 11, padding: '2px 7px' }}
+              onClick={() => setActiveTag(activeTag === tag ? null : tag)}
+            >
+              #{tag}
+            </button>
+          ))}
+        </div>
       )}
 
       {visibleProjects.length === 0 ? (
@@ -395,12 +441,35 @@ function DocumentProjectsTree() {
                         autoFocus
                       />
                     </form>
+                  ) : taggingDocId === project.docId ? (
+                    <form
+                      className="proj-rename-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const nextTags = tagDraft
+                          .split(/[,，、;；]/)
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        void updateProjectMeta(project.docId, { tags: nextTags });
+                        setTaggingDocId(null);
+                      }}
+                    >
+                      <input
+                        className="proj-rename-input"
+                        placeholder="逗号分隔标签，如 芯片, STM32"
+                        value={tagDraft}
+                        onChange={(e) => setTagDraft(e.target.value)}
+                        onBlur={() => setTaggingDocId(null)}
+                        onKeyDown={(e) => e.key === 'Escape' && setTaggingDocId(null)}
+                        autoFocus
+                      />
+                    </form>
                   ) : (
                     <button
                       type="button"
                       className="proj-title-btn"
                       disabled={loading}
-                      title={`${displayTitle}（${project.pageCount} 页）`}
+                      title={`${displayTitle}（${project.pageCount} 页${(project.lastPage ?? 0) > 0 ? ` · 上次读至 p.${(project.lastPage ?? 0) + 1}` : ''}）`}
                       onClick={() => {
                         if (isDocActive) {
                           setCollapsed((prev) => ({ ...prev, [project.docId]: !prev[project.docId] }));
@@ -409,7 +478,15 @@ function DocumentProjectsTree() {
                         }
                       }}
                     >
-                      <span>{displayTitle}</span>
+                      <span>
+                        {project.pinned ? '📌 ' : ''}
+                        {displayTitle}
+                      </span>
+                      {(project.lastPage ?? 0) > 0 && project.pageCount > 0 && (
+                        <span className="muted" style={{ fontSize: 10.5, marginLeft: 5, flexShrink: 0 }}>
+                          p.{(project.lastPage ?? 0) + 1}/{project.pageCount}
+                        </span>
+                      )}
                     </button>
                   )}
 
@@ -447,6 +524,29 @@ function DocumentProjectsTree() {
                         onClick={() => {
                           setMenuDocId(null);
                           setConfirmPurgeDocId(null);
+                          void updateProjectMeta(project.docId, { pinned: !project.pinned });
+                        }}
+                      >
+                        {project.pinned ? '取消置顶' : '置顶文档'}
+                      </button>
+                      <button
+                        type="button"
+                        className="proj-popover-item"
+                        onClick={() => {
+                          setMenuDocId(null);
+                          setConfirmPurgeDocId(null);
+                          setTaggingDocId(project.docId);
+                          setTagDraft((project.tags ?? []).join(', '));
+                        }}
+                      >
+                        编辑标签…
+                      </button>
+                      <button
+                        type="button"
+                        className="proj-popover-item"
+                        onClick={() => {
+                          setMenuDocId(null);
+                          setConfirmPurgeDocId(null);
                           setRenamingDocId(project.docId);
                           setRenameDraft(displayTitle);
                         }}
@@ -465,20 +565,44 @@ function DocumentProjectsTree() {
                         新建会话
                       </button>
                       {hasEngineApi && (
-                        <button
-                          type="button"
-                          className="proj-popover-item"
-                          onClick={() => {
-                            setMenuDocId(null);
-                            setConfirmPurgeDocId(null);
-                            const a = document.createElement('a');
-                            a.href = exportManagedDocUrl(project.docId);
-                            a.download = '';
-                            a.click();
-                          }}
-                        >
-                          导出知识包 (.md)
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="proj-popover-item"
+                            onClick={() => {
+                              setMenuDocId(null);
+                              setConfirmPurgeDocId(null);
+                              void exportDocumentPdf({ docId: project.docId, title: displayTitle, mode: 'target', onlyTranslated: true });
+                            }}
+                          >
+                            导出中文译文 PDF
+                          </button>
+                          <button
+                            type="button"
+                            className="proj-popover-item"
+                            onClick={() => {
+                              setMenuDocId(null);
+                              setConfirmPurgeDocId(null);
+                              void exportDocumentPdf({ docId: project.docId, title: displayTitle, mode: 'bilingual', onlyTranslated: true });
+                            }}
+                          >
+                            导出双语对照 PDF
+                          </button>
+                          <button
+                            type="button"
+                            className="proj-popover-item"
+                            onClick={() => {
+                              setMenuDocId(null);
+                              setConfirmPurgeDocId(null);
+                              const a = document.createElement('a');
+                              a.href = exportManagedDocUrl(project.docId);
+                              a.download = '';
+                              a.click();
+                            }}
+                          >
+                            导出知识包 (.md)
+                          </button>
+                        </>
                       )}
                       <div className="proj-popover-sep" />
                       <button

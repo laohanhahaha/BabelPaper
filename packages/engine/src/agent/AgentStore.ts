@@ -168,6 +168,19 @@ export class AgentStore {
     if (!cols.some((c) => c.name === 'subagents')) {
       db.exec('ALTER TABLE agent_messages ADD COLUMN subagents TEXT');
     }
+    const docCols = db.prepare('PRAGMA table_info(workspace_documents)').all() as Row[];
+    if (!docCols.some((c) => c.name === 'pinned')) {
+      db.exec('ALTER TABLE workspace_documents ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!docCols.some((c) => c.name === 'tags_json')) {
+      db.exec("ALTER TABLE workspace_documents ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!docCols.some((c) => c.name === 'last_page')) {
+      db.exec('ALTER TABLE workspace_documents ADD COLUMN last_page INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!docCols.some((c) => c.name === 'updated_at')) {
+      db.exec("ALTER TABLE workspace_documents ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''");
+    }
     return new AgentStore(db, options);
   }
 
@@ -176,6 +189,32 @@ export class AgentStore {
   }
 
   // ----------------------------------------------------- workspace documents
+
+  private parseTagsJson(raw: unknown): string[] {
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((t) => String(t).trim()).filter(Boolean).slice(0, 16);
+    } catch {
+      return [];
+    }
+  }
+
+  private normalizeTags(tags: readonly string[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of tags) {
+      const clean = raw.trim().slice(0, 32);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= 16) break;
+    }
+    return out;
+  }
 
   upsertDocument(input: {
     docId: string;
@@ -187,15 +226,16 @@ export class AgentStore {
   }): WorkspaceDocument {
     const now = nowIso();
     const existing = this.db
-      .prepare('SELECT doc_id, title, added_at, source, size_bytes FROM workspace_documents WHERE doc_id = ?')
+      .prepare('SELECT doc_id, title, added_at, source, size_bytes, pinned, tags_json, last_page FROM workspace_documents WHERE doc_id = ?')
       .get(input.docId) as Row | undefined;
     if (existing) {
       this.db
-        .prepare('UPDATE workspace_documents SET file_name = ?, page_count = ?, size_bytes = ?, last_opened_at = ? WHERE doc_id = ?')
+        .prepare('UPDATE workspace_documents SET file_name = ?, page_count = ?, size_bytes = ?, last_opened_at = ?, updated_at = ? WHERE doc_id = ?')
         .run(
           input.fileName,
           input.pageCount,
           input.sizeBytes ?? Number(existing.size_bytes ?? 0),
+          now,
           now,
           input.docId,
         );
@@ -208,6 +248,10 @@ export class AgentStore {
         sizeBytes: input.sizeBytes ?? Number(existing.size_bytes ?? 0),
         addedAt: String(existing.added_at),
         lastOpenedAt: now,
+        pinned: Boolean(existing.pinned),
+        tags: this.parseTagsJson(existing.tags_json),
+        lastPage: Math.max(0, Number(existing.last_page ?? 0)),
+        updatedAt: now,
         sessions: this.listSessions(input.docId),
       };
     }
@@ -215,9 +259,9 @@ export class AgentStore {
     const sizeBytes = input.sizeBytes ?? 0;
     this.db
       .prepare(
-        'INSERT INTO workspace_documents (doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO workspace_documents (doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(input.docId, input.fileName, input.title, source, input.pageCount, sizeBytes, now, now);
+      .run(input.docId, input.fileName, input.title, source, input.pageCount, sizeBytes, now, now, now);
     return {
       docId: input.docId,
       fileName: input.fileName,
@@ -227,13 +271,19 @@ export class AgentStore {
       sizeBytes,
       addedAt: now,
       lastOpenedAt: now,
+      pinned: false,
+      tags: [],
+      lastPage: 0,
+      updatedAt: now,
       sessions: this.listSessions(input.docId),
     };
   }
 
   listWorkspaceTree(): WorkspaceDocument[] {
     const docRows = this.db
-      .prepare('SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at FROM workspace_documents ORDER BY last_opened_at DESC')
+      .prepare(
+        'SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, pinned, tags_json, last_page, updated_at FROM workspace_documents ORDER BY pinned DESC, last_opened_at DESC',
+      )
       .all() as Row[];
     const sessionRows = this.db
       .prepare(`
@@ -271,6 +321,10 @@ export class AgentStore {
         sizeBytes: Number(r.size_bytes ?? 0),
         addedAt: String(r.added_at),
         lastOpenedAt: String(r.last_opened_at),
+        pinned: Boolean(r.pinned),
+        tags: this.parseTagsJson(r.tags_json),
+        lastPage: Math.max(0, Number(r.last_page ?? 0)),
+        updatedAt: String(r.updated_at || r.last_opened_at || ''),
         sessions: byDoc.get(docId) ?? [],
       };
     });
@@ -278,7 +332,9 @@ export class AgentStore {
 
   getDocument(docId: string): WorkspaceDocument | null {
     const r = this.db
-      .prepare('SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at FROM workspace_documents WHERE doc_id = ?')
+      .prepare(
+        'SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, pinned, tags_json, last_page, updated_at FROM workspace_documents WHERE doc_id = ?',
+      )
       .get(docId) as Row | undefined;
     if (!r) return null;
     return {
@@ -290,6 +346,10 @@ export class AgentStore {
       sizeBytes: Number(r.size_bytes ?? 0),
       addedAt: String(r.added_at),
       lastOpenedAt: String(r.last_opened_at),
+      pinned: Boolean(r.pinned),
+      tags: this.parseTagsJson(r.tags_json),
+      lastPage: Math.max(0, Number(r.last_page ?? 0)),
+      updatedAt: String(r.updated_at || r.last_opened_at || ''),
       sessions: this.listSessions(docId),
     };
   }
@@ -297,7 +357,27 @@ export class AgentStore {
   renameDocument(docId: string, title: string): void {
     const clean = title.trim();
     if (!clean) return;
-    this.db.prepare('UPDATE workspace_documents SET title = ? WHERE doc_id = ?').run(clean, docId);
+    this.db.prepare('UPDATE workspace_documents SET title = ?, updated_at = ? WHERE doc_id = ?').run(clean, nowIso(), docId);
+  }
+
+  updateDocumentMeta(
+    docId: string,
+    patch: { title?: string; pinned?: boolean; tags?: readonly string[]; lastPage?: number },
+  ): WorkspaceDocument | null {
+    const current = this.getDocument(docId);
+    if (!current) return null;
+    const title = patch.title?.trim() ? patch.title.trim() : current.title;
+    const pinned = typeof patch.pinned === 'boolean' ? patch.pinned : Boolean(current.pinned);
+    const tags = Array.isArray(patch.tags) ? this.normalizeTags(patch.tags) : (current.tags ?? []);
+    const lastPage =
+      typeof patch.lastPage === 'number' && Number.isFinite(patch.lastPage)
+        ? Math.max(0, Math.trunc(patch.lastPage))
+        : (current.lastPage ?? 0);
+    const now = nowIso();
+    this.db
+      .prepare('UPDATE workspace_documents SET title = ?, pinned = ?, tags_json = ?, last_page = ?, updated_at = ? WHERE doc_id = ?')
+      .run(title, pinned ? 1 : 0, JSON.stringify(tags), lastPage, now, docId);
+    return this.getDocument(docId);
   }
 
   removeDocument(docId: string): void {

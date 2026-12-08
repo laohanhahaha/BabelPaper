@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_SETTINGS, type ModelSettings, type ProviderProfile } from './ipc';
-import { isValidKeyScope, resolveActiveModelConfig } from './providerResolution';
+import {
+  EMBEDDING_KEY_SCOPE,
+  isValidKeyScope,
+  normalizeEmbeddingSettings,
+  resolveActiveModelConfig,
+  resolveEmbeddingRuntimeConfig,
+} from './providerResolution';
 
 describe('multi-provider resolution and scoped API keys', () => {
   it('validates safe API key scope identifiers and rejects traversal or spaces', () => {
@@ -110,6 +116,82 @@ describe('multi-provider resolution and scoped API keys', () => {
       baseUrl: 'https://api.deepseek.com',
       translationModel: 'deepseek-flash',
       effortPreset: 'off-low-high',
+    });
+  });
+
+  it('resolves desktop embedding config across dedicated, inherited, and local no-key modes', () => {
+    const keys: Record<string, string> = {
+      [EMBEDDING_KEY_SCOPE]: 'sk-embed-secret',
+      openai: 'sk-chat-secret',
+    };
+    const getKey = (scope: string) => keys[scope] ?? null;
+
+    expect(isValidKeyScope(EMBEDDING_KEY_SCOPE)).toBe(true);
+
+    // Disabled returns null unless requireEnabled=false (for health check button).
+    expect(
+      resolveEmbeddingRuntimeConfig(
+        { enabled: false, protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', model: 'BAAI/bge-m3', keyMode: 'dedicated' },
+        DEFAULT_SETTINGS.model,
+        getKey,
+      ),
+    ).toBeNull();
+
+    expect(
+      resolveEmbeddingRuntimeConfig(
+        { enabled: false, protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1/', model: 'BAAI/bge-m3', keyMode: 'dedicated' },
+        DEFAULT_SETTINGS.model,
+        getKey,
+        { requireEnabled: false },
+      ),
+    ).toEqual({
+      protocol: 'openai',
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'BAAI/bge-m3',
+      apiKey: 'sk-embed-secret',
+    });
+
+    // Inherit active chat provider key & default Gemini endpoint.
+    expect(
+      resolveEmbeddingRuntimeConfig(
+        { enabled: true, protocol: 'gemini', baseUrl: '', model: 'text-embedding-004', keyMode: 'inherit' },
+        DEFAULT_SETTINGS.model,
+        getKey,
+      ),
+    ).toEqual({
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      model: 'text-embedding-004',
+      apiKey: 'sk-chat-secret',
+    });
+
+    // Local Ollama requires no API key.
+    expect(
+      resolveEmbeddingRuntimeConfig(
+        { enabled: true, protocol: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', model: 'nomic-embed-text', keyMode: 'none' },
+        DEFAULT_SETTINGS.model,
+        () => null,
+      ),
+    ).toEqual({
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'nomic-embed-text',
+      apiKey: undefined,
+    });
+
+    // Remote endpoint missing required key returns null instead of sending unauthenticated requests.
+    expect(
+      resolveEmbeddingRuntimeConfig(
+        { enabled: true, protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', model: 'BAAI/bge-m3', keyMode: 'dedicated' },
+        DEFAULT_SETTINGS.model,
+        () => null,
+      ),
+    ).toBeNull();
+
+    expect(normalizeEmbeddingSettings(undefined)).toMatchObject({
+      enabled: false,
+      protocol: 'openai',
+      keyMode: 'dedicated',
     });
   });
 });

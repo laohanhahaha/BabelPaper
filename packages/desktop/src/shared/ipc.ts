@@ -97,6 +97,80 @@ export interface ModelSettings {
 
 export type PaperTone = 'matte' | 'mist' | 'stone' | 'white' | 'sepia';
 
+export type EmbeddingProtocol = 'openai' | 'gemini';
+export type EmbeddingKeyMode = 'dedicated' | 'inherit' | 'none';
+
+export interface EmbeddingSettings {
+  /** Enable 4th-channel dense vector retrieval in Hybrid RRF. */
+  enabled: boolean;
+  /** Wire protocol (`openai` for `/v1/embeddings` incl. SiliconFlow/OpenAI/Ollama; `gemini` for native `batchEmbedContents`). */
+  protocol: EmbeddingProtocol;
+  /** Endpoint Base URL (e.g. `https://api.siliconflow.cn/v1`, `https://api.openai.com/v1`, `http://127.0.0.1:11434/v1`). */
+  baseUrl: string;
+  /** Embedding model ID (e.g. `BAAI/bge-m3`, `text-embedding-3-small`, `nomic-embed-text`). */
+  model: string;
+  /** Key resolution strategy: dedicated encrypted key (`embedding:api`), inherit active chat provider key, or no key (local Ollama). */
+  keyMode: EmbeddingKeyMode;
+}
+
+export const DEFAULT_EMBEDDING_SETTINGS: EmbeddingSettings = {
+  enabled: false,
+  protocol: 'openai',
+  baseUrl: 'https://api.siliconflow.cn/v1',
+  model: 'BAAI/bge-m3',
+  keyMode: 'dedicated',
+};
+
+export interface EmbeddingTestResult {
+  ok: boolean;
+  dims: number;
+  latencyMs: number;
+  model: string;
+}
+
+export type LibraryRelocateMode = 'migrate' | 'switch';
+
+export interface LibraryRelocateRequest {
+  /** Target directory path; omit or pass empty string to reset to default `<userData>/library`. */
+  targetDir: string;
+  mode: LibraryRelocateMode;
+  removeOld?: boolean;
+}
+
+export interface LibraryRelocateResult {
+  ok: boolean;
+  libraryDir: string;
+  previousDir: string;
+  isDefault: boolean;
+  copiedFiles: number;
+  removedOld: boolean;
+}
+
+export interface DirectoryInspectResult {
+  path: string;
+  exists: boolean;
+  isEmpty: boolean;
+  hasExistingLibrary: boolean;
+  sameAsCurrent: boolean;
+  conflictReason?: string;
+}
+
+export interface PdfExportRequest {
+  docId: string;
+  title: string;
+  mode: 'target' | 'bilingual';
+  onlyTranslated?: boolean;
+  /** Optional comma-separated 0-based page indices. */
+  pages?: number[];
+}
+
+export interface PdfExportResult {
+  canceled?: boolean;
+  saved?: boolean;
+  path?: string;
+  bytes?: number;
+}
+
 export type WebSearchProviderId = 'native' | 'tavily' | 'exa' | 'brave' | 'serper' | 'bocha';
 export type LiteratureSourceId = 'openalex' | 'arxiv' | 'semantic_scholar' | 'crossref' | 'pubmed';
 
@@ -132,6 +206,9 @@ export function clampBrightness(value: unknown, fallback: number): number {
 export interface AppSettings {
   model: ModelSettings;
   search?: SearchSettings;
+  embedding?: EmbeddingSettings;
+  /** Optional custom Managed Library root directory (empty = default `<userData>/library`). */
+  libraryDir?: string;
   theme: 'light' | 'dark' | 'system';
   paperTone: PaperTone;
   /** Eye-care brightness percentage for Light mode (45–100, default 86). */
@@ -172,6 +249,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       translationReasoningEffort: 'high', reviewReasoningEffort: 'high', translationMaxOutputTokens: 128_000, reviewMaxOutputTokens: 128_000 },
   },
   search: { ...DEFAULT_SEARCH_SETTINGS },
+  embedding: { ...DEFAULT_EMBEDDING_SETTINGS },
   theme: 'system',
   paperTone: 'matte',
   lightBrightness: DEFAULT_LIGHT_BRIGHTNESS,
@@ -186,8 +264,12 @@ export interface EngineApiInfo {
 export interface BabelApi {
   platform: string;
   openPdfDialog(): Promise<OpenedFile | null>;
+  /** Multi-select PDF open dialog for batch importing into the Managed Library. */
+  openPdfsDialog?(): Promise<OpenedFile[]>;
   /** File passed on the command line or via BABEL_OPEN, if any. */
   getInitialFile(): Promise<OpenedFile | null>;
+  /** Fired when a second instance or OS file-association asks the running app to open a PDF. */
+  onOpenFile?(listener: (file: OpenedFile) => void): () => void;
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<void>;
   getApiKeyStatus(scope: string): Promise<ApiKeyStatus>;
@@ -195,8 +277,16 @@ export interface BabelApi {
   clearApiKey(scope: string): Promise<ApiKeyStatus>;
   /** Fetches available remote model IDs via the host (never leaks plaintext API keys to renderer). */
   fetchRemoteModels?(input: { provider: ProviderId; baseUrl: string; keyScope?: string }): Promise<RemoteModelInfo[]>;
+  /** Tests an Embedding API configuration via the host without leaking plaintext API keys to renderer. */
+  testEmbeddingConnection?(input: EmbeddingSettings): Promise<EmbeddingTestResult>;
   /** Opens a local app-managed folder (e.g. Managed Library) in the OS file explorer. */
   openFolder?(path: string): Promise<void>;
+  /** Opens a native directory picker and inspects whether the chosen folder is valid / has an existing library. */
+  pickLibraryDirectory?(): Promise<DirectoryInspectResult | null>;
+  /** Migrates or switches the Managed Library to a new folder (or resets to default when `targetDir` is empty). */
+  relocateLibrary?(input: LibraryRelocateRequest): Promise<LibraryRelocateResult>;
+  /** Renders translated/bilingual document HTML via Electron `printToPDF` and saves a real A4 PDF to disk. */
+  exportTranslatedPdf?(input: PdfExportRequest): Promise<PdfExportResult>;
   /** Synchronizes native Windows/Linux titleBarOverlay colors with the live eye-care dimmer veil. */
   syncTitleBarOverlay?(input: { dark: boolean; paperTone: PaperTone; dimOpacity: number }): void;
   getUpdateStatus(): Promise<UpdateStatus>;

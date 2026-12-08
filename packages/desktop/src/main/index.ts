@@ -1,18 +1,42 @@
-import { app, BrowserWindow, contentTracing, dialog, ipcMain, nativeTheme, net, shell } from 'electron';
-import { readFile, writeFile } from 'node:fs/promises';
+import { app, BrowserWindow, contentTracing, dialog, ipcMain, nativeTheme, net, screen, shell } from 'electron';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { fetchProviderModels } from '@babelpaper/engine';
+import { fetchProviderModels, HttpEmbeddingProvider } from '@babelpaper/engine';
 import {
   DEFAULT_DARK_BRIGHTNESS,
   DEFAULT_LIGHT_BRIGHTNESS,
   clampBrightness,
   type AppSettings,
+  type EmbeddingSettings,
+  type LibraryRelocateRequest,
   type OpenedFile,
   type PaperTone,
+  type PdfExportRequest,
   type ProviderId,
 } from '../shared/ipc';
+import { resolveEmbeddingRuntimeConfig } from '../shared/providerResolution';
 import { apiKeyStatus, clearApiKey, getApiKey, loadSettings, saveSettings, setApiKey } from './settings';
-import { connectRenderer, getEngineApiInfo, reconfigureEngine, startEngine, stopEngine } from './engineHost';
+import {
+  connectRenderer,
+  getActiveLibraryDir,
+  getDefaultLibraryDir,
+  getEngineApiInfo,
+  reconfigureEngine,
+  restartEngine,
+  startEngine,
+  stopEngine,
+} from './engineHost';
+import { executeLibraryRelocation, inspectLibraryDirectory } from './libraryRelocate';
+import {
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  clampWindowBounds,
+  extractPdfArg,
+  loadWindowState,
+  saveWindowState,
+  type WindowBoundsState,
+} from './windowState';
 import { updates } from './updates';
 
 app.setAppUserModelId('com.babelpaper.desktop');
@@ -33,16 +57,47 @@ if (process.env.BABEL_TEST_USER_DATA && !app.isPackaged) app.setPath('userData',
 const dataDirectory = process.argv.find((arg) => arg.startsWith('--data-dir='))?.slice('--data-dir='.length);
 if (dataDirectory) app.setPath('userData', resolve(dataDirectory));
 
+const isolatedProfile = benchmark || Boolean(process.env.BABEL_TEST_USER_DATA) || Boolean(dataDirectory);
+const hasSingleInstanceLock = isolatedProfile ? true : app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+}
+
+let mainWindow: BrowserWindow | null = null;
+let pendingOpenFilePath: string | null = null;
+
 async function readPdf(path: string): Promise<OpenedFile> {
   const data = await readFile(path);
   return { path, name: basename(path), data: new Uint8Array(data) };
 }
 
 function initialFilePath(): string | null {
+  if (pendingOpenFilePath) {
+    const p = pendingOpenFilePath;
+    pendingOpenFilePath = null;
+    return p;
+  }
   const fromEnv = process.env.BABEL_OPEN;
   if (fromEnv) return resolve(fromEnv);
-  const fromArgs = process.argv.slice(1).find((arg) => arg.toLowerCase().endsWith('.pdf'));
-  return fromArgs ? resolve(fromArgs) : null;
+  return extractPdfArg(process.argv);
+}
+
+function dispatchExternalPdf(filePath: string): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) {
+    pendingOpenFilePath = filePath;
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  void readPdf(filePath)
+    .then((opened) => {
+      if (!win.isDestroyed()) win.webContents.send('file:open', opened);
+    })
+    .catch((error) => {
+      console.warn('[open-file failed]', filePath, error);
+    });
 }
 
 function blendHexWithVeil(hex: string, dimOpacity: number): string {
@@ -94,11 +149,19 @@ function titleBarColors(
 
 function createWindow(): BrowserWindow {
   const initialOverlay = titleBarColors();
+  const windowStatePath = join(app.getPath('userData'), 'window-state.json');
+  const displays = screen.getAllDisplays().map((d) => d.workArea);
+  const savedBounds = benchmark
+    ? { width: 1480, height: 920, maximized: false }
+    : clampWindowBounds(loadWindowState(windowStatePath), displays);
+
   const win = new BrowserWindow({
-    width: 1480,
-    height: 920,
-    minWidth: 960,
-    minHeight: 600,
+    x: savedBounds.x,
+    y: savedBounds.y,
+    width: savedBounds.width,
+    height: savedBounds.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     show: false,
     title: 'BabelPaper',
     backgroundColor: initialOverlay.color,
@@ -114,9 +177,48 @@ function createWindow(): BrowserWindow {
       offscreen: offscreenBenchmark,
     },
   });
+  mainWindow = win;
+
+  if (!benchmark && !offscreenBenchmark) {
+    let saveTimer: ReturnType<typeof setTimeout> | null = null;
+    const captureBounds = (): WindowBoundsState => {
+      const maximized = win.isMaximized();
+      const b = maximized ? win.getNormalBounds() : win.getBounds();
+      return { x: b.x, y: b.y, width: b.width, height: b.height, maximized };
+    };
+    const scheduleSave = () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        if (!win.isDestroyed()) saveWindowState(windowStatePath, captureBounds());
+      }, 300);
+    };
+    win.on('resize', scheduleSave);
+    win.on('move', scheduleSave);
+    win.on('maximize', scheduleSave);
+    win.on('unmaximize', scheduleSave);
+    win.on('close', () => {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      if (!win.isDestroyed()) saveWindowState(windowStatePath, captureBounds());
+    });
+  }
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
 
   if (offscreenBenchmark) win.webContents.setFrameRate(60);
-  win.once('ready-to-show', () => { if (offscreenBenchmark) return; if (benchmark) win.showInactive(); else win.show(); });
+  win.once('ready-to-show', () => {
+    if (offscreenBenchmark) return;
+    if (benchmark) {
+      win.showInactive();
+      return;
+    }
+    if (savedBounds.maximized) win.maximize();
+    win.show();
+  });
 
   // External links open in the system browser; the app never navigates away.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -210,13 +312,33 @@ function registerIpc(): void {
   ipcMain.handle('dialog:openPdf', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const options: Electron.OpenDialogOptions = {
-      title: '打开论文',
+      title: '打开论文或手册 PDF',
       filters: [{ name: 'PDF', extensions: ['pdf'] }],
       properties: ['openFile'],
     };
     const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
     const path = result.filePaths[0];
     return result.canceled || !path ? null : readPdf(path);
+  });
+
+  ipcMain.handle('dialog:openPdfs', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const options: Electron.OpenDialogOptions = {
+      title: '导入 PDF 文档（可多选）',
+      filters: [{ name: 'PDF', extensions: ['pdf'] }],
+      properties: ['openFile', 'multiSelections'],
+    };
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || result.filePaths.length === 0) return [];
+    const opened: OpenedFile[] = [];
+    for (const filePath of result.filePaths) {
+      try {
+        opened.push(await readPdf(filePath));
+      } catch (error) {
+        console.warn('[openPdfs failed]', filePath, error);
+      }
+    }
+    return opened;
   });
 
   ipcMain.handle('file:initial', async () => {
@@ -267,10 +389,147 @@ function registerIpc(): void {
       fetch: net.fetch as unknown as typeof globalThis.fetch,
     });
   });
+  ipcMain.handle('embedding:test', async (_event, input: EmbeddingSettings) => {
+    const settings = loadSettings();
+    const runtime = resolveEmbeddingRuntimeConfig(input, settings.model, getApiKey, { requireEnabled: false });
+    if (!runtime) {
+      throw new Error('请填写完整的 Embedding 接口地址、模型名以及所需 API Key');
+    }
+    const startedAt = Date.now();
+    const provider = new HttpEmbeddingProvider({
+      protocol: runtime.protocol,
+      baseUrl: runtime.baseUrl,
+      model: runtime.model,
+      apiKey: runtime.apiKey,
+      fetch: net.fetch as unknown as typeof globalThis.fetch,
+    });
+    const vec = await provider.embedQuery('BabelPaper vector retrieval health check');
+    return {
+      ok: true,
+      dims: vec.length,
+      latencyMs: Date.now() - startedAt,
+      model: runtime.model,
+    };
+  });
+  ipcMain.handle('dialog:pickLibraryDir', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const options: Electron.OpenDialogOptions = {
+      title: '选择新的本地托管文档库目录',
+      defaultPath: getActiveLibraryDir(),
+      properties: ['openDirectory', 'createDirectory'],
+    };
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    const chosen = result.filePaths[0];
+    if (result.canceled || !chosen) return null;
+    return inspectLibraryDirectory(getActiveLibraryDir(), chosen);
+  });
+  ipcMain.handle('library:relocate', async (_event, input: LibraryRelocateRequest) => {
+    const previousDir = getActiveLibraryDir();
+    const defaultDir = getDefaultLibraryDir();
+    const targetDir = input.targetDir?.trim() ? resolve(input.targetDir.trim()) : defaultDir;
+    const isDefault =
+      (process.platform === 'win32' ? targetDir.toLowerCase() : targetDir) ===
+      (process.platform === 'win32' ? defaultDir.toLowerCase() : defaultDir);
+
+    const check = inspectLibraryDirectory(previousDir, targetDir);
+    if (check.conflictReason) {
+      throw new Error(check.conflictReason);
+    }
+
+    await stopEngine();
+    let relocated = { copiedFiles: 0, removedOld: false };
+    try {
+      relocated = executeLibraryRelocation(previousDir, targetDir, {
+        mode: input.mode,
+        removeOld: Boolean(input.removeOld),
+      });
+      const currentSettings = loadSettings();
+      saveSettings({
+        ...currentSettings,
+        libraryDir: isDefault ? undefined : targetDir,
+      });
+    } finally {
+      await restartEngine();
+    }
+
+    return {
+      ok: true,
+      libraryDir: targetDir,
+      previousDir,
+      isDefault,
+      copiedFiles: relocated.copiedFiles,
+      removedOld: relocated.removedOld,
+    };
+  });
+  ipcMain.handle('export:pdf', async (event, input: PdfExportRequest) => {
+    const api = await getEngineApiInfo();
+    if (!api) throw new Error('本地文档引擎尚未就绪');
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const suffix = input.mode === 'bilingual' ? '双语对照' : '中文译文';
+    const safeTitle = (input.title || 'document').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 72) || 'document';
+    const saveOpts: Electron.SaveDialogOptions = {
+      title: `导出 ${suffix} PDF`,
+      defaultPath: join(app.getPath('documents'), `${safeTitle}-${suffix}.pdf`),
+      filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
+    };
+    const saveRes = win ? await dialog.showSaveDialog(win, saveOpts) : await dialog.showSaveDialog(saveOpts);
+    if (saveRes.canceled || !saveRes.filePath) {
+      return { canceled: true };
+    }
+
+    const qs = new URLSearchParams({
+      mode: input.mode,
+      onlyTranslated: input.onlyTranslated === false ? '0' : '1',
+    });
+    if (input.pages && input.pages.length > 0) {
+      qs.set('pages', input.pages.join(','));
+    }
+    const resp = await net.fetch(
+      `${api.baseUrl}/api/web/workspace/${encodeURIComponent(input.docId)}/print-html?${qs.toString()}`,
+      { headers: { 'X-Babel-Token': api.token } },
+    );
+    if (!resp.ok) {
+      throw new Error(`生成打印页面失败（HTTP ${resp.status}）`);
+    }
+    const html = await resp.text();
+    const tempHtmlPath = join(tmpdir(), `babelpaper-export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.html`);
+    await writeFile(tempHtmlPath, html, 'utf8');
+
+    const printWin = new BrowserWindow({
+      show: false,
+      width: 900,
+      height: 1200,
+      webPreferences: {
+        javascript: false,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+    try {
+      await printWin.loadFile(tempHtmlPath);
+      const pdfBytes = await printWin.webContents.printToPDF({
+        printBackground: true,
+        pageSize: 'A4',
+        preferCSSPageSize: true,
+      });
+      await writeFile(saveRes.filePath, pdfBytes);
+      return { saved: true, path: saveRes.filePath, bytes: pdfBytes.byteLength };
+    } finally {
+      if (!printWin.isDestroyed()) printWin.destroy();
+      await rm(tempHtmlPath, { force: true }).catch(() => undefined);
+    }
+  });
   ipcMain.handle('shell:openPath', async (_event, dirPath: string) => {
-    const allowedRoot = resolve(app.getPath('userData'));
+    const allowedRoots = [resolve(app.getPath('userData')), resolve(getActiveLibraryDir())];
     const target = resolve(dirPath);
-    if (target === allowedRoot || target.startsWith(`${allowedRoot}\\`) || target.startsWith(`${allowedRoot}/`)) {
+    const normalizeForCheck = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const normTarget = normalizeForCheck(target);
+    const allowed = allowedRoots.some((root) => {
+      const normRoot = normalizeForCheck(root);
+      return normTarget === normRoot || normTarget.startsWith(`${normRoot}\\`) || normTarget.startsWith(`${normRoot}/`);
+    });
+    if (allowed) {
       await shell.openPath(target);
     }
   });
@@ -279,19 +538,41 @@ function registerIpc(): void {
   ipcMain.handle('engine:api', () => getEngineApiInfo());
 }
 
-app.whenReady().then(() => {
-  if (benchmark && process.env.BABEL_STARTUP_TRACE) {
-    void contentTracing.startRecording({ included_categories: ['devtools.timeline', 'blink.user_timing', 'v8'] }).then(() => {
-      setTimeout(() => { void contentTracing.stopRecording(resolve(process.env.BABEL_STARTUP_TRACE!)); }, 5000);
-    });
-  }
-  registerIpc();
-  startEngine();
-  createWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+if (hasSingleInstanceLock) {
+  app.on('second-instance', (_event, argv, workingDirectory) => {
+    const pdfPath = extractPdfArg(argv, workingDirectory);
+    if (pdfPath) {
+      dispatchExternalPdf(pdfPath);
+      return;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
   });
-});
+
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    if (filePath.toLowerCase().endsWith('.pdf')) {
+      dispatchExternalPdf(resolve(filePath));
+    }
+  });
+
+  app.whenReady().then(() => {
+    if (benchmark && process.env.BABEL_STARTUP_TRACE) {
+      void contentTracing.startRecording({ included_categories: ['devtools.timeline', 'blink.user_timing', 'v8'] }).then(() => {
+        setTimeout(() => { void contentTracing.stopRecording(resolve(process.env.BABEL_STARTUP_TRACE!)); }, 5000);
+      });
+    }
+    registerIpc();
+    startEngine();
+    createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

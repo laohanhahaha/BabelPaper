@@ -137,7 +137,31 @@ export interface WorkspaceDocument {
   sizeBytes: number;
   addedAt: string;
   lastOpenedAt: string;
+  pinned?: boolean;
+  tags?: string[];
+  /** 0-based last read page persisted in `library.sqlite` (cloud-sync friendly). */
+  lastPage?: number;
+  updatedAt?: string;
   sessions: AgentSession[];
+}
+
+export interface LibrarySearchHit {
+  docId: string;
+  title: string;
+  fileName: string;
+  pageIndex: number;
+  heading?: string;
+  snippet: string;
+  matchCount: number;
+  score: number;
+}
+
+export interface LibrarySearchResult {
+  query: string;
+  mode: 'auto' | 'exact' | 'symbol';
+  totalDocs: number;
+  indexedDocs: number;
+  matches: LibrarySearchHit[];
 }
 
 export interface AgentSession {

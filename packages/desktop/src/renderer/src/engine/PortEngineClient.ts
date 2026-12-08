@@ -204,6 +204,10 @@ export class PortEngineClient implements EngineClient {
     await this.send({ type: 'retranslate', docId, nodeId });
   }
 
+  async editTranslation(docId: string, nodeId: NodeId, text: string, segmentIndex?: number): Promise<void> {
+    await this.send({ type: 'editTranslation', docId, nodeId, text, segmentIndex });
+  }
+
   async cancel(docId: string): Promise<void> {
     await this.send({ type: 'cancel', docId });
   }

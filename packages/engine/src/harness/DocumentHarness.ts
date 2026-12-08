@@ -228,6 +228,9 @@ export class DocumentHarness {
       case 'retranslate':
         this.session(command.docId).retranslate(command.nodeId);
         return { type: 'ok' };
+      case 'editTranslation':
+        this.session(command.docId).editTranslation(command.nodeId, command.text, command.segmentIndex);
+        return { type: 'ok' };
       case 'cancel':
         this.session(command.docId).cancel();
         return { type: 'ok' };
