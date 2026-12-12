@@ -52,15 +52,21 @@ jobs:
           - target: win-x64
             os: windows-latest
             cmd: pnpm package:win
-          - target: mac
+          - target: mac-arm64
             os: macos-latest
             cmd: pnpm package:mac
-          - target: linux
+          - target: linux-x64
             os: ubuntu-latest
             cmd: pnpm package:linux
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Linux AppImage runtime (libfuse2)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse2
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -108,7 +114,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
-          sha256sum BabelPaper-* latest*.yml > SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release

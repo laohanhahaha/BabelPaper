@@ -16,15 +16,17 @@ module.exports = {
   asar: true,
   asarUnpack: ['**/*.node'],
   npmRebuild: false, // Canvas uses Node-API binaries, SQLite is built into Electron.
-  electronDist: resolve(__dirname, 'node_modules/electron/dist'),
+  ...(process.platform === 'win32' || process.platform === 'linux'
+    ? { electronDist: resolve(__dirname, 'node_modules/electron/dist') }
+    : {}),
   artifactName: 'BabelPaper-${version}-${arch}-setup.${ext}',
   win: { target: [{ target: 'nsis', arch: ['x64'] }], icon: 'build/icon.ico', signExecutable: false },
   mac: {
     category: 'public.app-category.productivity',
     icon: 'build/icon.png',
     target: [
-      { target: 'dmg', arch: ['arm64', 'x64'] },
-      { target: 'zip', arch: ['arm64', 'x64'] },
+      { target: 'dmg', arch: [process.arch === 'x64' ? 'x64' : 'arm64'] },
+      { target: 'zip', arch: [process.arch === 'x64' ? 'x64' : 'arm64'] },
     ],
     artifactName: 'BabelPaper-${version}-${arch}.${ext}',
     identity: null,
