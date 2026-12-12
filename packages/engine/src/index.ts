@@ -188,10 +188,23 @@ export {
   formatBibTeX,
   formatRIS,
   generateCitationKey,
+  parseBibFileField,
   parseBibTeX,
+  parseCitationRecords,
+  parseEndNoteXml,
   parseRIS,
   type CitationRecord,
 } from './library/citationFormats';
+export {
+  importCitationLibrary,
+  importLocalPdfFolder,
+  inspectLocalPdfFolder,
+  resolveCitationPdfPath,
+  type CitationLibraryImportResult,
+  type LocalFolderImportSummary,
+  type LocalFolderInspectResult,
+  type LocalFolderPdfItem,
+} from './library/externalImport';
 export {
   enrichAcademicMetadata,
   extractIdentifiersFromText,

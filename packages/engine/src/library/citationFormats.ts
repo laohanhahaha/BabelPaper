@@ -17,6 +17,81 @@ export interface CitationRecord {
   abstract?: string;
   url?: string;
   tags?: string[];
+  /** Local attachment paths / URIs extracted from BibTeX `file`, RIS `L1/L2`, or EndNote XML `<pdf-urls>`. */
+  attachmentPaths?: string[];
+}
+
+/**
+ * Parses BibTeX `file` / `localfile` / `pdf` field values from JabRef, Mendeley,
+ * Zotero Better BibTeX, Calibre, etc. into candidate local PDF paths/URIs.
+ */
+export function parseBibFileField(raw: string): string[] {
+  const cleaned = raw.replace(/\r?\n/g, ' ').trim();
+  if (!cleaned) return [];
+
+  // Split multi-attachment entries on unescaped semicolons.
+  const segments: string[] = [];
+  let buf = '';
+  for (let idx = 0; idx < cleaned.length; idx++) {
+    const ch = cleaned[idx]!;
+    if (ch === ';' && cleaned[idx - 1] !== '\\') {
+      if (buf.trim()) segments.push(buf.trim());
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf.trim()) segments.push(buf.trim());
+
+  const paths: string[] = [];
+  for (const seg of segments) {
+    // Split on unescaped colons (JabRef/Mendeley/BBT format: "desc:path:type").
+    const parts: string[] = [];
+    let part = '';
+    for (let idx = 0; idx < seg.length; idx++) {
+      const ch = seg[idx]!;
+      if (ch === ':' && seg[idx - 1] !== '\\') {
+        // Keep drive letters like "C:/..." or "C:\..." and URI schemes like "file://..." intact.
+        const prevSingleDrive = part.length === 1 && /^[a-zA-Z]$/.test(part) && (seg[idx + 1] === '/' || seg[idx + 1] === '\\');
+        const isUriScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(part) && seg.slice(idx, idx + 3) === '://';
+        if (prevSingleDrive || isUriScheme) {
+          part += ch;
+        } else {
+          parts.push(part);
+          part = '';
+        }
+      } else {
+        part += ch;
+      }
+    }
+    parts.push(part);
+
+    const unescape = (s: string) =>
+      s
+        .replace(/\\:/g, ':')
+        .replace(/\\;/g, ';')
+        .replace(/\\([{}&_])/g, '$1')
+        .replace(/\\\\/g, '\\')
+        .trim();
+
+    let candidate = '';
+    if (parts.length >= 3) {
+      // Standard "description:path:mime/type"
+      candidate = unescape(parts.slice(1, parts.length - 1).join(':'));
+    } else if (parts.length === 2) {
+      const p0 = unescape(parts[0]!);
+      const p1 = unescape(parts[1]!);
+      candidate = /\.pdf$/i.test(p1) ? p1 : p0;
+    } else {
+      candidate = unescape(parts[0]!);
+    }
+
+    if (candidate && (/\.pdf$/i.test(candidate) || /^file:/i.test(candidate) || /^internal-pdf:/i.test(candidate))) {
+      paths.push(candidate);
+    }
+  }
+
+  return [...new Set(paths)];
 }
 
 function cleanLatexText(raw: string): string {
@@ -134,6 +209,7 @@ export function parseBibTeX(raw: string): CitationRecord[] {
     const fieldsRaw = body.slice(firstComma + 1);
 
     const fields: Record<string, string> = {};
+    const rawFields: Record<string, string> = {};
     let p = 0;
     while (p < fieldsRaw.length) {
       while (p < fieldsRaw.length && /[\s,]/.test(fieldsRaw[p]!)) p++;
@@ -182,7 +258,10 @@ export function parseBibTeX(raw: string): CitationRecord[] {
         while (p < fieldsRaw.length && fieldsRaw[p] !== ',' && fieldsRaw[p] !== '\n') p++;
         value = fieldsRaw.slice(start, p).trim();
       }
-      if (fieldName && value) fields[fieldName] = cleanLatexText(value);
+      if (fieldName && value) {
+        rawFields[fieldName] = value.trim();
+        fields[fieldName] = cleanLatexText(value);
+      }
     }
 
     const title = fields.title ?? '';
@@ -208,6 +287,12 @@ export function parseBibTeX(raw: string): CitationRecord[] {
           .filter(Boolean)
       : undefined;
 
+    const attachmentPaths = [
+      ...(rawFields.file ? parseBibFileField(rawFields.file) : []),
+      ...(rawFields.localfile ? parseBibFileField(rawFields.localfile) : []),
+      ...(rawFields.pdf ? parseBibFileField(rawFields.pdf) : []),
+    ];
+
     records.push({
       entryType,
       citationKey: citationKey || generateCitationKey({ authors, year, title }),
@@ -220,6 +305,7 @@ export function parseBibTeX(raw: string): CitationRecord[] {
       ...(fields.abstract ? { abstract: fields.abstract } : {}),
       ...(fields.url ? { url: fields.url } : {}),
       ...(tags && tags.length > 0 ? { tags } : {}),
+      ...(attachmentPaths.length > 0 ? { attachmentPaths: [...new Set(attachmentPaths)] } : {}),
     });
   }
 
@@ -285,6 +371,7 @@ export function parseRIS(raw: string): CitationRecord[] {
     abstract?: string;
     url?: string;
     tags: string[];
+    attachmentPaths: string[];
   } | null = null;
 
   const flush = () => {
@@ -304,6 +391,7 @@ export function parseRIS(raw: string): CitationRecord[] {
       ...(cur.abstract ? { abstract: cur.abstract } : {}),
       ...(cur.url ? { url: cur.url } : {}),
       ...(cur.tags.length > 0 ? { tags: [...new Set(cur.tags)] } : {}),
+      ...(cur.attachmentPaths.length > 0 ? { attachmentPaths: [...new Set(cur.attachmentPaths)] } : {}),
     });
     cur = null;
   };
@@ -320,6 +408,7 @@ export function parseRIS(raw: string): CitationRecord[] {
         entryType: val === 'CONF' || val === 'CPAPER' ? 'inproceedings' : val === 'BOOK' ? 'book' : 'article',
         authors: [],
         tags: [],
+        attachmentPaths: [],
       };
       continue;
     }
@@ -327,7 +416,7 @@ export function parseRIS(raw: string): CitationRecord[] {
       flush();
       continue;
     }
-    if (!cur) cur = { authors: [], tags: [] };
+    if (!cur) cur = { authors: [], tags: [], attachmentPaths: [] };
     if (!val) continue;
 
     switch (tag) {
@@ -368,6 +457,10 @@ export function parseRIS(raw: string): CitationRecord[] {
       case 'KW':
         cur.tags.push(val);
         break;
+      case 'L1':
+      case 'L2':
+        if (val) cur.attachmentPaths.push(val);
+        break;
     }
   }
   flush();
@@ -391,6 +484,111 @@ export function formatRIS(records: readonly CitationRecord[]): string {
     out.push(lines.join('\r\n'));
   }
   return out.join('\r\n\r\n') + (out.length > 0 ? '\r\n' : '');
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractXmlTagValues(xml: string, tag: string): string[] {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'gi');
+  const out: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(xml)) !== null) {
+    const text = decodeXmlEntities(m[1] ?? '');
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+/**
+ * Parses EndNote XML export files (`.xml`) including `<pdf-urls>` local PDF references
+ * (`internal-pdf://...` or `file://...`).
+ */
+export function parseEndNoteXml(raw: string): CitationRecord[] {
+  const text = raw.replace(/^\uFEFF/, '');
+  const records: CitationRecord[] = [];
+  const recRe = /<record(?:\s[^>]*)?>([\s\S]*?)<\/record>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = recRe.exec(text)) !== null) {
+    const body = m[1] ?? '';
+    const titlesBlock = /<titles(?:\s[^>]*)?>([\s\S]*?)<\/titles>/i.exec(body)?.[1] ?? body;
+    const title = extractXmlTagValues(titlesBlock, 'title')[0] ?? '';
+    if (!title) continue;
+
+    const authorsBlock = /<authors(?:\s[^>]*)?>([\s\S]*?)<\/authors>/i.exec(body)?.[1] ?? '';
+    const authors = extractXmlTagValues(authorsBlock, 'author');
+
+    const yearRaw = extractXmlTagValues(body, 'year')[0] ?? '';
+    const yearMatch = /\b(19|20)\d{2}\b/.exec(yearRaw);
+    const year = yearMatch ? Number(yearMatch[0]) : undefined;
+
+    const periodicalBlock = /<periodical(?:\s[^>]*)?>([\s\S]*?)<\/periodical>/i.exec(body)?.[1] ?? '';
+    const venue =
+      extractXmlTagValues(periodicalBlock, 'full-title')[0] ||
+      extractXmlTagValues(titlesBlock, 'secondary-title')[0] ||
+      extractXmlTagValues(body, 'publisher')[0] ||
+      undefined;
+
+    const doiRaw = extractXmlTagValues(body, 'electronic-resource-num')[0] ?? '';
+    const doi = doiRaw.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').trim() || undefined;
+
+    const abstract = extractXmlTagValues(body, 'abstract')[0] || undefined;
+    const keywordsBlock = /<keywords(?:\s[^>]*)?>([\s\S]*?)<\/keywords>/i.exec(body)?.[1] ?? '';
+    const tags = extractXmlTagValues(keywordsBlock, 'keyword');
+
+    const relatedUrlsBlock = /<related-urls(?:\s[^>]*)?>([\s\S]*?)<\/related-urls>/i.exec(body)?.[1] ?? '';
+    const url = extractXmlTagValues(relatedUrlsBlock, 'url')[0] || undefined;
+    const arxivId = /(?:arxiv\.org\/(?:abs|pdf)\/)(\d{4}\.\d{4,5})/i.exec(url ?? '')?.[1] || undefined;
+
+    const pdfUrlsBlock = /<pdf-urls(?:\s[^>]*)?>([\s\S]*?)<\/pdf-urls>/i.exec(body)?.[1] ?? '';
+    const attachmentPaths = extractXmlTagValues(pdfUrlsBlock, 'url');
+
+    const refType = /<ref-type[^>]*name="([^"]+)"/i.exec(body)?.[1]?.toLowerCase() ?? '';
+    const entryType = refType.includes('conference') ? 'inproceedings' : refType.includes('book') ? 'book' : 'article';
+
+    records.push({
+      entryType,
+      citationKey: generateCitationKey({ authors, year, title }),
+      title,
+      authors,
+      ...(year ? { year } : {}),
+      ...(venue ? { venue } : {}),
+      ...(doi ? { doi } : {}),
+      ...(arxivId ? { arxivId } : {}),
+      ...(abstract ? { abstract } : {}),
+      ...(url ? { url } : {}),
+      ...(tags.length > 0 ? { tags: [...new Set(tags)] } : {}),
+      ...(attachmentPaths.length > 0 ? { attachmentPaths: [...new Set(attachmentPaths)] } : {}),
+    });
+  }
+
+  return records;
+}
+
+/** Auto-detects and parses BibTeX (`.bib`), RIS (`.ris`), or EndNote XML (`.xml`). */
+export function parseCitationRecords(raw: string, format?: 'bib' | 'ris' | 'xml'): CitationRecord[] {
+  const trimmed = raw.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return [];
+  if (format === 'xml' || (!format && /<xml\b|<records\b|<record\b/i.test(trimmed.slice(0, 600)))) {
+    return parseEndNoteXml(trimmed);
+  }
+  if (format === 'ris' || (!format && /^TY\s{1,2}-/m.test(trimmed))) {
+    return parseRIS(trimmed);
+  }
+  return parseBibTeX(trimmed);
 }
 
 export function citationToAcademicMetadata(rec: CitationRecord): AcademicMetadata {

@@ -16,8 +16,11 @@ import type { GlobalGlossaryEntry } from '@babelpaper/core';
 import type {
   AcademicMetadata,
   AgentAttachment,
+  CitationLibraryImportResult,
   LibrarySearchResult,
   LibraryStats,
+  LocalFolderImportSummary,
+  LocalFolderInspectResult,
   MemoryLayer,
   MemoryRecord,
   PresentationTheme,
@@ -513,15 +516,67 @@ export function exportCitationsUrl(
 
 export async function importCitationsText(
   content: string,
-  format?: 'bib' | 'ris',
-): Promise<{ parsed: number; matched: number; unmatched: number; projects: WorkspaceDocument[] }> {
+  format?: 'bib' | 'ris' | 'xml',
+  options?: {
+    pdfBaseDir?: string;
+    importAttachedPdfs?: boolean;
+    collectionName?: string;
+  },
+): Promise<CitationLibraryImportResult & { projects: WorkspaceDocument[]; collections: WorkspaceCollection[] }> {
   const res = await engineApiFetch('/api/web/library/citations/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, format }),
+    body: JSON.stringify({
+      content,
+      format,
+      pdfBaseDir: options?.pdfBaseDir,
+      importAttachedPdfs: options?.importAttachedPdfs,
+      collectionName: options?.collectionName,
+    }),
   });
-  if (!res.ok) throw new Error(`导入 BibTeX/RIS 失败（HTTP ${res.status}）`);
-  return (await res.json()) as { parsed: number; matched: number; unmatched: number; projects: WorkspaceDocument[] };
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as { error?: string };
+    throw new Error(err.error || `导入文献库文件失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as CitationLibraryImportResult & {
+    projects: WorkspaceDocument[];
+    collections: WorkspaceCollection[];
+  };
+}
+
+export async function inspectLocalFolder(folderDir: string): Promise<LocalFolderInspectResult> {
+  const res = await engineApiFetch('/api/web/library/folder/inspect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folderDir }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as { error?: string };
+    throw new Error(err.error || `扫描本地文献目录失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as LocalFolderInspectResult;
+}
+
+export async function importLocalFolder(input: {
+  folderDir: string;
+  relPaths?: string[];
+  preserveSubfolders?: boolean;
+  collectionName?: string;
+  enrichFromSiblingCitations?: boolean;
+}): Promise<LocalFolderImportSummary & { projects: WorkspaceDocument[]; collections: WorkspaceCollection[] }> {
+  const res = await engineApiFetch('/api/web/library/folder/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as { error?: string };
+    throw new Error(err.error || `批量导入本地文献失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as LocalFolderImportSummary & {
+    projects: WorkspaceDocument[];
+    collections: WorkspaceCollection[];
+  };
 }
 
 export async function detectLocalZoteroDirs(): Promise<string[]> {

@@ -26,7 +26,10 @@ import {
   enrichAcademicMetadata,
   exportGlossaryToCsv,
   exportGlossaryToJson,
+  importCitationLibrary,
   importFromZotero,
+  importLocalPdfFolder,
+  inspectLocalPdfFolder,
   inspectZoteroLibrary,
   parseGlossaryImport,
   pdfLoader,
@@ -1052,9 +1055,62 @@ export async function startLocalApiServer(deps: {
       }
 
       if (req.method === 'POST' && path === '/api/web/library/citations/import') {
-        const body = JSON.parse((await readBody(req)).toString('utf8')) as { content?: string; format?: 'bib' | 'ris' };
-        const result = library.importCitationMetadata(body.content ?? '', body.format);
-        sendJson(res, 200, { ...result, projects: store.listWorkspaceTree() });
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+          content?: string;
+          format?: 'bib' | 'ris' | 'xml';
+          pdfBaseDir?: string;
+          importAttachedPdfs?: boolean;
+          collectionName?: string;
+        };
+        const result = await importCitationLibrary(library, {
+          content: body.content ?? '',
+          format: body.format,
+          pdfBaseDir: body.pdfBaseDir,
+          importAttachedPdfs: body.importAttachedPdfs,
+          collectionName: body.collectionName,
+        });
+        sendJson(res, 200, {
+          ...result,
+          projects: store.listWorkspaceTree(),
+          collections: store.listCollections(),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/folder/inspect') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as { folderDir?: string };
+        if (!body.folderDir?.trim()) {
+          sendJson(res, 400, { error: '请提供本地文献目录路径' });
+          return;
+        }
+        sendJson(res, 200, inspectLocalPdfFolder(body.folderDir.trim()));
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/folder/import') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+          folderDir?: string;
+          relPaths?: string[];
+          preserveSubfolders?: boolean;
+          collectionName?: string;
+          enrichFromSiblingCitations?: boolean;
+        };
+        if (!body.folderDir?.trim()) {
+          sendJson(res, 400, { error: '请提供本地文献目录路径' });
+          return;
+        }
+        const summary = await importLocalPdfFolder(library, {
+          folderDir: body.folderDir.trim(),
+          relPaths: body.relPaths,
+          preserveSubfolders: body.preserveSubfolders,
+          collectionName: body.collectionName,
+          enrichFromSiblingCitations: body.enrichFromSiblingCitations,
+        });
+        sendJson(res, 200, {
+          ...summary,
+          projects: store.listWorkspaceTree(),
+          collections: store.listCollections(),
+        });
         return;
       }
 

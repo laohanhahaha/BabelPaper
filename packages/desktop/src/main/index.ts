@@ -440,6 +440,16 @@ function registerIpc(): void {
     if (result.canceled || !result.filePaths[0]) return null;
     return result.filePaths[0];
   });
+  ipcMain.handle('dialog:pickDir', async (event, customTitle?: string) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const options: Electron.OpenDialogOptions = {
+      title: typeof customTitle === 'string' && customTitle.trim() ? customTitle.trim() : '选择本地文献目录',
+      properties: ['openDirectory'],
+    };
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths[0]) return null;
+    return result.filePaths[0];
+  });
   ipcMain.handle('library:relocate', async (_event, input: LibraryRelocateRequest) => {
     const previousDir = getActiveLibraryDir();
     const defaultDir = getDefaultLibraryDir();

@@ -25,12 +25,11 @@ import {
   fetchManagedDocPdf,
   fetchWebPaper,
   hasEngineApi,
-  importCitationsText,
   isWebDevServer,
   listLibraryCollections,
   saveLibraryCollection,
 } from '../platform';
-import { DocMetadataModal, ZoteroImportModal } from './LibraryAcademicModals';
+import { DocMetadataModal, ExternalLibraryImportModal, type ExternalImportTab } from './LibraryAcademicModals';
 import { ResearchWorkspaceModal } from './ResearchWorkspaceModal';
 import { goto, gotoPage } from '../controllers/navigation';
 import { PdfRegion } from './PdfRegion';
@@ -80,7 +79,7 @@ export function Sidebar() {
   const doc = useDocumentStore((s) => s.doc);
   const settings = useSettingsStore((s) => s.settings);
   const saveSettings = useSettingsStore((s) => s.save);
-  const [railZoteroOpen, setRailZoteroOpen] = useState(false);
+  const [railImportOpen, setRailImportOpen] = useState(false);
 
   const isDark =
     settings.theme === 'dark' ||
@@ -137,11 +136,11 @@ export function Sidebar() {
           <button
             type="button"
             className="rail-nav-item"
-            title="从本机 Zotero 文献库只读导入 PDF、元数据、标签与分类"
-            onClick={() => setRailZoteroOpen(true)}
+            title="从 Zotero、EndNote、Mendeley、JabRef、BibTeX/RIS 或本地文献文件夹批量导入"
+            onClick={() => setRailImportOpen(true)}
           >
             <IconFolderPlus size={14} />
-            <span>从 Zotero 导入</span>
+            <span>从外部文献库导入</span>
           </button>
         )}
       </div>
@@ -172,9 +171,9 @@ export function Sidebar() {
           {isDark ? <IconSun size={14} /> : <IconMoon size={14} />}
         </button>
       </div>
-      {railZoteroOpen && (
-        <ZoteroImportModal
-          onClose={() => setRailZoteroOpen(false)}
+      {railImportOpen && (
+        <ExternalLibraryImportModal
+          onClose={() => setRailImportOpen(false)}
           onImported={() => void useAgentStore.getState().refreshWorkspace()}
         />
       )}
@@ -218,13 +217,11 @@ function DocumentProjectsTree() {
   const [newColOpen, setNewColOpen] = useState(false);
   const [newColName, setNewColName] = useState('');
   const [metaDoc, setMetaDoc] = useState<WorkspaceDocument | null>(null);
-  const [zoteroOpen, setZoteroOpen] = useState(false);
+  const [externalImportTab, setExternalImportTab] = useState<ExternalImportTab | null>(null);
   const [wsModalState, setWsModalState] = useState<{ open: boolean; editing: ResearchWorkspace | null }>({
     open: false,
     editing: null,
   });
-  const [bibNotice, setBibNotice] = useState<string | null>(null);
-  const bibImportRef = useRef<HTMLInputElement>(null);
 
   const reloadCollections = useCallback(async () => {
     if (!hasEngineApi) return;
@@ -340,7 +337,7 @@ function DocumentProjectsTree() {
           <button
             type="button"
             className={`icon-btn tiny proj-popover-trigger${addOpen ? ' active' : ''}`}
-            title="导入 PDF / Zotero / BibTeX"
+            title="导入 PDF / 外部文献库 / BibTeX"
             onClick={() => {
               setAddOpen((v) => !v);
               setMenuDocId(null);
@@ -349,28 +346,6 @@ function DocumentProjectsTree() {
             <IconFolderPlus size={14} />
           </button>
         </div>
-
-        <input
-          ref={bibImportRef}
-          type="file"
-          accept=".bib,.ris,.txt"
-          style={{ display: 'none' }}
-          onChange={async (e) => {
-            const file = e.target.files?.[0];
-            e.target.value = '';
-            if (!file) return;
-            try {
-              const text = await file.text();
-              const fmt = file.name.toLowerCase().endsWith('.ris') ? 'ris' : 'bib';
-              const res = await importCitationsText(text, fmt);
-              useAgentStore.setState({ projects: res.projects });
-              setBibNotice(`已解析 ${res.parsed} 条引用，自动补全 ${res.matched} 篇文献元数据`);
-              setTimeout(() => setBibNotice(null), 4000);
-            } catch (err) {
-              setBibNotice(err instanceof Error ? err.message : String(err));
-            }
-          }}
-        />
 
         {addOpen && (
           <div className="proj-popover add-doc-popover">
@@ -391,20 +366,30 @@ function DocumentProjectsTree() {
                   className="proj-popover-item"
                   onClick={() => {
                     setAddOpen(false);
-                    setZoteroOpen(true);
+                    setExternalImportTab('zotero');
                   }}
                 >
-                  从本机 Zotero 文献库导入…
+                  从外部文献库导入（Zotero / EndNote / 文件夹）…
                 </button>
                 <button
                   type="button"
                   className="proj-popover-item"
                   onClick={() => {
                     setAddOpen(false);
-                    bibImportRef.current?.click();
+                    setExternalImportTab('citation');
                   }}
                 >
-                  导入 BibTeX / RIS 补全元数据…
+                  导入 BibTeX / RIS / EndNote XML…
+                </button>
+                <button
+                  type="button"
+                  className="proj-popover-item"
+                  onClick={() => {
+                    setAddOpen(false);
+                    setExternalImportTab('folder');
+                  }}
+                >
+                  批量扫描本地文献文件夹…
                 </button>
                 <a
                   className="proj-popover-item"
@@ -469,12 +454,6 @@ function DocumentProjectsTree() {
           onChange={(e) => setFilter(e.target.value)}
           autoFocus
         />
-      )}
-
-      {bibNotice && (
-        <p className="muted small" style={{ margin: '2px 4px 6px', color: 'var(--accent)' }}>
-          {bibNotice}
-        </p>
       )}
 
       {hasEngineApi && (
@@ -986,9 +965,10 @@ function DocumentProjectsTree() {
           }}
         />
       )}
-      {zoteroOpen && (
-        <ZoteroImportModal
-          onClose={() => setZoteroOpen(false)}
+      {externalImportTab && (
+        <ExternalLibraryImportModal
+          initialTab={externalImportTab}
+          onClose={() => setExternalImportTab(null)}
           onImported={() => void reloadCollections()}
         />
       )}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -52,7 +52,6 @@ import {
   exportCitationsUrl,
   fetchLibraryStats,
   hasEngineApi,
-  importCitationsText,
   initEngineApi,
   resetEngineApiCache,
 } from '../platform';
@@ -86,7 +85,7 @@ import {
 import { GlassSelect, type GlassSelectOption } from './GlassSelect';
 import { MemorySkillsSection } from './MemorySkillsSection';
 import { GlobalGlossarySection } from './GlobalGlossarySection';
-import { ZoteroImportModal } from './LibraryAcademicModals';
+import { ExternalLibraryImportModal, type ExternalImportTab } from './LibraryAcademicModals';
 
 const PROVIDERS = PROVIDER_CATALOG;
 
@@ -2589,9 +2588,7 @@ function LibrarySection() {
   const [removeOld, setRemoveOld] = useState(false);
   const [relocating, setRelocating] = useState(false);
   const [relocateMsg, setRelocateMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [zoteroOpen, setZoteroOpen] = useState(false);
-  const [bibMsg, setBibMsg] = useState<string | null>(null);
-  const bibFileRef = useRef<HTMLInputElement>(null);
+  const [externalImportTab, setExternalImportTab] = useState<ExternalImportTab | null>(null);
 
   const reloadStats = async () => {
     const next = await fetchLibraryStats().catch(() => null);
@@ -2835,46 +2832,39 @@ function LibrarySection() {
       )}
 
       <div className="st-block">
-        <div className="st-block-title">外部文献管理库接入（Zotero / BibTeX / RIS）</div>
+        <div className="st-block-title">外部文献库导入与引用导出</div>
         <div className="st-group">
           <div className="st-row">
             <div className="st-row-text">
-              <strong>从本机 Zotero 文献库只读导入</strong>
-              <span>自动检测本机 Zotero 目录或手动选择，按临时快照只读读取 zotero.sqlite（绝不锁库），导入 PDF、作者、年份、DOI、标签与分类。</span>
+              <strong>从其他文献管理软件或本地目录导入</strong>
+              <span>支持 Zotero（本地只读直连）、EndNote / Mendeley / JabRef / NoteExpress（.bib / .ris / .xml 含附件 PDF）及本地论文文件夹（含 Calibre / EndNote .Data/PDF），按 SHA-256 自动去重。</span>
             </div>
-            <button type="button" className="st-pill-btn primary tactile" onClick={() => setZoteroOpen(true)}>
-              打开 Zotero 导入向导
-            </button>
+            <div className="st-inline-actions">
+              <button
+                type="button"
+                className="st-pill-btn primary tactile"
+                onClick={() => setExternalImportTab('zotero')}
+              >
+                从外部文献库导入
+              </button>
+              <button
+                type="button"
+                className="st-pill-btn tactile"
+                onClick={() => setExternalImportTab('folder')}
+              >
+                扫描本地目录
+              </button>
+            </div>
           </div>
 
           <div className="st-row">
             <div className="st-row-text">
-              <strong>BibTeX / RIS 文献元数据导入导出</strong>
-              <span>导入 .bib / .ris 自动匹配并补全已有 PDF 元数据，或一键导出全库引用。</span>
+              <strong>BibTeX / RIS / EndNote XML 快捷导入与导出</strong>
+              <span>一键导入 .bib / .ris / .xml 补全元数据（或附带导入本地 PDF），也可将当前文献库导出为标准 BibTeX / RIS。</span>
             </div>
             <div className="st-inline-actions">
-              <input
-                ref={bibFileRef}
-                type="file"
-                accept=".bib,.ris,.txt"
-                style={{ display: 'none' }}
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (!file) return;
-                  try {
-                    const text = await file.text();
-                    const fmt = file.name.toLowerCase().endsWith('.ris') ? 'ris' : 'bib';
-                    const res = await importCitationsText(text, fmt);
-                    useAgentStore.setState({ projects: res.projects });
-                    setBibMsg(`已解析 ${res.parsed} 条记录，成功补全 ${res.matched} 篇文献元数据`);
-                  } catch (err) {
-                    setBibMsg(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-              />
-              <button type="button" className="st-pill-btn tactile" onClick={() => bibFileRef.current?.click()}>
-                导入 .bib / .ris
+              <button type="button" className="st-pill-btn tactile" onClick={() => setExternalImportTab('citation')}>
+                打开 .bib/.ris/.xml 向导
               </button>
               <a className="st-pill-btn tactile" style={{ textDecoration: 'none' }} href={exportCitationsUrl('bib')} download>
                 导出 BibTeX
@@ -2884,18 +2874,13 @@ function LibrarySection() {
               </a>
             </div>
           </div>
-
-          {bibMsg && (
-            <div className="st-row">
-              <span style={{ fontSize: 12, color: 'var(--accent)' }}>{bibMsg}</span>
-            </div>
-          )}
         </div>
       </div>
 
-      {zoteroOpen && (
-        <ZoteroImportModal
-          onClose={() => setZoteroOpen(false)}
+      {externalImportTab && (
+        <ExternalLibraryImportModal
+          initialTab={externalImportTab}
+          onClose={() => setExternalImportTab(null)}
           onImported={() => {
             void Promise.all([reloadStats(), useAgentStore.getState().refreshWorkspace()]);
           }}

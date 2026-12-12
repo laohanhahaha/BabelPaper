@@ -291,6 +291,8 @@ export interface BabelApi {
   pickLibraryDirectory?(): Promise<DirectoryInspectResult | null>;
   /** Opens a native directory picker to choose a local Zotero data directory containing `zotero.sqlite`. */
   pickZoteroDirectory?(): Promise<string | null>;
+  /** Opens a generic native directory picker (e.g. external PDF library / EndNote `.Data/PDF` / Calibre folder). */
+  pickDirectory?(title?: string): Promise<string | null>;
   /** Migrates or switches the Managed Library to a new folder (or resets to default when `targetDir` is empty). */
   relocateLibrary?(input: LibraryRelocateRequest): Promise<LibraryRelocateResult>;
   /** Renders translated/bilingual document HTML via Electron `printToPDF` and saves a real A4 PDF to disk. */

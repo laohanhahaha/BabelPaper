@@ -22,7 +22,7 @@ import {
   readDroppedFile,
   type WebPaperEntry,
 } from '../platform';
-import { ZoteroImportModal } from './LibraryAcademicModals';
+import { ExternalLibraryImportModal } from './LibraryAcademicModals';
 import {
   IconArrowUp,
   IconBrandFolio,
@@ -68,7 +68,7 @@ export function Welcome() {
   const [dragging, setDragging] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
-  const [zoteroOpen, setZoteroOpen] = useState(false);
+  const [externalImportOpen, setExternalImportOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -427,12 +427,12 @@ export function Welcome() {
                   <button
                     type="button"
                     className="home-dock-btn"
-                    title="只读扫描本机 Zotero 数据目录并批量导入 PDF、元数据与分类"
+                    title="从 Zotero、EndNote、Mendeley、JabRef、NoteExpress、BibTeX/RIS 或本地论文文件夹批量导入"
                     disabled={loading || launching}
-                    onClick={() => setZoteroOpen(true)}
+                    onClick={() => setExternalImportOpen(true)}
                   >
                     <IconFolder size={13} />
-                    <span>从 Zotero 导入</span>
+                    <span>从外部文献库导入</span>
                   </button>
                   <button
                     type="button"
@@ -472,9 +472,9 @@ export function Welcome() {
         )}
       </div>
 
-      {zoteroOpen && (
-        <ZoteroImportModal
-          onClose={() => setZoteroOpen(false)}
+      {externalImportOpen && (
+        <ExternalLibraryImportModal
+          onClose={() => setExternalImportOpen(false)}
           onImported={() => {
             void useAgentStore.getState().refreshWorkspace();
             useUiStore.getState().set({ leftOpen: true, leftTab: 'workspace' });
