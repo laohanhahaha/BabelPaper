@@ -35,6 +35,8 @@ module.exports = {
     identity: null,
   },
   linux: {
+    executableName: 'babelpaper',
+    packageName: 'babelpaper',
     category: 'Office',
     icon: 'build/icon.png',
     maintainer: 'laohanhahaha <161525884+laohanhahaha@users.noreply.github.com>',
