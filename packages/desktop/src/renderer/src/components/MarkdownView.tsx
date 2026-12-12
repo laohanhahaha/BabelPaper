@@ -7,13 +7,34 @@
 
 import { Fragment, useState, type ReactNode } from 'react';
 import { gotoPage } from '../controllers/navigation';
+import { openFile } from '../actions';
+import { fetchManagedDocPdf } from '../platform';
+import { useAgentStore } from '../store/agentStore';
+import { useDocumentStore } from '../store/documentStore';
 import { IconCheck, IconCopy } from './icons';
+
+async function jumpToCrossDocPage(docId: string, pageNum: number) {
+  const current = useDocumentStore.getState().doc;
+  if (current?.docId === docId) {
+    gotoPage(pageNum - 1);
+    return;
+  }
+  const target = useAgentStore.getState().projects.find((p) => p.docId === docId);
+  if (!target) return;
+  try {
+    const opened = await fetchManagedDocPdf(target.docId, target.fileName);
+    await openFile(opened, false, undefined, { skipRestoreProgress: true });
+    requestAnimationFrame(() => gotoPage(pageNum - 1));
+  } catch {
+    // Ignore failed cross-doc navigation gracefully.
+  }
+}
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const out: ReactNode[] = [];
-  // Order matters: code spans -> citations -> links (http/https only) -> bold -> italic.
+  // Order matters: code spans -> cross-doc citations -> page citations -> links -> bold -> italic.
   const tokenRe =
-    /`([^`]+)`|\[p\.(\d+)\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(?:\*\*([^*]+)\*\*)|(?:\*([^*\n]+)\*)/g;
+    /`([^`]+)`|\[doc:([a-zA-Z0-9_-]+)\s+p\.(\d+)\]|\[p\.(\d+)\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(?:\*\*([^*]+)\*\*)|(?:\*([^*\n]+)\*)/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -24,8 +45,24 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     }
     if (match[1] !== undefined) {
       out.push(<code key={`${keyPrefix}-c-${idx++}`}>{match[1]}</code>);
-    } else if (match[2] !== undefined) {
-      const pageNum = Number(match[2]);
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const targetDocId = match[2];
+      const pageNum = Number(match[3]);
+      const docTitle = useAgentStore.getState().projects.find((p) => p.docId === targetDocId)?.title;
+      const shortLabel = docTitle ? `${docTitle.slice(0, 14)}${docTitle.length > 14 ? '…' : ''} p.${pageNum}` : `${targetDocId.slice(0, 6)} p.${pageNum}`;
+      out.push(
+        <button
+          key={`${keyPrefix}-xd-${idx++}`}
+          type="button"
+          className="md-cite"
+          title={docTitle ? `打开《${docTitle}》第 ${pageNum} 页` : `跳转到文档 ${targetDocId} 第 ${pageNum} 页`}
+          onClick={() => void jumpToCrossDocPage(targetDocId, pageNum)}
+        >
+          {shortLabel}
+        </button>,
+      );
+    } else if (match[4] !== undefined) {
+      const pageNum = Number(match[4]);
       out.push(
         <button
           key={`${keyPrefix}-p-${idx++}`}
@@ -37,23 +74,23 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
           p.{pageNum}
         </button>,
       );
-    } else if (match[3] !== undefined && match[4] !== undefined) {
+    } else if (match[5] !== undefined && match[6] !== undefined) {
       out.push(
         <a
           key={`${keyPrefix}-a-${idx++}`}
-          href={match[4]}
+          href={match[6]}
           target="_blank"
           rel="noopener noreferrer"
           className="md-link"
-          title={match[4]}
+          title={match[6]}
         >
-          {match[3]}
+          {match[5]}
         </a>,
       );
-    } else if (match[5] !== undefined) {
-      out.push(<strong key={`${keyPrefix}-b-${idx++}`}>{renderInline(match[5], `${keyPrefix}-bi-${idx}`)}</strong>);
-    } else if (match[6] !== undefined) {
-      out.push(<em key={`${keyPrefix}-i-${idx++}`}>{match[6]}</em>);
+    } else if (match[7] !== undefined) {
+      out.push(<strong key={`${keyPrefix}-b-${idx++}`}>{renderInline(match[7], `${keyPrefix}-bi-${idx}`)}</strong>);
+    } else if (match[8] !== undefined) {
+      out.push(<em key={`${keyPrefix}-i-${idx++}`}>{match[8]}</em>);
     }
     last = match.index + match[0].length;
   }

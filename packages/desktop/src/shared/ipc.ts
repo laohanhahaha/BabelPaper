@@ -2,11 +2,13 @@
 import {
   DEFAULT_MODEL_EXECUTION_LIMITS,
   DEFAULT_CONTEXT_WINDOW_TOKENS,
+  DEFAULT_TRANSLATION_CONFIG,
   type ModelEffortPreset,
   type ModelExecutionLimits,
   type ModelServiceTier,
   type EvidenceRenderInput,
   type RenderedEvidence,
+  type TranslationConfig,
 } from '@babelpaper/core';
 
 export interface EvidenceViewApi {
@@ -97,20 +99,22 @@ export interface ModelSettings {
 
 export type PaperTone = 'matte' | 'mist' | 'stone' | 'white' | 'sepia';
 
-export type EmbeddingProtocol = 'openai' | 'gemini';
+export type EmbeddingProtocol = 'openai' | 'gemini' | 'local-onnx';
 export type EmbeddingKeyMode = 'dedicated' | 'inherit' | 'none';
 
 export interface EmbeddingSettings {
   /** Enable 4th-channel dense vector retrieval in Hybrid RRF. */
   enabled: boolean;
-  /** Wire protocol (`openai` for `/v1/embeddings` incl. SiliconFlow/OpenAI/Ollama; `gemini` for native `batchEmbedContents`). */
+  /** Wire protocol (`openai` for `/v1/embeddings`, `gemini` for native `batchEmbedContents`, `local-onnx` for zero-Key on-device ONNX downloaded on demand). */
   protocol: EmbeddingProtocol;
-  /** Endpoint Base URL (e.g. `https://api.siliconflow.cn/v1`, `https://api.openai.com/v1`, `http://127.0.0.1:11434/v1`). */
+  /** Endpoint Base URL (HTTP protocols only; ignored for `local-onnx`). */
   baseUrl: string;
-  /** Embedding model ID (e.g. `BAAI/bge-m3`, `text-embedding-3-small`, `nomic-embed-text`). */
+  /** Embedding model ID (e.g. `BAAI/bge-m3`, `text-embedding-3-small`, `Xenova/multilingual-e5-small`). */
   model: string;
-  /** Key resolution strategy: dedicated encrypted key (`embedding:api`), inherit active chat provider key, or no key (local Ollama). */
+  /** Key resolution strategy: dedicated encrypted key (`embedding:api`), inherit active chat provider key, or no key (local Ollama / Local ONNX). */
   keyMode: EmbeddingKeyMode;
+  /** Optional HuggingFace mirror URL for `local-onnx` on-demand download (e.g. `https://hf-mirror.com`). */
+  remoteHost?: string;
 }
 
 export const DEFAULT_EMBEDDING_SETTINGS: EmbeddingSettings = {
@@ -205,6 +209,7 @@ export function clampBrightness(value: unknown, fallback: number): number {
 
 export interface AppSettings {
   model: ModelSettings;
+  translation?: TranslationConfig;
   search?: SearchSettings;
   embedding?: EmbeddingSettings;
   /** Optional custom Managed Library root directory (empty = default `<userData>/library`). */
@@ -249,6 +254,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       translationReasoningEffort: 'high', reviewReasoningEffort: 'high', translationMaxOutputTokens: 128_000, reviewMaxOutputTokens: 128_000 },
   },
   search: { ...DEFAULT_SEARCH_SETTINGS },
+  translation: { ...DEFAULT_TRANSLATION_CONFIG },
   embedding: { ...DEFAULT_EMBEDDING_SETTINGS },
   theme: 'system',
   paperTone: 'matte',
@@ -283,6 +289,8 @@ export interface BabelApi {
   openFolder?(path: string): Promise<void>;
   /** Opens a native directory picker and inspects whether the chosen folder is valid / has an existing library. */
   pickLibraryDirectory?(): Promise<DirectoryInspectResult | null>;
+  /** Opens a native directory picker to choose a local Zotero data directory containing `zotero.sqlite`. */
+  pickZoteroDirectory?(): Promise<string | null>;
   /** Migrates or switches the Managed Library to a new folder (or resets to default when `targetDir` is empty). */
   relocateLibrary?(input: LibraryRelocateRequest): Promise<LibraryRelocateResult>;
   /** Renders translated/bilingual document HTML via Electron `printToPDF` and saves a real A4 PDF to disk. */

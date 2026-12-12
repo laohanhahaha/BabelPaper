@@ -19,10 +19,19 @@ import {
   DocumentHarness,
   ManagedLibrary,
   ProjectStore,
+  SearchIndex,
   buildPrintablePagesFromBlocks,
   buildPrintableTranslationHtml,
+  detectDefaultZoteroDirs,
+  enrichAcademicMetadata,
+  exportGlossaryToCsv,
+  exportGlossaryToJson,
+  importFromZotero,
+  inspectZoteroLibrary,
+  parseGlossaryImport,
   pdfLoader,
   summarizeAttachmentBytes,
+  type AcademicMetadata,
   type AgentRunRequest,
   type MemoryLayer,
   type PdfExportMode,
@@ -163,7 +172,13 @@ export async function startLocalApiServer(deps: {
         const mode = modeParam === 'exact' || modeParam === 'symbol' ? modeParam : 'auto';
         const limit = Math.max(1, Math.min(80, Number(url.searchParams.get('limit') ?? 30)));
         const tag = url.searchParams.get('tag') ?? undefined;
-        sendJson(res, 200, library.searchLibrary(q, { mode, maxResults: limit, tag }));
+        const result = await library.searchLibraryHybrid(q, {
+          mode,
+          maxResults: limit,
+          tag,
+          embeddingProvider: harness.getEmbeddingProvider(),
+        });
+        sendJson(res, 200, result);
         return;
       }
 
@@ -400,9 +415,63 @@ export async function startLocalApiServer(deps: {
             pinned?: boolean;
             tags?: string[];
             lastPage?: number;
+            metadata?: Partial<AcademicMetadata>;
+            collectionIds?: string[];
           };
           store.updateDocumentMeta(docId, body);
           sendJson(res, 200, { projects: store.listWorkspaceTree() });
+          return;
+        }
+
+        if (req.method === 'POST' && sub === 'enrich-metadata') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            doi?: string;
+            arxivId?: string;
+            title?: string;
+          };
+          const docMeta = store.getDocument(docId);
+          let leadingText = '';
+          const activeSession = harness.getSession(docId);
+          if (activeSession) {
+            const p0 = await activeSession.getPageText(0).catch(() => '');
+            const p1 = activeSession.info.pageCount > 1 ? await activeSession.getPageText(1).catch(() => '') : '';
+            leadingText = `${p0}\n${p1}`;
+          } else {
+            const idxPath = join(library.docDir(docId), 'search.sqlite');
+            if (existsSync(idxPath)) {
+              const idx = SearchIndex.open(idxPath);
+              try {
+                leadingText = `${idx.getPageContent(0) ?? ''}\n${idx.getPageContent(1) ?? ''}`;
+              } finally {
+                idx.close();
+              }
+            }
+          }
+          const enriched = await enrichAcademicMetadata(
+            {
+              doi: body.doi ?? docMeta?.metadata?.doi,
+              arxivId: body.arxivId ?? docMeta?.metadata?.arxivId,
+              title: body.title ?? docMeta?.title,
+              leadingText,
+            },
+            {
+              fetch: harness.getSearchConfig()?.fetch,
+              semanticScholarApiKey: harness.getSearchConfig()?.apiKeys?.semantic_scholar,
+            },
+          );
+          if (!enriched) {
+            sendJson(res, 404, { error: '未在 Crossref / arXiv / OpenAlex 找到匹配文献元数据，请尝试手动填写 DOI 或 arXiv ID' });
+            return;
+          }
+          const updated = store.updateDocumentMeta(docId, {
+            title: enriched.title || docMeta?.title,
+            metadata: enriched.metadata,
+          });
+          sendJson(res, 200, {
+            document: updated,
+            enriched,
+            projects: store.listWorkspaceTree(),
+          });
           return;
         }
 
@@ -458,6 +527,45 @@ export async function startLocalApiServer(deps: {
         }
         if (req.method === 'GET' && action === 'stats') {
           sendJson(res, 200, session.getStats());
+          return;
+        }
+        if (action === 'vector-index') {
+          if (req.method === 'GET') {
+            sendJson(res, 200, session.getVectorIndexStatus());
+            return;
+          }
+          if (req.method === 'POST') {
+            const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+              action?: 'start' | 'rebuild' | 'cancel' | 'clear';
+            };
+            const act = body.action ?? 'start';
+            if (act === 'cancel') {
+              sendJson(res, 200, session.cancelVectorIndexing());
+            } else if (act === 'clear') {
+              sendJson(res, 200, session.clearVectorIndex());
+            } else {
+              sendJson(res, 200, session.startFullVectorIndexing({ forceRebuild: act === 'rebuild' }));
+            }
+            return;
+          }
+        }
+        if (req.method === 'POST' && action === 'transcribe-page') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            pageIndex?: number;
+            autoTranslate?: boolean;
+            reason?: string;
+          };
+          const pageIndex = Math.trunc(Number(body.pageIndex ?? 0));
+          const resData = await session.transcribePageWithVlm(pageIndex, {
+            autoTranslate: Boolean(body.autoTranslate),
+            reason: body.reason,
+          });
+          sendJson(res, 200, {
+            pageIndex: resData.pageIndex,
+            blockCount: resData.blocks.length,
+            quality: resData.quality,
+            translatedQueued: resData.translatedQueued,
+          });
           return;
         }
         if (req.method === 'GET' && action === 'crop') {
@@ -548,6 +656,7 @@ export async function startLocalApiServer(deps: {
                   ? { multiAgentMode: body.multiAgentMode }
                   : {}),
                 ...(body.skillId ? { skillId: body.skillId } : {}),
+                ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
               },
               (event) => {
                 if (event.type === 'run_start') activeRunId = event.runId;
@@ -769,6 +878,223 @@ export async function startLocalApiServer(deps: {
           sendJson(res, 200, { ok: true });
           return;
         }
+      }
+
+      if (path === '/api/web/glossary/global') {
+        if (req.method === 'GET') {
+          const query = url.searchParams.get('q') ?? undefined;
+          const domain = url.searchParams.get('domain') ?? undefined;
+          const targetLang = url.searchParams.get('targetLang') ?? undefined;
+          sendJson(res, 200, {
+            entries: store.listGlobalGlossary({ query, domain, targetLang }),
+            domains: store.listGlossaryDomains(),
+          });
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            source?: string;
+            target?: string;
+            domain?: string;
+            sourceLang?: string;
+            targetLang?: string;
+            note?: string;
+            id?: string;
+            importText?: string;
+            format?: 'json' | 'csv' | 'tsv';
+            entries?: Array<{
+              source: string;
+              target: string;
+              domain?: string;
+              sourceLang?: string;
+              targetLang?: string;
+              note?: string;
+            }>;
+          };
+          if (typeof body.importText === 'string') {
+            const parsed = parseGlossaryImport(body.importText, body.format);
+            const merged = store.bulkUpsertGlobalGlossary(
+              parsed.entries.map((e) => ({
+                ...e,
+                domain: e.domain || body.domain || undefined,
+                targetLang: e.targetLang || body.targetLang || undefined,
+              })),
+            );
+            sendJson(res, 200, { ...merged, skipped: parsed.skipped, format: parsed.format });
+            return;
+          }
+          if (Array.isArray(body.entries)) {
+            const merged = store.bulkUpsertGlobalGlossary(body.entries);
+            sendJson(res, 200, merged);
+            return;
+          }
+          if (!body.source?.trim() || !body.target?.trim()) {
+            sendJson(res, 400, { error: '原文术语和固定译法不能为空' });
+            return;
+          }
+          const result = store.upsertGlobalGlossary({
+            id: body.id,
+            source: body.source,
+            target: body.target,
+            domain: body.domain,
+            sourceLang: body.sourceLang,
+            targetLang: body.targetLang,
+            note: body.note,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+      }
+
+      if (req.method === 'GET' && path === '/api/web/glossary/global/export') {
+        const format = url.searchParams.get('format') === 'json' ? 'json' : 'csv';
+        const domain = url.searchParams.get('domain') ?? undefined;
+        const entries = store.listGlobalGlossary({ domain });
+        const content = format === 'json' ? exportGlossaryToJson(entries) : exportGlossaryToCsv(entries);
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="babelpaper-glossary.${format}"`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(content);
+        return;
+      }
+
+      if (path.startsWith('/api/web/glossary/global/')) {
+        const entryId = decodeURIComponent(path.slice('/api/web/glossary/global/'.length));
+        if (req.method === 'DELETE' && entryId) {
+          const deleted = store.deleteGlobalGlossary(entryId);
+          sendJson(res, 200, { ok: true, deleted });
+          return;
+        }
+      }
+
+      // ------------------------------ Collections, BibTeX/RIS & Local Zotero
+
+      if (path === '/api/web/research-workspaces') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, { workspaces: store.listResearchWorkspaces() });
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            id?: string;
+            title?: string;
+            researchQuestion?: string;
+            docIds?: string[];
+          };
+          const workspace = store.upsertResearchWorkspace({
+            id: body.id,
+            title: body.title ?? '',
+            researchQuestion: body.researchQuestion,
+            docIds: Array.isArray(body.docIds) ? body.docIds : [],
+          });
+          sendJson(res, 200, { workspace, workspaces: store.listResearchWorkspaces() });
+          return;
+        }
+      }
+
+      if (path.startsWith('/api/web/research-workspaces/')) {
+        const wsId = decodeURIComponent(path.slice('/api/web/research-workspaces/'.length));
+        if (req.method === 'DELETE' && wsId) {
+          const deleted = store.deleteResearchWorkspace(wsId);
+          sendJson(res, 200, { ok: true, deleted, workspaces: store.listResearchWorkspaces() });
+          return;
+        }
+      }
+
+      if (path === '/api/web/library/collections') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, { collections: store.listCollections() });
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            id?: string;
+            name?: string;
+            parentId?: string | null;
+            description?: string;
+          };
+          const collection = store.upsertCollection({
+            id: body.id,
+            name: body.name ?? '',
+            parentId: body.parentId ?? null,
+            description: body.description,
+          });
+          sendJson(res, 200, { collection, collections: store.listCollections() });
+          return;
+        }
+      }
+
+      if (path.startsWith('/api/web/library/collections/')) {
+        const colId = decodeURIComponent(path.slice('/api/web/library/collections/'.length));
+        if (req.method === 'DELETE' && colId) {
+          const deleted = store.deleteCollection(colId);
+          sendJson(res, 200, { ok: true, deleted, collections: store.listCollections(), projects: store.listWorkspaceTree() });
+          return;
+        }
+      }
+
+      if (req.method === 'GET' && path === '/api/web/library/citations/export') {
+        const format = url.searchParams.get('format') === 'ris' ? 'ris' : 'bib';
+        const docId = url.searchParams.get('docId') ?? undefined;
+        const collectionId = url.searchParams.get('collectionId') ?? undefined;
+        const exported = library.exportCitations(format, { docId, collectionId });
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': format === 'ris' ? 'application/x-research-info-systems; charset=utf-8' : 'application/x-bibtex; charset=utf-8',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(exported.fileName)}`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(exported.content);
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/citations/import') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as { content?: string; format?: 'bib' | 'ris' };
+        const result = library.importCitationMetadata(body.content ?? '', body.format);
+        sendJson(res, 200, { ...result, projects: store.listWorkspaceTree() });
+        return;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/library/zotero/detect') {
+        sendJson(res, 200, { dirs: detectDefaultZoteroDirs() });
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/zotero/inspect') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as { zoteroDir?: string };
+        if (!body.zoteroDir?.trim()) {
+          sendJson(res, 400, { error: '请提供本机 Zotero 数据目录路径' });
+          return;
+        }
+        sendJson(res, 200, inspectZoteroLibrary(body.zoteroDir.trim()));
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/zotero/import') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+          zoteroDir?: string;
+          itemKeys?: string[];
+          collectionKey?: string;
+          preserveCollections?: boolean;
+        };
+        if (!body.zoteroDir?.trim()) {
+          sendJson(res, 400, { error: '请提供本机 Zotero 数据目录路径' });
+          return;
+        }
+        const summary = await importFromZotero(library, body.zoteroDir.trim(), {
+          itemKeys: body.itemKeys,
+          collectionKey: body.collectionKey,
+          preserveCollections: body.preserveCollections,
+        });
+        sendJson(res, 200, {
+          ...summary,
+          projects: store.listWorkspaceTree(),
+          collections: store.listCollections(),
+        });
+        return;
       }
 
       sendJson(res, 404, { error: `Unknown local API route: ${path}` });

@@ -20,6 +20,7 @@ const api: BabelApi = {
   testEmbeddingConnection: (input) => ipcRenderer.invoke('embedding:test', input),
   openFolder: (path) => ipcRenderer.invoke('shell:openPath', path),
   pickLibraryDirectory: () => ipcRenderer.invoke('dialog:pickLibraryDir'),
+  pickZoteroDirectory: () => ipcRenderer.invoke('dialog:pickZoteroDir'),
   relocateLibrary: (input) => ipcRenderer.invoke('library:relocate', input),
   exportTranslatedPdf: (input) => ipcRenderer.invoke('export:pdf', input),
   syncTitleBarOverlay: (input) => ipcRenderer.send('window:syncTitleBar', input),

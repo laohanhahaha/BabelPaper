@@ -10,6 +10,7 @@ import type { PDFPageProxy } from 'pdfjs-dist';
 import type { TextItem } from 'pdfjs-dist/types/src/display/api';
 import type { BBox } from '@babelpaper/core';
 import type { GraphicBox, PageData, TextRun } from './analyze';
+import { normalizePdfGlyphText } from './glyphHealth';
 
 type Matrix = [number, number, number, number, number, number];
 
@@ -142,7 +143,9 @@ async function extractRuns(
     pdfjs.Util.applyTransform(point, viewport);
     pdfjs.Util.applyTransform(end, viewport);
     const [x0, baseline] = point as [number, number];
-    runs.push({ str: text.str, x0, x1: end[0]!, baseline, size, font: text.fontName });
+    const cleanStr = normalizePdfGlyphText(text.str);
+    if (cleanStr.length === 0) continue;
+    runs.push({ str: cleanStr, x0, x1: end[0]!, baseline, size, font: text.fontName });
   }
   return { runs, rotatedLabels };
 }

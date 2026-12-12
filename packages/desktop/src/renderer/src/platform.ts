@@ -12,16 +12,24 @@ import {
   type OpenedFile,
   type ProviderId,
 } from '../../shared/ipc';
+import type { GlobalGlossaryEntry } from '@babelpaper/core';
 import type {
+  AcademicMetadata,
   AgentAttachment,
   LibrarySearchResult,
   LibraryStats,
   MemoryLayer,
   MemoryRecord,
   PresentationTheme,
+  ResearchWorkspace,
   SaveCustomSkillInput,
   SkillDefinition,
   UpsertMemoryInput,
+  VectorIndexStatus,
+  WorkspaceCollection,
+  WorkspaceDocument,
+  ZoteroImportSummary,
+  ZoteroInspectResult,
 } from '@babelpaper/engine';
 
 /** True when running inside the local Vite web dev server (`pnpm web`) without Electron. */
@@ -308,6 +316,286 @@ export async function updateAgentMemory(
 export async function deleteAgentMemory(id: string): Promise<void> {
   if (!hasEngineApi) return;
   await engineApiFetch(`/api/web/agent/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+}
+
+// -------------------------------------------------------- global glossary
+
+export async function listGlobalGlossary(params: {
+  q?: string;
+  domain?: string;
+  targetLang?: string;
+} = {}): Promise<{ entries: GlobalGlossaryEntry[]; domains: string[] }> {
+  if (!hasEngineApi) return { entries: [], domains: [] };
+  const qs = new URLSearchParams();
+  if (params.q?.trim()) qs.set('q', params.q.trim());
+  if (params.domain?.trim()) qs.set('domain', params.domain.trim());
+  if (params.targetLang?.trim()) qs.set('targetLang', params.targetLang.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await engineApiFetch(`/api/web/glossary/global${suffix}`);
+  if (!res.ok) return { entries: [], domains: [] };
+  const data = (await res.json()) as { entries?: GlobalGlossaryEntry[]; domains?: string[] };
+  return { entries: data.entries ?? [], domains: data.domains ?? [] };
+}
+
+export async function upsertGlobalGlossary(input: {
+  id?: string;
+  source: string;
+  target: string;
+  domain?: string;
+  sourceLang?: string;
+  targetLang?: string;
+  note?: string;
+}): Promise<{ entry: GlobalGlossaryEntry; created: boolean }> {
+  const res = await engineApiFetch('/api/web/glossary/global', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(msg || `保存全局术语失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as { entry: GlobalGlossaryEntry; created: boolean };
+}
+
+export async function importGlobalGlossaryText(input: {
+  importText: string;
+  format?: 'json' | 'csv' | 'tsv';
+  domain?: string;
+  targetLang?: string;
+}): Promise<{ added: number; updated: number; total: number; skipped: number; format: string }> {
+  const res = await engineApiFetch('/api/web/glossary/global', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(msg || `导入术语失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as { added: number; updated: number; total: number; skipped: number; format: string };
+}
+
+export async function deleteGlobalGlossaryEntry(id: string): Promise<void> {
+  if (!hasEngineApi) return;
+  await engineApiFetch(`/api/web/glossary/global/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+}
+
+export function exportGlobalGlossaryUrl(format: 'csv' | 'json' = 'csv', domain?: string): string {
+  const qs = new URLSearchParams({ format });
+  if (domain?.trim()) qs.set('domain', domain.trim());
+  return engineApiUrl(`/api/web/glossary/global/export?${qs.toString()}`, true);
+}
+
+// --------------------------------------------------- full vector indexing
+
+export async function fetchVectorIndexStatus(docId: string): Promise<VectorIndexStatus | null> {
+  if (!hasEngineApi) return null;
+  const res = await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/vector-index`);
+  if (!res.ok) return null;
+  return (await res.json()) as VectorIndexStatus;
+}
+
+export async function controlVectorIndex(
+  docId: string,
+  action: 'start' | 'rebuild' | 'cancel' | 'clear',
+): Promise<VectorIndexStatus> {
+  const res = await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/vector-index`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `向量索引操作失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as VectorIndexStatus;
+}
+
+/** Lightweight BYOK VLM on-demand transcription for a scanned or broken-glyph PDF page. */
+export async function transcribeDocPage(
+  docId: string,
+  pageIndex: number,
+  options: { autoTranslate?: boolean; reason?: string } = {},
+): Promise<{ pageIndex: number; blockCount: number; translatedQueued: number }> {
+  const res = await engineApiFetch(`/api/web/doc/${encodeURIComponent(docId)}/transcribe-page`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pageIndex, autoTranslate: options.autoTranslate, reason: options.reason }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `扫描页视觉转录失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as { pageIndex: number; blockCount: number; translatedQueued: number };
+}
+
+// ------------------------- Collections, Academic Metadata, BibTeX & Zotero
+
+export async function listLibraryCollections(): Promise<WorkspaceCollection[]> {
+  if (!hasEngineApi) return [];
+  const res = await engineApiFetch('/api/web/library/collections');
+  if (!res.ok) return [];
+  const data = (await res.json()) as { collections?: WorkspaceCollection[] };
+  return data.collections ?? [];
+}
+
+export async function saveLibraryCollection(input: {
+  id?: string;
+  name: string;
+  parentId?: string | null;
+  description?: string;
+}): Promise<{ collection: WorkspaceCollection; collections: WorkspaceCollection[] }> {
+  const res = await engineApiFetch('/api/web/library/collections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `保存合集失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as { collection: WorkspaceCollection; collections: WorkspaceCollection[] };
+}
+
+export async function deleteLibraryCollection(collectionId: string): Promise<{ collections: WorkspaceCollection[]; projects: WorkspaceDocument[] }> {
+  const res = await engineApiFetch(`/api/web/library/collections/${encodeURIComponent(collectionId)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`删除合集失败（HTTP ${res.status}）`);
+  return (await res.json()) as { collections: WorkspaceCollection[]; projects: WorkspaceDocument[] };
+}
+
+export async function updateWorkspaceDocMeta(
+  docId: string,
+  patch: {
+    title?: string;
+    pinned?: boolean;
+    tags?: string[];
+    lastPage?: number;
+    metadata?: Partial<AcademicMetadata>;
+    collectionIds?: string[];
+  },
+): Promise<WorkspaceDocument[]> {
+  const res = await engineApiFetch(`/api/web/workspace/${encodeURIComponent(docId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`更新文档元数据失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { projects?: WorkspaceDocument[] };
+  return data.projects ?? [];
+}
+
+export async function enrichWorkspaceDocMetadata(
+  docId: string,
+  input: { doi?: string; arxivId?: string; title?: string } = {},
+): Promise<{ document: WorkspaceDocument | null; projects: WorkspaceDocument[] }> {
+  const res = await engineApiFetch(`/api/web/workspace/${encodeURIComponent(docId)}/enrich-metadata`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `自动补全元数据失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as { document: WorkspaceDocument | null; projects: WorkspaceDocument[] };
+}
+
+export function exportCitationsUrl(
+  format: 'bib' | 'ris' = 'bib',
+  options: { docId?: string; collectionId?: string } = {},
+): string {
+  const qs = new URLSearchParams({ format });
+  if (options.docId) qs.set('docId', options.docId);
+  if (options.collectionId) qs.set('collectionId', options.collectionId);
+  return engineApiUrl(`/api/web/library/citations/export?${qs.toString()}`, true);
+}
+
+export async function importCitationsText(
+  content: string,
+  format?: 'bib' | 'ris',
+): Promise<{ parsed: number; matched: number; unmatched: number; projects: WorkspaceDocument[] }> {
+  const res = await engineApiFetch('/api/web/library/citations/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, format }),
+  });
+  if (!res.ok) throw new Error(`导入 BibTeX/RIS 失败（HTTP ${res.status}）`);
+  return (await res.json()) as { parsed: number; matched: number; unmatched: number; projects: WorkspaceDocument[] };
+}
+
+export async function detectLocalZoteroDirs(): Promise<string[]> {
+  if (!hasEngineApi) return [];
+  const res = await engineApiFetch('/api/web/library/zotero/detect');
+  if (!res.ok) return [];
+  const data = (await res.json()) as { dirs?: string[] };
+  return data.dirs ?? [];
+}
+
+export async function inspectLocalZotero(zoteroDir: string): Promise<ZoteroInspectResult> {
+  const res = await engineApiFetch('/api/web/library/zotero/inspect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ zoteroDir }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `读取 Zotero 目录失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as ZoteroInspectResult;
+}
+
+export async function importLocalZotero(input: {
+  zoteroDir: string;
+  itemKeys?: string[];
+  collectionKey?: string;
+  preserveCollections?: boolean;
+}): Promise<ZoteroImportSummary & { projects: WorkspaceDocument[]; collections: WorkspaceCollection[] }> {
+  const res = await engineApiFetch('/api/web/library/zotero/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `从 Zotero 导入失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as ZoteroImportSummary & { projects: WorkspaceDocument[]; collections: WorkspaceCollection[] };
+}
+
+// ------------------------------------------------ Multi-paper Research Workspaces
+
+export async function listResearchWorkspaces(): Promise<ResearchWorkspace[]> {
+  if (!hasEngineApi) return [];
+  const res = await engineApiFetch('/api/web/research-workspaces');
+  if (!res.ok) return [];
+  const data = (await res.json()) as { workspaces?: ResearchWorkspace[] };
+  return data.workspaces ?? [];
+}
+
+export async function saveResearchWorkspace(input: {
+  id?: string;
+  title: string;
+  researchQuestion?: string;
+  docIds: string[];
+}): Promise<{ workspace: ResearchWorkspace; workspaces: ResearchWorkspace[] }> {
+  const res = await engineApiFetch('/api/web/research-workspaces', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+    throw new Error(err.error || `保存研究专题失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as { workspace: ResearchWorkspace; workspaces: ResearchWorkspace[] };
+}
+
+export async function deleteResearchWorkspace(id: string): Promise<ResearchWorkspace[]> {
+  const res = await engineApiFetch(`/api/web/research-workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`删除研究专题失败（HTTP ${res.status}）`);
+  const data = (await res.json()) as { workspaces?: ResearchWorkspace[] };
+  return data.workspaces ?? [];
 }
 
 export async function listAgentSkills(): Promise<SkillDefinition[]> {

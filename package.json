@@ -28,7 +28,9 @@
     "experience:smoke": "node scripts/experience-smoke.mjs",
     "layout:smoke": "node scripts/layout-smoke.mjs",
     "visual:smoke": "node scripts/visual-review-smoke.mjs",
-    "package:win": "pnpm build && pnpm --filter @babelpaper/desktop package:win"
+    "package:win": "pnpm build && pnpm --filter @babelpaper/desktop package:win",
+    "package:mac": "pnpm build && pnpm --filter @babelpaper/desktop package:mac",
+    "package:linux": "pnpm build && pnpm --filter @babelpaper/desktop package:linux"
   },
   "devDependencies": {
     "@huggingface/transformers": "^3.8.1"

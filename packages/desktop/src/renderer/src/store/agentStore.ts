@@ -17,17 +17,21 @@ import type {
   AgentToolTrace,
   AgentUiAction,
   MultiAgentMode,
+  ResearchWorkspace,
   SkillDefinition,
   WorkspaceDocument,
 } from '@babelpaper/engine';
 import {
   deleteAgentAttachment,
+  deleteResearchWorkspace as deleteResearchWorkspaceApi,
   engineApiFetch,
   fetchManagedDocPdf,
   hasEngineApi,
   listAgentAttachments,
   listAgentSkills,
+  listResearchWorkspaces,
   listWebPapers,
+  saveResearchWorkspace as saveResearchWorkspaceApi,
   searchDocText,
   uploadAgentAttachment,
   type WebPaperEntry,
@@ -57,6 +61,8 @@ export interface StreamingRun {
 export interface AgentWorkspaceState {
   library: WebPaperEntry[];
   projects: WorkspaceDocument[];
+  researchWorkspaces: ResearchWorkspace[];
+  activeWorkspaceId: string | null;
   sessions: AgentSession[];
   activeSessionId: string | null;
   messages: AgentMessage[];
@@ -82,6 +88,10 @@ export interface AgentWorkspaceState {
 
   loadLibrary(): Promise<void>;
   refreshWorkspace(): Promise<void>;
+  loadResearchWorkspaces(): Promise<void>;
+  saveResearchWorkspace(input: { id?: string; title: string; researchQuestion?: string; docIds: string[] }): Promise<ResearchWorkspace | null>;
+  deleteResearchWorkspace(id: string): Promise<void>;
+  setActiveWorkspaceId(id: string | null): void;
   renameProject(docId: string, title: string): Promise<void>;
   updateProjectMeta(
     docId: string,
@@ -117,6 +127,8 @@ let activeAbort: AbortController | null = null;
 export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
   library: [],
   projects: [],
+  researchWorkspaces: [],
+  activeWorkspaceId: null,
   sessions: [],
   activeSessionId: null,
   messages: [],
@@ -162,10 +174,48 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
 
   async refreshWorkspace() {
     if (!hasEngineApi) return;
-    const res = await engineApiFetch('/api/web/workspace')
-      .then((r) => (r.ok ? r.json() : { projects: [] }))
-      .catch(() => ({ projects: [] }));
-    set({ projects: ((res as { projects?: WorkspaceDocument[] }).projects ?? []) as WorkspaceDocument[] });
+    const [res, workspaces] = await Promise.all([
+      engineApiFetch('/api/web/workspace')
+        .then((r) => (r.ok ? r.json() : { projects: [] }))
+        .catch(() => ({ projects: [] })),
+      listResearchWorkspaces().catch(() => []),
+    ]);
+    set((s) => ({
+      projects: ((res as { projects?: WorkspaceDocument[] }).projects ?? []) as WorkspaceDocument[],
+      researchWorkspaces: workspaces,
+      activeWorkspaceId:
+        s.activeWorkspaceId && workspaces.some((w) => w.id === s.activeWorkspaceId) ? s.activeWorkspaceId : null,
+    }));
+  },
+
+  async loadResearchWorkspaces() {
+    if (!hasEngineApi) return;
+    const workspaces = await listResearchWorkspaces().catch(() => []);
+    set((s) => ({
+      researchWorkspaces: workspaces,
+      activeWorkspaceId:
+        s.activeWorkspaceId && workspaces.some((w) => w.id === s.activeWorkspaceId) ? s.activeWorkspaceId : null,
+    }));
+  },
+
+  async saveResearchWorkspace(input) {
+    if (!hasEngineApi) return null;
+    const res = await saveResearchWorkspaceApi(input);
+    set({ researchWorkspaces: res.workspaces, activeWorkspaceId: res.workspace.id });
+    return res.workspace;
+  },
+
+  async deleteResearchWorkspace(id) {
+    if (!hasEngineApi) return;
+    const workspaces = await deleteResearchWorkspaceApi(id);
+    set((s) => ({
+      researchWorkspaces: workspaces,
+      activeWorkspaceId: s.activeWorkspaceId === id ? null : s.activeWorkspaceId,
+    }));
+  },
+
+  setActiveWorkspaceId(id) {
+    set({ activeWorkspaceId: id });
   },
 
   async renameProject(docId, title) {
@@ -386,6 +436,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
     const webSearch = get().webSearchEnabled;
     const multiAgentMode = get().multiAgentMode;
     const skillId = get().activeSkillId ?? undefined;
+    const workspaceId = get().activeWorkspaceId ?? undefined;
 
     set({ composerDraft: '', attachedSelection: null, stagedAttachmentIds: [], activeSkillId: null, runError: null });
 
@@ -406,6 +457,7 @@ export const useAgentStore = create<AgentWorkspaceState>((set, get) => ({
           webSearch,
           multiAgentMode,
           ...(skillId ? { skillId } : {}),
+          ...(workspaceId ? { workspaceId } : {}),
         }),
         signal: abort.signal,
       });

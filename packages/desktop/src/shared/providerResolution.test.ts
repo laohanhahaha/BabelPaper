@@ -188,6 +188,27 @@ describe('multi-provider resolution and scoped API keys', () => {
       ),
     ).toBeNull();
 
+    // Local ONNX requires zero API key and zero HTTP baseUrl, with optional HF mirror.
+    expect(
+      resolveEmbeddingRuntimeConfig(
+        {
+          enabled: true,
+          protocol: 'local-onnx',
+          baseUrl: '',
+          model: 'Xenova/multilingual-e5-small',
+          keyMode: 'dedicated',
+          remoteHost: 'https://hf-mirror.com/',
+        },
+        DEFAULT_SETTINGS.model,
+        () => null,
+      ),
+    ).toEqual({
+      protocol: 'local-onnx',
+      baseUrl: '',
+      model: 'Xenova/multilingual-e5-small',
+      remoteHost: 'https://hf-mirror.com',
+    });
+
     expect(normalizeEmbeddingSettings(undefined)).toMatchObject({
       enabled: false,
       protocol: 'openai',

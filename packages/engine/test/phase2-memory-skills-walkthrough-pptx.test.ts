@@ -241,7 +241,7 @@ describe('Phase 2: 3-Layer Memory, Progressive Disclosure Skills, Walkthrough & 
     try {
       const registry = new SkillRegistry({ skillsDir: lib.skillsDir(), store: lib.store });
       const builtIns = registry.listDefinitions();
-      expect(builtIns.length).toBe(6);
+      expect(builtIns.length).toBe(7);
 
       // Tier 0 catalog must stay compact and NOT inline full SOP instructions
       const tier0 = registry.buildTier0PromptCatalog();

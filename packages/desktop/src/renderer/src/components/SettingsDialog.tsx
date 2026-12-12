@@ -2,13 +2,20 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
+  DEFAULT_TRANSLATION_CONFIG,
   EFFORT_PRESET_LABELS,
+  MAX_CUSTOM_TRANSLATION_INSTRUCTIONS,
   MAX_MODEL_OUTPUT_TOKENS,
+  SUPPORTED_SOURCE_LANGUAGES,
+  SUPPORTED_TARGET_LANGUAGES,
+  TRANSLATION_STYLE_PRESETS,
   inferModelCapabilities,
   normalizeContextWindowTokens,
   normalizeModelExecutionLimits,
+  normalizeTranslationConfig,
   type ModelEffortPreset,
   type ModelServiceTier,
+  type TranslationConfig,
 } from '@babelpaper/core';
 import type { LibraryStats } from '@babelpaper/engine';
 import {
@@ -70,6 +77,7 @@ import {
 } from './icons';
 import { GlassSelect, type GlassSelectOption } from './GlassSelect';
 import { MemorySkillsSection } from './MemorySkillsSection';
+import { GlobalGlossarySection } from './GlobalGlossarySection';
 
 const PROVIDERS = PROVIDER_CATALOG;
 
@@ -327,6 +335,7 @@ function initialDraftFromStored(stored: AppSettings): AppSettings {
       providers,
       activeProfileId,
     },
+    translation: normalizeTranslationConfig(stored.translation ?? DEFAULT_TRANSLATION_CONFIG),
     search: normalizeSearchSettings(stored.search),
     embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
   };
@@ -417,6 +426,13 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
   const setModel = (patch: Partial<AppSettings['model']>) => {
     setDraft((d) => ({ ...d, model: { ...d.model, ...patch } }));
+  };
+
+  const setTranslation = (patch: Partial<TranslationConfig>) => {
+    setDraft((d) => ({
+      ...d,
+      translation: normalizeTranslationConfig({ ...normalizeTranslationConfig(d.translation), ...patch }),
+    }));
   };
 
   const setSearch = (patch: Partial<SearchSettings>) => {
@@ -716,6 +732,8 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     };
   }, [stored.model]);
 
+  const normalizedNextTranslation = useMemo(() => normalizeTranslationConfig(draft.translation), [draft.translation]);
+  const storedNormalizedTranslation = useMemo(() => normalizeTranslationConfig(stored.translation), [stored.translation]);
   const normalizedNextSearch = useMemo(() => normalizeSearchSettings(draft.search), [draft.search]);
   const storedNormalizedSearch = useMemo(() => normalizeSearchSettings(stored.search), [stored.search]);
   const normalizedNextEmbedding = useMemo(() => normalizeEmbeddingSettings(draft.embedding), [draft.embedding]);
@@ -725,6 +743,10 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     () => JSON.stringify(normalizedNextModel) !== JSON.stringify(storedNormalizedModel),
     [normalizedNextModel, storedNormalizedModel],
   );
+  const translationDirty = useMemo(
+    () => JSON.stringify(normalizedNextTranslation) !== JSON.stringify(storedNormalizedTranslation),
+    [normalizedNextTranslation, storedNormalizedTranslation],
+  );
   const searchDirty = useMemo(
     () => JSON.stringify(normalizedNextSearch) !== JSON.stringify(storedNormalizedSearch),
     [normalizedNextSearch, storedNormalizedSearch],
@@ -733,7 +755,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     () => JSON.stringify(normalizedNextEmbedding) !== JSON.stringify(storedNormalizedEmbedding),
     [normalizedNextEmbedding, storedNormalizedEmbedding],
   );
-  const hasUnsavedChanges = modelDirty || searchDirty || embeddingDirty;
+  const hasUnsavedChanges = modelDirty || translationDirty || searchDirty || embeddingDirty;
 
   const applyModelChanges = async () => {
     setSaving(true);
@@ -744,6 +766,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
         theme: draft.theme,
         paperTone: draft.paperTone,
         model: normalizedNextModel,
+        translation: normalizedNextTranslation,
         search: normalizedNextSearch,
         embedding: normalizedNextEmbedding,
       });
@@ -1556,8 +1579,91 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                 <section className="st-pane">
                   <header className="st-header">
                     <h2>翻译与排版</h2>
-                    <p>控制按需并发翻译、版面结构修复、推理强度以及后台审校预算上限。</p>
+                    <p>控制多语言翻译方向、译文风格、全局共享术语库、并发翻译与后台审校预算。</p>
                   </header>
+
+                  <div className="st-block">
+                    <div className="st-block-title">多语言与翻译风格</div>
+                    <div className="st-group">
+                      <div className="st-row">
+                        <div className="st-row-text">
+                          <strong>源语言（原文档语种）</strong>
+                          <span>默认自动检测，支持英、中、日、韩、德、法、西、俄语文献与手册。</span>
+                        </div>
+                        <select
+                          className="st-input"
+                          style={{ width: 170 }}
+                          aria-label="源语言"
+                          value={normalizedNextTranslation.sourceLang}
+                          onChange={(e) => setTranslation({ sourceLang: e.target.value })}
+                        >
+                          {SUPPORTED_SOURCE_LANGUAGES.map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="st-row">
+                        <div className="st-row-text">
+                          <strong>目标语言（译文语种）</strong>
+                          <span>更改后对新启动的翻译与重译段落生效；已有缓存段落可按需重译。</span>
+                        </div>
+                        <select
+                          className="st-input"
+                          style={{ width: 170 }}
+                          aria-label="目标语言"
+                          value={normalizedNextTranslation.targetLang}
+                          onChange={(e) => setTranslation({ targetLang: e.target.value })}
+                        >
+                          {SUPPORTED_TARGET_LANGUAGES.map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="st-row">
+                        <div className="st-row-text">
+                          <strong>译文风格预设</strong>
+                          <span>
+                            {TRANSLATION_STYLE_PRESETS.find((p) => p.id === normalizedNextTranslation.style)?.description}
+                          </span>
+                        </div>
+                        <div className="st-seg-pills">
+                          {TRANSLATION_STYLE_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              className={`st-seg-btn tactile${normalizedNextTranslation.style === preset.id ? ' on' : ''}`}
+                              onClick={() => setTranslation({ style: preset.id })}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div className="st-row-text">
+                          <strong>自定义翻译要求（可选）</strong>
+                          <span>附加到系统提示词中，如“保留芯片外设英文缩写”“面向金融分析读者”等（不影响公式与引用保护）。</span>
+                        </div>
+                        <textarea
+                          className="st-input"
+                          rows={2}
+                          maxLength={MAX_CUSTOM_TRANSLATION_INSTRUCTIONS}
+                          placeholder="例如：保留所有英文专有名词并在首次出现时括注；技术参数严格保留原单位…"
+                          value={normalizedNextTranslation.customInstructions}
+                          onChange={(e) => setTranslation({ customInstructions: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <GlobalGlossarySection />
 
                   <div className="st-block">
                     <div className="st-block-title">排版与审校管道</div>
@@ -1957,6 +2063,14 @@ const EMBEDDING_PRESETS: Array<{
   keyMode: EmbeddingKeyMode;
 }> = [
   {
+    id: 'local-onnx',
+    label: '本地离线 ONNX（零 Key，按需下载）',
+    protocol: 'local-onnx',
+    baseUrl: '',
+    model: 'Xenova/multilingual-e5-small',
+    keyMode: 'none',
+  },
+  {
     id: 'siliconflow',
     label: 'SiliconFlow · BGE-M3',
     protocol: 'openai',
@@ -2099,13 +2213,14 @@ function SearchSettingsSection({
               <div className="st-row">
                 <div className="st-row-text">
                   <strong>接口协议</strong>
-                  <span>绝大多数云端服务与 Ollama 均使用 OpenAI 兼容 `/v1/embeddings`。</span>
+                  <span>支持 OpenAI 兼容、Gemini 原生，或本地 ONNX 零 Key 离线推理（首次开启时按需下载至用户目录，不占安装包体积）。</span>
                 </div>
                 <div className="st-seg-pills">
                   {(
                     [
                       ['openai', 'OpenAI 兼容'],
                       ['gemini', 'Gemini 原生'],
+                      ['local-onnx', '本地 ONNX'],
                     ] as const
                   ).map(([id, label]) => (
                     <button
@@ -2114,7 +2229,18 @@ function SearchSettingsSection({
                       className={`st-seg-btn tactile${embedding.protocol === id ? ' on' : ''}`}
                       onClick={() => {
                         setEmbedTestMsg(null);
-                        onEmbeddingChange({ protocol: id });
+                        onEmbeddingChange(
+                          id === 'local-onnx'
+                            ? {
+                                protocol: 'local-onnx',
+                                keyMode: 'none',
+                                model:
+                                  !embedding.model || embedding.model === 'BAAI/bge-m3' || embedding.model === 'text-embedding-3-small'
+                                    ? 'Xenova/multilingual-e5-small'
+                                    : embedding.model,
+                              }
+                            : { protocol: id },
+                        );
                       }}
                     >
                       {label}
@@ -2123,33 +2249,59 @@ function SearchSettingsSection({
                 </div>
               </div>
 
-              <div className="st-row">
-                <div className="st-row-text">
-                  <strong>Embedding Base URL</strong>
-                  <span>自动补全 `/embeddings`（Ollama 本地填 `http://127.0.0.1:11434/v1`）。</span>
+              {embedding.protocol === 'local-onnx' ? (
+                <>
+                  <div className="st-row">
+                    <div className="st-row-text">
+                      <strong>HuggingFace 镜像地址（可选）</strong>
+                      <span>国内网络首次按需下载 ONNX 权重可填 `https://hf-mirror.com`；下载完成后缓存在用户数据目录离线复用。</span>
+                    </div>
+                    <input
+                      className="st-input compact"
+                      style={{ width: 280 }}
+                      placeholder="https://hf-mirror.com（留空走官方源）"
+                      value={embedding.remoteHost ?? ''}
+                      onChange={(e) => {
+                        setEmbedTestMsg(null);
+                        onEmbeddingChange({ remoteHost: e.target.value });
+                      }}
+                      spellCheck={false}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="st-row">
+                  <div className="st-row-text">
+                    <strong>Embedding Base URL</strong>
+                    <span>自动补全 `/embeddings`（Ollama 本地填 `http://127.0.0.1:11434/v1`）。</span>
+                  </div>
+                  <input
+                    className="st-input compact"
+                    style={{ width: 280 }}
+                    placeholder="https://api.siliconflow.cn/v1"
+                    value={embedding.baseUrl}
+                    onChange={(e) => {
+                      setEmbedTestMsg(null);
+                      onEmbeddingChange({ baseUrl: e.target.value });
+                    }}
+                    spellCheck={false}
+                  />
                 </div>
-                <input
-                  className="st-input compact"
-                  style={{ width: 280 }}
-                  placeholder="https://api.siliconflow.cn/v1"
-                  value={embedding.baseUrl}
-                  onChange={(e) => {
-                    setEmbedTestMsg(null);
-                    onEmbeddingChange({ baseUrl: e.target.value });
-                  }}
-                  spellCheck={false}
-                />
-              </div>
+              )}
 
               <div className="st-row">
                 <div className="st-row-text">
                   <strong>向量模型 ID</strong>
-                  <span>推荐使用中英双语表现出色的 `BAAI/bge-m3` 或 `text-embedding-3-small`。</span>
+                  <span>
+                    {embedding.protocol === 'local-onnx'
+                      ? '默认 `Xenova/multilingual-e5-small`（384 维中英双语量化模型，约 115MB，首次使用时按需下载）。'
+                      : '推荐使用中英双语表现出色的 `BAAI/bge-m3` 或 `text-embedding-3-small`。'}
+                  </span>
                 </div>
                 <input
                   className="st-input compact"
                   style={{ width: 280 }}
-                  placeholder="BAAI/bge-m3"
+                  placeholder={embedding.protocol === 'local-onnx' ? 'Xenova/multilingual-e5-small' : 'BAAI/bge-m3'}
                   value={embedding.model}
                   onChange={(e) => {
                     setEmbedTestMsg(null);
@@ -2159,35 +2311,37 @@ function SearchSettingsSection({
                 />
               </div>
 
-              <div className="st-row">
-                <div className="st-row-text">
-                  <strong>鉴权方式</strong>
-                  <span>可单独保存加密 Key、复用当前主模型 Key，或对本地 Ollama 免鉴权。</span>
+              {embedding.protocol !== 'local-onnx' && (
+                <div className="st-row">
+                  <div className="st-row-text">
+                    <strong>鉴权方式</strong>
+                    <span>可单独保存加密 Key、复用当前主模型 Key，或对本地 Ollama 免鉴权。</span>
+                  </div>
+                  <div className="st-seg-pills">
+                    {(
+                      [
+                        ['dedicated', '独立 Key'],
+                        ['inherit', '复用主模型'],
+                        ['none', '无需 Key'],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`st-seg-btn tactile${embedding.keyMode === id ? ' on' : ''}`}
+                        onClick={() => {
+                          setEmbedTestMsg(null);
+                          onEmbeddingChange({ keyMode: id });
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="st-seg-pills">
-                  {(
-                    [
-                      ['dedicated', '独立 Key'],
-                      ['inherit', '复用主模型'],
-                      ['none', '无需 Key'],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`st-seg-btn tactile${embedding.keyMode === id ? ' on' : ''}`}
-                      onClick={() => {
-                        setEmbedTestMsg(null);
-                        onEmbeddingChange({ keyMode: id });
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              )}
 
-              {embedding.keyMode === 'dedicated' && (
+              {embedding.protocol !== 'local-onnx' && embedding.keyMode === 'dedicated' && (
                 <div className="st-row st-row-stack">
                   <div className="st-row-text">
                     <strong>Embedding API Key</strong>

@@ -9,8 +9,10 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { newId, nowIso } from '../util';
+import type { GlobalGlossaryEntry, GlossaryEntry } from '@babelpaper/core';
 import { MemoryRepository } from './memoryStore';
 import type {
+  AcademicMetadata,
   AgentArtifact,
   AgentArtifactKind,
   AgentAttachment,
@@ -22,7 +24,9 @@ import type {
   AttachmentKind,
   AttachmentSummary,
   PageEvidenceRecord,
+  ResearchWorkspace,
   SourceEvidenceRecord,
+  WorkspaceCollection,
   WorkspaceDocument,
 } from './types';
 
@@ -150,6 +154,40 @@ export class AgentStore {
         enabled INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS global_glossary (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        target TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT '',
+        source_lang TEXT NOT NULL DEFAULT 'auto',
+        target_lang TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_global_glossary_source ON global_glossary(LOWER(source));
+      CREATE INDEX IF NOT EXISTS idx_global_glossary_domain ON global_glossary(domain);
+
+      CREATE TABLE IF NOT EXISTS workspace_collections (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        parent_id TEXT,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_workspace_collections_name ON workspace_collections(LOWER(name));
+
+      CREATE TABLE IF NOT EXISTS research_workspaces (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        research_question TEXT NOT NULL DEFAULT '',
+        doc_ids TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_research_workspaces_updated ON research_workspaces(updated_at DESC);
     `);
     // Seamless upgrade for existing `library.sqlite` databases.
     const cols = db.prepare('PRAGMA table_info(agent_messages)').all() as Row[];
@@ -181,6 +219,12 @@ export class AgentStore {
     if (!docCols.some((c) => c.name === 'updated_at')) {
       db.exec("ALTER TABLE workspace_documents ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''");
     }
+    if (!docCols.some((c) => c.name === 'metadata_json')) {
+      db.exec("ALTER TABLE workspace_documents ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!docCols.some((c) => c.name === 'collection_ids')) {
+      db.exec("ALTER TABLE workspace_documents ADD COLUMN collection_ids TEXT NOT NULL DEFAULT '[]'");
+    }
     return new AgentStore(db, options);
   }
 
@@ -190,15 +234,29 @@ export class AgentStore {
 
   // ----------------------------------------------------- workspace documents
 
-  private parseTagsJson(raw: unknown): string[] {
+  private parseMetadataJson(raw: unknown): AcademicMetadata | undefined {
+    if (typeof raw !== 'string' || !raw.trim() || raw.trim() === '{}') return undefined;
+    try {
+      const parsed = JSON.parse(raw) as AcademicMetadata;
+      return parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0 ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private parseStringArrayJson(raw: unknown, maxLen = 32): string[] {
     if (typeof raw !== 'string' || !raw.trim()) return [];
     try {
       const parsed = JSON.parse(raw) as unknown;
       if (!Array.isArray(parsed)) return [];
-      return parsed.map((t) => String(t).trim()).filter(Boolean).slice(0, 16);
+      return parsed.map((t) => String(t).trim()).filter(Boolean).slice(0, maxLen);
     } catch {
       return [];
     }
+  }
+
+  private parseTagsJson(raw: unknown): string[] {
+    return this.parseStringArrayJson(raw, 16);
   }
 
   private normalizeTags(tags: readonly string[]): string[] {
@@ -282,7 +340,7 @@ export class AgentStore {
   listWorkspaceTree(): WorkspaceDocument[] {
     const docRows = this.db
       .prepare(
-        'SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, pinned, tags_json, last_page, updated_at FROM workspace_documents ORDER BY pinned DESC, last_opened_at DESC',
+        'SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, pinned, tags_json, last_page, updated_at, metadata_json, collection_ids FROM workspace_documents ORDER BY pinned DESC, last_opened_at DESC',
       )
       .all() as Row[];
     const sessionRows = this.db
@@ -312,6 +370,8 @@ export class AgentStore {
     }
     return docRows.map((r) => {
       const docId = String(r.doc_id);
+      const metadata = this.parseMetadataJson(r.metadata_json);
+      const collectionIds = this.parseStringArrayJson(r.collection_ids, 32);
       return {
         docId,
         fileName: String(r.file_name),
@@ -323,6 +383,8 @@ export class AgentStore {
         lastOpenedAt: String(r.last_opened_at),
         pinned: Boolean(r.pinned),
         tags: this.parseTagsJson(r.tags_json),
+        ...(metadata ? { metadata } : {}),
+        ...(collectionIds.length > 0 ? { collectionIds } : {}),
         lastPage: Math.max(0, Number(r.last_page ?? 0)),
         updatedAt: String(r.updated_at || r.last_opened_at || ''),
         sessions: byDoc.get(docId) ?? [],
@@ -333,10 +395,12 @@ export class AgentStore {
   getDocument(docId: string): WorkspaceDocument | null {
     const r = this.db
       .prepare(
-        'SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, pinned, tags_json, last_page, updated_at FROM workspace_documents WHERE doc_id = ?',
+        'SELECT doc_id, file_name, title, source, page_count, size_bytes, added_at, last_opened_at, pinned, tags_json, last_page, updated_at, metadata_json, collection_ids FROM workspace_documents WHERE doc_id = ?',
       )
       .get(docId) as Row | undefined;
     if (!r) return null;
+    const metadata = this.parseMetadataJson(r.metadata_json);
+    const collectionIds = this.parseStringArrayJson(r.collection_ids, 32);
     return {
       docId: String(r.doc_id),
       fileName: String(r.file_name),
@@ -348,6 +412,8 @@ export class AgentStore {
       lastOpenedAt: String(r.last_opened_at),
       pinned: Boolean(r.pinned),
       tags: this.parseTagsJson(r.tags_json),
+      ...(metadata ? { metadata } : {}),
+      ...(collectionIds.length > 0 ? { collectionIds } : {}),
       lastPage: Math.max(0, Number(r.last_page ?? 0)),
       updatedAt: String(r.updated_at || r.last_opened_at || ''),
       sessions: this.listSessions(docId),
@@ -362,7 +428,14 @@ export class AgentStore {
 
   updateDocumentMeta(
     docId: string,
-    patch: { title?: string; pinned?: boolean; tags?: readonly string[]; lastPage?: number },
+    patch: {
+      title?: string;
+      pinned?: boolean;
+      tags?: readonly string[];
+      lastPage?: number;
+      metadata?: Partial<AcademicMetadata>;
+      collectionIds?: readonly string[];
+    },
   ): WorkspaceDocument | null {
     const current = this.getDocument(docId);
     if (!current) return null;
@@ -373,11 +446,195 @@ export class AgentStore {
       typeof patch.lastPage === 'number' && Number.isFinite(patch.lastPage)
         ? Math.max(0, Math.trunc(patch.lastPage))
         : (current.lastPage ?? 0);
+    const mergedMeta: AcademicMetadata = {
+      ...(current.metadata ?? {}),
+      ...(patch.metadata ?? {}),
+    };
+    // Strip empty keys cleanly.
+    for (const [k, v] of Object.entries(mergedMeta) as Array<[keyof AcademicMetadata, unknown]>) {
+      if (v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0)) {
+        delete mergedMeta[k];
+      }
+    }
+    const collectionIds = Array.isArray(patch.collectionIds)
+      ? [...new Set(patch.collectionIds.map((c) => c.trim()).filter(Boolean))].slice(0, 32)
+      : (current.collectionIds ?? []);
     const now = nowIso();
     this.db
-      .prepare('UPDATE workspace_documents SET title = ?, pinned = ?, tags_json = ?, last_page = ?, updated_at = ? WHERE doc_id = ?')
-      .run(title, pinned ? 1 : 0, JSON.stringify(tags), lastPage, now, docId);
+      .prepare(
+        'UPDATE workspace_documents SET title = ?, pinned = ?, tags_json = ?, last_page = ?, metadata_json = ?, collection_ids = ?, updated_at = ? WHERE doc_id = ?',
+      )
+      .run(
+        title,
+        pinned ? 1 : 0,
+        JSON.stringify(tags),
+        lastPage,
+        JSON.stringify(mergedMeta),
+        JSON.stringify(collectionIds),
+        now,
+        docId,
+      );
     return this.getDocument(docId);
+  }
+
+  // ------------------------------------------------------- collections
+
+  listCollections(): WorkspaceCollection[] {
+    const rows = this.db
+      .prepare('SELECT id, name, parent_id, description, created_at, updated_at FROM workspace_collections ORDER BY LOWER(name) ASC')
+      .all() as Row[];
+    const docs = this.listWorkspaceTree();
+    const counts = new Map<string, number>();
+    for (const d of docs) {
+      for (const cid of d.collectionIds ?? []) {
+        counts.set(cid, (counts.get(cid) ?? 0) + 1);
+      }
+    }
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      parentId: r.parent_id ? String(r.parent_id) : null,
+      ...(r.description ? { description: String(r.description) } : {}),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      docCount: counts.get(String(r.id)) ?? 0,
+    }));
+  }
+
+  upsertCollection(input: { id?: string; name: string; parentId?: string | null; description?: string }): WorkspaceCollection {
+    const name = input.name.trim().slice(0, 80);
+    if (!name) throw new Error('合集名称不能为空');
+    const description = (input.description ?? '').trim().slice(0, 240);
+    const parentId = input.parentId?.trim() || null;
+    const now = nowIso();
+
+    if (input.id) {
+      const existing = this.db.prepare('SELECT id, created_at FROM workspace_collections WHERE id = ?').get(input.id) as Row | undefined;
+      if (existing) {
+        this.db
+          .prepare('UPDATE workspace_collections SET name = ?, parent_id = ?, description = ?, updated_at = ? WHERE id = ?')
+          .run(name, parentId, description, now, input.id);
+        return this.listCollections().find((c) => c.id === input.id) ?? {
+          id: input.id,
+          name,
+          parentId,
+          ...(description ? { description } : {}),
+          createdAt: String(existing.created_at),
+          updatedAt: now,
+          docCount: 0,
+        };
+      }
+    }
+
+    const id = input.id?.trim() || `col-${newId()}`;
+    this.db
+      .prepare(
+        'INSERT INTO workspace_collections (id, name, parent_id, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(id, name, parentId, description, now, now);
+    return {
+      id,
+      name,
+      parentId,
+      ...(description ? { description } : {}),
+      createdAt: now,
+      updatedAt: now,
+      docCount: 0,
+    };
+  }
+
+  deleteCollection(collectionId: string): boolean {
+    const docs = this.listWorkspaceTree();
+    for (const d of docs) {
+      if (d.collectionIds?.includes(collectionId)) {
+        this.updateDocumentMeta(d.docId, {
+          collectionIds: d.collectionIds.filter((c) => c !== collectionId),
+        });
+      }
+    }
+    const res = this.db.prepare('DELETE FROM workspace_collections WHERE id = ?').run(collectionId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  // --------------------------------------------------- research workspaces
+
+  listResearchWorkspaces(): ResearchWorkspace[] {
+    const rows = this.db
+      .prepare('SELECT id, title, research_question, doc_ids, created_at, updated_at FROM research_workspaces ORDER BY updated_at DESC')
+      .all() as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      researchQuestion: String(r.research_question ?? ''),
+      docIds: this.parseStringArrayJson(r.doc_ids, 64),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  getResearchWorkspace(id: string): ResearchWorkspace | null {
+    const r = this.db
+      .prepare('SELECT id, title, research_question, doc_ids, created_at, updated_at FROM research_workspaces WHERE id = ?')
+      .get(id) as Row | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      researchQuestion: String(r.research_question ?? ''),
+      docIds: this.parseStringArrayJson(r.doc_ids, 64),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  upsertResearchWorkspace(input: {
+    id?: string;
+    title: string;
+    researchQuestion?: string;
+    docIds: readonly string[];
+  }): ResearchWorkspace {
+    const title = input.title.trim().slice(0, 120);
+    if (!title) throw new Error('研究专题名称不能为空');
+    const researchQuestion = (input.researchQuestion ?? '').trim().slice(0, 800);
+    const docIds = [...new Set(input.docIds.map((d) => d.trim()).filter(Boolean))].slice(0, 64);
+    const now = nowIso();
+
+    if (input.id) {
+      const existing = this.db.prepare('SELECT id, created_at FROM research_workspaces WHERE id = ?').get(input.id) as Row | undefined;
+      if (existing) {
+        this.db
+          .prepare('UPDATE research_workspaces SET title = ?, research_question = ?, doc_ids = ?, updated_at = ? WHERE id = ?')
+          .run(title, researchQuestion, JSON.stringify(docIds), now, input.id);
+        return {
+          id: input.id,
+          title,
+          researchQuestion,
+          docIds,
+          createdAt: String(existing.created_at),
+          updatedAt: now,
+        };
+      }
+    }
+
+    const id = input.id?.trim() || `ws-${newId()}`;
+    this.db
+      .prepare(
+        'INSERT INTO research_workspaces (id, title, research_question, doc_ids, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(id, title, researchQuestion, JSON.stringify(docIds), now, now);
+    return {
+      id,
+      title,
+      researchQuestion,
+      docIds,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  deleteResearchWorkspace(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM research_workspaces WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
   }
 
   removeDocument(docId: string): void {
@@ -800,5 +1057,154 @@ export class AgentStore {
       }
     }
     this.db.prepare('DELETE FROM agent_artifacts WHERE id = ?').run(artifactId);
+  }
+
+  // ------------------------------------------------------- global glossary
+
+  listGlobalGlossary(filter?: { query?: string; domain?: string; targetLang?: string }): GlobalGlossaryEntry[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    const domain = filter?.domain?.trim();
+    if (domain) {
+      clauses.push('LOWER(domain) = LOWER(?)');
+      params.push(domain);
+    }
+    const targetLang = filter?.targetLang?.trim();
+    if (targetLang && targetLang !== 'all') {
+      clauses.push("(target_lang = '' OR LOWER(target_lang) = 'any' OR LOWER(target_lang) = LOWER(?))");
+      params.push(targetLang);
+    }
+    const query = filter?.query?.trim();
+    if (query) {
+      clauses.push('(LOWER(source) LIKE LOWER(?) OR LOWER(target) LIKE LOWER(?) OR LOWER(note) LIKE LOWER(?) OR LOWER(domain) LIKE LOWER(?))');
+      const like = `%${query}%`;
+      params.push(like, like, like, like);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT id, source, target, domain, source_lang, target_lang, note, updated_at
+         FROM global_glossary ${where}
+         ORDER BY updated_at DESC, LOWER(source) ASC`,
+      )
+      .all(...params) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      source: String(r.source),
+      target: String(r.target),
+      ...(r.domain ? { domain: String(r.domain) } : {}),
+      ...(r.source_lang && String(r.source_lang) !== 'auto' ? { sourceLang: String(r.source_lang) } : {}),
+      ...(r.target_lang ? { targetLang: String(r.target_lang) } : {}),
+      ...(r.note ? { note: String(r.note) } : {}),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  listGlobalGlossaryForTarget(targetLang?: string): GlossaryEntry[] {
+    return this.listGlobalGlossary({ targetLang: targetLang || undefined }).map((g) => ({
+      id: g.id,
+      source: g.source,
+      target: g.target,
+    }));
+  }
+
+  listGlossaryDomains(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT domain FROM global_glossary WHERE domain != '' ORDER BY LOWER(domain) ASC")
+      .all() as Row[];
+    return rows.map((r) => String(r.domain));
+  }
+
+  upsertGlobalGlossary(
+    input: Omit<GlobalGlossaryEntry, 'id' | 'updatedAt'> & { id?: string },
+  ): { entry: GlobalGlossaryEntry; created: boolean } {
+    const source = input.source.trim().slice(0, 200);
+    const target = input.target.trim().slice(0, 200);
+    if (!source || !target) {
+      throw new Error('原文术语和固定译法不能为空');
+    }
+    const domain = (input.domain ?? '').trim().slice(0, 80);
+    const sourceLang = (input.sourceLang ?? 'auto').trim().slice(0, 24) || 'auto';
+    const targetLang = (input.targetLang ?? '').trim().slice(0, 24);
+    const note = (input.note ?? '').trim().slice(0, 300);
+    const now = nowIso();
+
+    const existing = (
+      input.id
+        ? this.db.prepare('SELECT id FROM global_glossary WHERE id = ?').get(input.id)
+        : this.db
+            .prepare('SELECT id FROM global_glossary WHERE LOWER(source) = LOWER(?) AND LOWER(target_lang) = LOWER(?)')
+            .get(source, targetLang)
+    ) as Row | undefined;
+
+    if (existing) {
+      const id = String(existing.id);
+      this.db
+        .prepare(
+          'UPDATE global_glossary SET source = ?, target = ?, domain = ?, source_lang = ?, target_lang = ?, note = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(source, target, domain, sourceLang, targetLang, note, now, id);
+      return {
+        created: false,
+        entry: {
+          id,
+          source,
+          target,
+          ...(domain ? { domain } : {}),
+          ...(sourceLang !== 'auto' ? { sourceLang } : {}),
+          ...(targetLang ? { targetLang } : {}),
+          ...(note ? { note } : {}),
+          updatedAt: now,
+        },
+      };
+    }
+
+    const id = input.id?.trim() || `gg-${newId()}`;
+    this.db
+      .prepare(
+        `INSERT INTO global_glossary (id, source, target, domain, source_lang, target_lang, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, source, target, domain, sourceLang, targetLang, note, now, now);
+    return {
+      created: true,
+      entry: {
+        id,
+        source,
+        target,
+        ...(domain ? { domain } : {}),
+        ...(sourceLang !== 'auto' ? { sourceLang } : {}),
+        ...(targetLang ? { targetLang } : {}),
+        ...(note ? { note } : {}),
+        updatedAt: now,
+      },
+    };
+  }
+
+  bulkUpsertGlobalGlossary(
+    entries: readonly (Omit<GlobalGlossaryEntry, 'id' | 'updatedAt'> & { id?: string })[],
+  ): { added: number; updated: number; total: number } {
+    let added = 0;
+    let updated = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of entries) {
+        if (!item.source?.trim() || !item.target?.trim()) continue;
+        const res = this.upsertGlobalGlossary(item);
+        if (res.created) added++;
+        else updated++;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM global_glossary').get() as Row;
+    return { added, updated, total: Number(row?.cnt ?? 0) };
+  }
+
+  deleteGlobalGlossary(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM global_glossary WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
   }
 }

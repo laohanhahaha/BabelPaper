@@ -76,7 +76,7 @@ interface DraftBlock {
   refKey?: string;
 }
 
-const CAPTION_RE = /^(Figure|Fig\.|Table|Tab\.)\s*(\d+)\s*[.:|]/i;
+const CAPTION_RE = /^(Figure|Fig\.?|Table|Tab\.?|图|表)\s*([A-Z]\.?\d+|\d+(?:\.\d+)?[a-z]?)\s*[.:：|]/i;
 const NUMBERED_HEADING_RE = /^((\d+(\.\d+)*)\.?|[A-Z]\.|[A-Z](\.\d+)+\.?|[IVX]+\.)\s+\S/;
 const UNNUMBERED_HEADINGS = new Set([
   'abstract',
@@ -684,7 +684,7 @@ function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, la
 
   for (const captionLine of captionLines) {
     const match = CAPTION_RE.exec(captionLine.text)!;
-    const isTable = /^tab/i.test(match[1]!);
+    const isTable = /^(?:tab|表)/i.test(match[1]!);
     const label = `${isTable ? 'Table' : 'Figure'} ${match[2]}`;
     const box = lineBox(captionLine);
     const captionBlock = captionBlocks.get(captionLine) ?? [captionLine];
@@ -718,8 +718,15 @@ function detectVisuals(lines: Line[], graphics: GraphicBox[], page: PageData, la
       if (i === 2 ? a[i]! + 2 >= b[i]! : a[i]! > b[i]!) break;
     }
     if (!best || tier(best) === 0) continue;
-    claim(best.bbox, best.lines, allCaptionLines);
-    visuals.push({ kind: isTable ? 'table' : 'figure', bbox: best.bbox, column: columnOf(best.bbox, layout), label, captionLine });
+    // Never let a grown visual bbox swallow its own caption paragraph or any other caption!
+    let clippedBbox: BBox = best.bbox;
+    if (best === up && clippedBbox[3] > box[1] - 1) {
+      clippedBbox = [clippedBbox[0], clippedBbox[1], clippedBbox[2], Math.max(clippedBbox[1] + 4, box[1] - 1)];
+    } else if (best === down && clippedBbox[1] < blockBox[3] + 1) {
+      clippedBbox = [clippedBbox[0], Math.min(clippedBbox[3] - 4, blockBox[3] + 1), clippedBbox[2], clippedBbox[3]];
+    }
+    claim(clippedBbox, best.lines, allCaptionLines);
+    visuals.push({ kind: isTable ? 'table' : 'figure', bbox: clippedBbox, column: columnOf(clippedBbox, layout), label, captionLine });
   }
 
   // Large drawings without a recognised caption.
@@ -837,7 +844,7 @@ function groupBlocks(lines: Line[], layout: PageLayout, state: AnalysisState, pa
       const caption = first.caption ? CAPTION_RE.exec(first.text) : null;
       if (caption) {
         draft.kind = 'caption';
-        draft.label = `${/^tab/i.test(caption[1]!) ? 'Table' : 'Figure'} ${caption[2]}`;
+        draft.label = `${/^(?:tab|表)/i.test(caption[1]!) ? 'Table' : 'Figure'} ${caption[2]}`;
       } else if (activeInRefs()) {
         draft.kind = 'reference';
         draft.refKey = REF_ENTRY_RE.exec(first.text)?.[1];

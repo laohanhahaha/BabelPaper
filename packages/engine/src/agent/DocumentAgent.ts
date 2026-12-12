@@ -204,6 +204,15 @@ const AGENT_TOOLS: Tool[] = [
     ['pages'],
   ),
   toolDef(
+    'transcribe_scanned_page',
+    'Run lightweight BYOK VLM OCR transcription on a scanned/image-only or broken-glyph 1-based PDF page, persisting structured text/LaTeX/table blocks into the reader and FTS5 index (optionally triggering translation).',
+    {
+      page: { type: 'integer', minimum: 1, description: '1-based page number to transcribe visually.' },
+      autoTranslate: { type: 'boolean', description: 'Whether to immediately translate the transcribed blocks (default false).' },
+    },
+    ['page'],
+  ),
+  toolDef(
     'retranslate_block',
     'Retranslate a specific block by nodeId (useful after updating the glossary or when the user asks to refine a paragraph).',
     {
@@ -238,7 +247,7 @@ const AGENT_TOOLS: Tool[] = [
     {
       artifactId: { type: 'string', description: 'Optional existing artifact ID to update in place.' },
       title: { type: 'string', description: 'Concise artifact title.' },
-      kind: { type: 'string', enum: ['summary', 'table', 'glossary', 'notes', 'analysis'] },
+      kind: { type: 'string', enum: ['summary', 'table', 'comparison', 'glossary', 'notes', 'analysis'] },
       markdown: { type: 'string', description: 'Rich GitHub-flavored Markdown content with [p.N] citations.' },
       citations: {
         type: 'array',
@@ -260,6 +269,22 @@ const AGENT_TOOLS: Tool[] = [
     'list_project_sources',
     'List all supplementary files uploaded in this conversation/project (images, CSV/TSV/XLSX tables, JSON/YAML/XML/SVD/code, DOCX/PPTX, auxiliary PDFs) AND other PDF documents in the Managed Library for cross-document verification.',
     {},
+  ),
+  toolDef(
+    'search_workspace_papers',
+    'Search in parallel across multiple PDFs in the active multi-paper Research Workspace (or specified `docIds` from the Managed Library) using hybrid FTS5/symbol + dense semantic search. Returns ranked per-paper hits with exact `[doc:<docId> p.N]` citations for condition-aligned cross-paper comparison.',
+    {
+      query: { type: 'string', description: 'Search query (concept, method, metric, dataset, register, or Chinese/English keywords).' },
+      docIds: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 20,
+        description: 'Optional list of `docId`s to search; defaults to all papers in the active Research Workspace (or full library).',
+      },
+      mode: { type: 'string', enum: ['auto', 'exact', 'symbol'], description: 'Search mode (default "auto").' },
+      maxPerDoc: { type: 'integer', minimum: 1, maximum: 8, description: 'Max hits returned per document (default 3).' },
+    },
+    ['query'],
   ),
   toolDef(
     'search_attachment',
@@ -684,6 +709,8 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
       const list = Array.isArray(args.pages) ? args.pages.map(Number) : [];
       return `触发翻译第 ${list.join(', ')} 页`;
     }
+    case 'transcribe_scanned_page':
+      return `AI 视觉转录第 ${String(args.page)} 页（扫描件/公式修复）`;
     case 'retranslate_block':
       return `重译指定段落`;
     case 'upsert_glossary':
@@ -694,6 +721,8 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
       return `跳转到第 ${String(args.page)} 页`;
     case 'list_project_sources':
       return '查看当前会话附件与文档库来源';
+    case 'search_workspace_papers':
+      return `跨专题论文检索 “${String(args.query ?? '')}”`;
     case 'search_attachment':
       return `跨源检索 “${String(args.query ?? '')}”`;
     case 'read_attachment':
@@ -1337,6 +1366,7 @@ export class DocumentAgent {
                   driver,
                   controller.signal,
                   undefined, // Strictly disable recursive orchestration inside workers
+                  request.workspaceId,
                 ),
               onSubagentRecorded: (run: AgentSubagentRun) => {
                 subagents.push(run);
@@ -1467,6 +1497,7 @@ export class DocumentAgent {
               driver,
               controller.signal,
               subagentContext,
+              request.workspaceId,
             );
             // Cache concise TOC from Lead's `get_document_overview` so spawned subagents skip redundant discovery.
             if (call.name === 'get_document_overview' && exec.content[0]?.type === 'text') {
@@ -1633,6 +1664,29 @@ export class DocumentAgent {
     if (request.currentPage !== undefined) {
       lines.push(`[当前阅读位置] 第 ${request.currentPage + 1} 页。`);
     }
+    if (request.workspaceId) {
+      const ws = this.store.getResearchWorkspace(request.workspaceId);
+      if (ws) {
+        const members = ws.docIds
+          .map((id) => this.store.getDocument(id))
+          .filter((d): d is NonNullable<typeof d> => d !== null);
+        const memberLines = members.map((d) => {
+          const metaParts = [
+            d.metadata?.authors?.slice(0, 2).join(', '),
+            d.metadata?.year ? String(d.metadata.year) : undefined,
+            d.metadata?.venue,
+            `${d.pageCount}p`,
+          ].filter(Boolean);
+          return `- docId=${d.docId} | 《${d.title}》 (${metaParts.join(' · ')})`;
+        });
+        lines.push(
+          `[当前激活的多论文研究专题工作区：${ws.title}]\n` +
+            (ws.researchQuestion ? `核心研究问题：${ws.researchQuestion}\n` : '') +
+            `专题包含 ${members.length} 篇本地文献（请用 search_workspace_papers / read_attachment / inspect_attachment 联合取证，并在引用跨文档页码时使用 [doc:<docId> p.N] 格式）：\n` +
+            memberLines.join('\n'),
+        );
+      }
+    }
     if (memoryContextText) {
       lines.push(memoryContextText);
     }
@@ -1727,6 +1781,7 @@ export class DocumentAgent {
       recordDispatch: (count: number) => void;
       recordVerifier: () => void;
     },
+    activeWorkspaceId?: string,
   ): Promise<{ preview: string; content: ToolResultMessage['content'] }> {
     const pageCount = session.info.pageCount;
 
@@ -1946,6 +2001,26 @@ export class DocumentAgent {
         };
       }
 
+      case 'transcribe_scanned_page': {
+        const page = Math.max(1, Math.min(pageCount, Math.trunc(Number(args.page ?? 1))));
+        const autoTranslate = Boolean(args.autoTranslate);
+        const res = await session.transcribePageWithVlm(page - 1, { autoTranslate });
+        return {
+          preview: `第 ${page} 页视觉转录完成（${res.blocks.length} 个结构块）`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                page,
+                blockCount: res.blocks.length,
+                translatedQueued: res.translatedQueued,
+                textPreview: res.blocks.map((b) => `[${b.kind}] ${b.sourceText}`).join('\n').slice(0, 2400),
+              }),
+            },
+          ],
+        };
+      }
+
       case 'retranslate_block': {
         const nodeId = String(args.nodeId ?? '').trim();
         if (!nodeId || !session.getBlock(nodeId)) throw new Error(`找不到段落 nodeId=${nodeId}`);
@@ -1976,7 +2051,7 @@ export class DocumentAgent {
 
       case 'create_artifact': {
         const title = String(args.title ?? '').trim() || '文档产物';
-        const kind = (['summary', 'table', 'glossary', 'notes', 'analysis'].includes(String(args.kind))
+        const kind = (['summary', 'table', 'comparison', 'glossary', 'notes', 'analysis'].includes(String(args.kind))
           ? String(args.kind)
           : 'notes') as AgentArtifactKind;
         const markdown = String(args.markdown ?? '').trim();
@@ -2034,6 +2109,68 @@ export class DocumentAgent {
         return {
           preview: `${attachments.length} 份会话附件 · ${otherDocs.length} 份库内其他 PDF`,
           content: [{ type: 'text', text: JSON.stringify({ currentDocId: session.docId, attachments, libraryDocuments: otherDocs }) }],
+        };
+      }
+
+      case 'search_workspace_papers': {
+        const query = String(args.query ?? '').trim();
+        const mode = args.mode === 'exact' || args.mode === 'symbol' ? args.mode : 'auto';
+        const maxPerDoc = Math.max(1, Math.min(8, Math.trunc(Number(args.maxPerDoc ?? 3))));
+        if (!query) throw new Error('query 不能为空');
+        if (!this.library) throw new Error('当前引擎未挂载本地托管文档库');
+
+        let targetDocIds: string[] = Array.isArray(args.docIds)
+          ? args.docIds.map((d) => String(d).trim()).filter(Boolean)
+          : [];
+        if (targetDocIds.length === 0 && activeWorkspaceId) {
+          const ws = this.store.getResearchWorkspace(activeWorkspaceId);
+          if (ws) targetDocIds = [...ws.docIds];
+        }
+        // Ensure every target PDF has a search index ready so newly imported papers are searchable immediately.
+        for (const tid of targetDocIds.slice(0, 12)) {
+          const idxPath = this.library.searchIndexPath(tid);
+          const doc = this.store.getDocument(tid);
+          if (!doc) continue;
+          const bytes = this.library.readSourcePdf(tid);
+          if (bytes) {
+            const { idx } = await this.ensureExternalPdfIndexed(bytes, idxPath, doc.fileName);
+            idx.close();
+          }
+        }
+        const result = await this.library.searchLibraryHybrid(query, {
+          mode,
+          maxPerDoc,
+          maxResults: Math.min(40, Math.max(12, targetDocIds.length * maxPerDoc || 24)),
+          ...(targetDocIds.length > 0 ? { docIds: targetDocIds } : {}),
+          embeddingProvider: this.harness.getEmbeddingProvider(),
+        });
+        for (const m of result.matches) {
+          if (m.docId !== session.docId) {
+            recordSourceEvidence(m.docId, m.title, 'document', 'search');
+          }
+        }
+        return {
+          preview: `跨 ${result.indexedDocs} 篇文献命中 ${result.matches.length} 处${result.usedVector ? '（含语义向量）' : ''}`,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                query: result.query,
+                usedVector: Boolean(result.usedVector),
+                indexedDocs: result.indexedDocs,
+                totalDocs: result.totalDocs,
+                matches: result.matches.map((m) => ({
+                  docId: m.docId,
+                  title: m.title,
+                  page: m.pageIndex + 1,
+                  citationTag: `[doc:${m.docId} p.${m.pageIndex + 1}]`,
+                  heading: m.heading || undefined,
+                  matchedVia: m.matchedVia ?? 'lexical',
+                  snippet: m.snippet,
+                })),
+              }),
+            },
+          ],
         };
       }
 

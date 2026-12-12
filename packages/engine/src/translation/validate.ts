@@ -36,7 +36,11 @@ export function checkSentence(plan: TranslationPlan, sentence: PlannedSentence, 
       inline.type === 'text' || inline.type === 'term' ? inline.text : inline.display,
     )
     .join('');
-  if (/(?:图\s*\d+\s*图\s*\d+|表\s*\d+\s*表\s*\d+|(?:^|[，。；：、（）()\s如见在从由与和及])(?:图\s+图\s*\d+|表\s+表\s*\d+))/.test(rendered)) {
+  if (
+    /(?:图\s*\d+\s*图\s*\d+|表\s*\d+\s*表\s*\d+|(?:^|[，。；：、（）()\s如见在从由与和及])(?:图\s*图\s*\d+|表\s*表\s*\d+)|\b(?:Figure|Fig\.?)\s+(?:Figure|Fig\.?|图)\s*\d+|\b(?:Table|Tab\.?)\s+(?:Table|Tab\.?|表)\s*\d+)/i.test(
+      rendered,
+    )
+  ) {
     return { ok: false, problem: `${sentence.id}: duplicated figure/table reference after token restoration` };
   }
 

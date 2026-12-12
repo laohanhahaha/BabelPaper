@@ -16,6 +16,7 @@ import {
   DocumentHarness,
   FakeModelDriver,
   HttpEmbeddingProvider,
+  LocalOnnxEmbeddingProvider,
   ManagedLibrary,
   type EngineConfig,
   type HarnessClient,
@@ -24,7 +25,7 @@ import type { ResolvedEmbeddingRuntimeConfig } from '../shared/providerResolutio
 import { startLocalApiServer, type LocalApiHandle } from './localApiServer';
 
 export type HostMessage =
-  | { type: 'init'; projectsDir: string; libraryDir: string; fakeModel: boolean }
+  | { type: 'init'; projectsDir: string; libraryDir: string; onnxCacheDir?: string; fakeModel: boolean }
   | { type: 'configure'; config: EngineConfig; embedding?: ResolvedEmbeddingRuntimeConfig | null }
   | { type: 'connect' }
   | { type: 'evidenceResult'; requestId: string; result?: RenderedEvidence; error?: string }
@@ -36,6 +37,7 @@ let library: ManagedLibrary | null = null;
 let agent: DocumentAgent | null = null;
 let apiHandle: LocalApiHandle | null = null;
 let pendingConfig: EngineConfig | null = null;
+let onnxCacheDir: string | undefined;
 const evidenceRuns = new Map<string, { resolve(value: RenderedEvidence): void; reject(error: Error): void }>();
 
 function renderEvidence(input: EvidenceRenderInput, signal: AbortSignal): Promise<RenderedEvidence> {
@@ -116,6 +118,7 @@ process.parentPort.on('message', (event) => {
   const message = event.data as HostMessage;
   switch (message.type) {
     case 'init': {
+      onnxCacheDir = message.onnxCacheDir;
       const requestedLatency = Number(process.env.BABEL_FAKE_LATENCY_MS);
       const latencyMs =
         process.env.BABEL_FAKE_LATENCY_MS !== undefined && Number.isFinite(requestedLatency)
@@ -138,6 +141,7 @@ process.parentPort.on('message', (event) => {
         projectsDir: activeLib.docsDir,
         resolveProjectPath: (docId) => activeLib.projectDbPath(docId),
         resolveSearchIndexPath: (docId) => activeLib.searchIndexPath(docId),
+        getGlobalGlossary: (targetLang) => activeLib.store.listGlobalGlossaryForTarget(targetLang),
         driverFactory: fake ? async () => fake : undefined,
         // Electron's fetch honours the system proxy configuration.
         piOptions: { fetch: net.fetch as unknown as typeof globalThis.fetch },
@@ -158,13 +162,19 @@ process.parentPort.on('message', (event) => {
     case 'configure': {
       const electronFetch = net.fetch as unknown as typeof globalThis.fetch;
       const embeddingProvider = message.embedding
-        ? new HttpEmbeddingProvider({
-            protocol: message.embedding.protocol,
-            baseUrl: message.embedding.baseUrl,
-            model: message.embedding.model,
-            apiKey: message.embedding.apiKey,
-            fetch: electronFetch,
-          })
+        ? message.embedding.protocol === 'local-onnx'
+          ? new LocalOnnxEmbeddingProvider({
+              model: message.embedding.model,
+              cacheDir: onnxCacheDir,
+              remoteHost: message.embedding.remoteHost,
+            })
+          : new HttpEmbeddingProvider({
+              protocol: message.embedding.protocol,
+              baseUrl: message.embedding.baseUrl,
+              model: message.embedding.model,
+              apiKey: message.embedding.apiKey,
+              fetch: electronFetch,
+            })
         : null;
       const cfg: EngineConfig = {
         ...message.config,

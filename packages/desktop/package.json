@@ -18,6 +18,8 @@
     "start": "node scripts/electron-vite.mjs preview",
     "package:dir": "electron-builder --config electron-builder.cjs --win --x64 --dir --publish never",
     "package:win": "electron-builder --config electron-builder.cjs --win --x64 --publish never",
+    "package:mac": "electron-builder --config electron-builder.cjs --mac --publish never",
+    "package:linux": "electron-builder --config electron-builder.cjs --linux --publish never",
     "prepackage:dir": "node scripts/create-icon.mjs",
     "prepackage:win": "node scripts/create-icon.mjs"
   },

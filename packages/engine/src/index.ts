@@ -182,7 +182,52 @@ export {
   type OutlineSpanEntry,
 } from './index/hybridSearch';
 export { ManagedLibrary, type ManagedLibraryOptions } from './library/ManagedLibrary';
+export {
+  citationToAcademicMetadata,
+  docToCitationRecord,
+  formatBibTeX,
+  formatRIS,
+  generateCitationKey,
+  parseBibTeX,
+  parseRIS,
+  type CitationRecord,
+} from './library/citationFormats';
+export {
+  enrichAcademicMetadata,
+  extractIdentifiersFromText,
+  type MetadataEnrichmentResult,
+} from './library/metadataLookup';
+export {
+  detectDefaultZoteroDirs,
+  importFromZotero,
+  inspectZoteroLibrary,
+  type ZoteroCollectionInfo,
+  type ZoteroImportSummary,
+  type ZoteroInspectResult,
+  type ZoteroPdfItem,
+} from './library/zoteroImport';
+export {
+  exportGlossaryToCsv,
+  exportGlossaryToJson,
+  mergeGlossaries,
+  parseGlossaryImport,
+  type GlossaryImportResult,
+  type ParsedGlossaryItem,
+} from './library/glossaryCodec';
+export { buildSystemPrompt, buildUserPrompt, PROMPT_VERSION, SYSTEM_PROMPT } from './translation/prompt';
+export {
+  inspectPageGlyphHealth,
+  inspectTextGlyphHealth,
+  normalizePdfGlyphText,
+  type GlyphHealthReport,
+} from './analysis/glyphHealth';
+export {
+  VLM_TRANSCRIBE_SYSTEM,
+  buildVlmTranscribeUserPrompt,
+  parseVlmTranscribedBlocks,
+} from './layout/vlmTranscribe';
 export type {
+  AcademicMetadata,
   AgentArtifact,
   AgentArtifactKind,
   AgentAttachment,
@@ -206,6 +251,7 @@ export type {
   LibrarySearchHit,
   LibrarySearchResult,
   LibraryStats,
+  VectorIndexStatus,
   MemoryLayer,
   MemoryRecallResult,
   MemoryRecord,
@@ -215,6 +261,7 @@ export type {
   PresentationSlide,
   PresentationSpec,
   PresentationTheme,
+  ResearchWorkspace,
   SkillCategory,
   SkillDefinition,
   SkillSummary,
@@ -222,5 +269,6 @@ export type {
   SourceEvidenceRecord,
   WalkthroughSpec,
   WalkthroughStep,
+  WorkspaceCollection,
   WorkspaceDocument,
 } from './agent/types';

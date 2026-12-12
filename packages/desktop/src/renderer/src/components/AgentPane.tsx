@@ -197,6 +197,7 @@ function ToolTraceList({ traces }: { traces: AgentToolTrace[] }) {
 const ARTIFACT_KIND_LABELS: Record<string, string> = {
   summary: '摘要',
   table: '表格',
+  comparison: '跨文献对比',
   glossary: '术语表',
   notes: '笔记',
   analysis: '深度解析',
@@ -573,6 +574,7 @@ export function AgentPane({
       )}
 
       <div className="agent-stream" ref={streamRef}>
+        <ActiveResearchWorkspaceBanner />
         <div className="agent-column">
           {messages.length === 0 && !streaming && (
             <div className="agent-empty">
@@ -963,6 +965,82 @@ export function AgentPane({
             </div>
             <img src={attachmentFileUrl(previewImg.id)} alt={previewImg.fileName} />
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ActiveResearchWorkspaceBanner() {
+  const activeWorkspaceId = useAgentStore((s) => s.activeWorkspaceId);
+  const workspaces = useAgentStore((s) => s.researchWorkspaces);
+  const projects = useAgentStore((s) => s.projects);
+  const streaming = useAgentStore((s) => s.streaming);
+  const setActiveWorkspaceId = useAgentStore((s) => s.setActiveWorkspaceId);
+  const sendMessage = useAgentStore((s) => s.sendMessage);
+
+  if (!activeWorkspaceId) return null;
+  const ws = workspaces.find((w) => w.id === activeWorkspaceId);
+  if (!ws) return null;
+
+  const memberDocs = ws.docIds
+    .map((id) => projects.find((p) => p.docId === id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+  return (
+    <div
+      style={{
+        margin: '8px 14px 4px',
+        padding: '8px 11px',
+        borderRadius: 10,
+        border: '1px solid var(--border)',
+        background: 'var(--surface-2, rgba(128,128,128,0.06))',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ fontSize: 12, fontWeight: 600 }}>
+          多论文研究专题：{ws.title}（{memberDocs.length} 篇）
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            type="button"
+            className="btn primary"
+            style={{ fontSize: 11, padding: '2px 8px' }}
+            disabled={Boolean(streaming) || memberDocs.length === 0}
+            onClick={() =>
+              void sendMessage(
+                `/compare 请对「${ws.title}」专题中的 ${memberDocs.length} 篇论文做条件对齐横向对比矩阵，梳理共识、分歧与缺失证据，并标注跨文档页码溯源。`,
+              )
+            }
+          >
+            生成对比矩阵 (/compare)
+          </button>
+          <button
+            type="button"
+            className="link-btn"
+            style={{ fontSize: 11 }}
+            onClick={() => setActiveWorkspaceId(null)}
+          >
+            退出专题
+          </button>
+        </div>
+      </div>
+      {ws.researchQuestion && (
+        <div className="muted small" style={{ lineHeight: 1.4 }}>
+          研究问题：{ws.researchQuestion}
+        </div>
+      )}
+      {memberDocs.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+          {memberDocs.map((d) => (
+            <span key={d.docId} className="md-cite" style={{ cursor: 'default' }}>
+              {d.title.slice(0, 22)}
+              {d.title.length > 22 ? '…' : ''}
+            </span>
+          ))}
         </div>
       )}
     </div>

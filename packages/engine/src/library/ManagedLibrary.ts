@@ -16,6 +16,15 @@ import { basename, join, resolve } from 'node:path';
 import { AgentStore } from '../agent/AgentStore';
 import type { LibraryDocumentStats, LibrarySearchHit, LibrarySearchResult, LibraryStats } from '../agent/types';
 import { SearchIndex } from '../index/SearchIndex';
+import type { EmbeddingProvider } from '../index/embeddingProvider';
+import {
+  citationToAcademicMetadata,
+  docToCitationRecord,
+  formatBibTeX,
+  formatRIS,
+  parseBibTeX,
+  parseRIS,
+} from './citationFormats';
 import { sha256 } from '../util';
 
 export interface ManagedLibraryOptions {
@@ -265,6 +274,157 @@ export class ManagedLibrary {
     };
   }
 
+  /**
+   * Cross-document hybrid search combining persisted FTS5/symbol hits with
+   * dense vector cosine similarity via Reciprocal Rank Fusion (RRF).
+   * Falls back cleanly to lexical search when no embedding provider or vectors exist.
+   */
+  async searchLibraryHybrid(
+    query: string,
+    options: {
+      mode?: 'auto' | 'exact' | 'symbol';
+      maxResults?: number;
+      maxPerDoc?: number;
+      tag?: string;
+      docIds?: readonly string[];
+      embeddingProvider?: EmbeddingProvider | null;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<LibrarySearchResult> {
+    const trimmed = query.trim();
+    const mode = options.mode ?? 'auto';
+    const maxResults = Math.max(1, Math.min(80, Math.trunc(options.maxResults ?? 30)));
+    const maxPerDoc = Math.max(1, Math.min(10, Math.trunc(options.maxPerDoc ?? 4)));
+    const tagFilter = options.tag?.trim().toLowerCase() || '';
+    const docIdSet = options.docIds && options.docIds.length > 0 ? new Set(options.docIds) : null;
+
+    const allDocs = this.store.listWorkspaceTree().filter((doc) => {
+      if (docIdSet && !docIdSet.has(doc.docId)) return false;
+      if (!tagFilter) return true;
+      return (doc.tags ?? []).some((t) => t.toLowerCase() === tagFilter);
+    });
+
+    if (!trimmed) {
+      return { query: trimmed, mode, totalDocs: allDocs.length, indexedDocs: 0, vectorDocs: 0, usedVector: false, matches: [] };
+    }
+
+    const provider = mode === 'auto' ? (options.embeddingProvider ?? null) : null;
+    let queryVector: Float32Array | null = null;
+    if (provider) {
+      try {
+        queryVector = await provider.embedQuery(trimmed, options.signal);
+      } catch {
+        queryVector = null;
+      }
+    }
+
+    let indexedDocs = 0;
+    let vectorDocs = 0;
+    const lexicalRanked: LibrarySearchHit[] = [];
+    const vectorRanked: LibrarySearchHit[] = [];
+
+    for (const doc of allDocs) {
+      const idxPath = join(this.docDir(doc.docId), 'search.sqlite');
+      if (!existsSync(idxPath)) continue;
+      let index: SearchIndex | null = null;
+      try {
+        index = SearchIndex.open(idxPath);
+        if (index.getIndexedPages().size <= 0) continue;
+        indexedDocs += 1;
+
+        const lexHits = index.search(trimmed, { mode, maxResults: maxPerDoc });
+        for (const match of lexHits) {
+          lexicalRanked.push({
+            docId: doc.docId,
+            title: doc.title,
+            fileName: doc.fileName,
+            pageIndex: match.pageIndex,
+            heading: match.heading,
+            snippet: match.snippet,
+            matchCount: match.matchCount,
+            score: match.score,
+            matchedVia: 'lexical',
+          });
+        }
+
+        if (provider && queryVector && index.embeddedPageCount(provider.model) > 0) {
+          vectorDocs += 1;
+          const vecHits = index.vectorSearch(queryVector, provider.model, { maxResults: maxPerDoc });
+          for (const v of vecHits) {
+            vectorRanked.push({
+              docId: doc.docId,
+              title: doc.title,
+              fileName: doc.fileName,
+              pageIndex: v.pageIndex,
+              heading: v.heading,
+              snippet: v.snippet,
+              matchCount: 1,
+              score: v.score,
+              matchedVia: 'vector',
+            });
+          }
+        }
+      } catch {
+        // Skip locked or unreadable sibling index.
+      } finally {
+        index?.close();
+      }
+    }
+
+    if (vectorRanked.length === 0) {
+      lexicalRanked.sort((a, b) => b.score - a.score || b.matchCount - a.matchCount || a.pageIndex - b.pageIndex);
+      return {
+        query: trimmed,
+        mode,
+        totalDocs: allDocs.length,
+        indexedDocs,
+        vectorDocs,
+        usedVector: false,
+        matches: lexicalRanked.slice(0, maxResults),
+      };
+    }
+
+    lexicalRanked.sort((a, b) => b.score - a.score || b.matchCount - a.matchCount || a.pageIndex - b.pageIndex);
+    vectorRanked.sort((a, b) => b.score - a.score || a.pageIndex - b.pageIndex);
+
+    const RRF_K = 60;
+    const fused = new Map<string, LibrarySearchHit & { hasLex: boolean; hasVec: boolean }>();
+
+    lexicalRanked.forEach((hit, rank) => {
+      const key = `${hit.docId}:${hit.pageIndex}`;
+      const rrf = 1.0 / (RRF_K + rank + 1);
+      fused.set(key, { ...hit, score: rrf, hasLex: true, hasVec: false });
+    });
+
+    vectorRanked.forEach((hit, rank) => {
+      const key = `${hit.docId}:${hit.pageIndex}`;
+      const rrf = 0.95 / (RRF_K + rank + 1);
+      const cur = fused.get(key);
+      if (cur) {
+        cur.score += rrf;
+        cur.hasVec = true;
+        cur.matchedVia = 'hybrid';
+      } else {
+        fused.set(key, { ...hit, score: rrf, hasLex: false, hasVec: true, matchedVia: 'vector' });
+      }
+    });
+
+    const matches: LibrarySearchHit[] = [...fused.values()]
+      .sort((a, b) => b.score - a.score || a.pageIndex - b.pageIndex)
+      .slice(0, maxResults)
+      .map(({ hasLex: _l, hasVec: _v, ...rest }) => rest);
+
+    return {
+      query: trimmed,
+      mode,
+      totalDocs: allDocs.length,
+      indexedDocs,
+      vectorDocs,
+      usedVector: true,
+      matches,
+    };
+  }
+
   /** Removes a document from workspace or completely purges its managed folder + SQLite records. */
   removeDocument(docId: string, purgeFiles = false): void {
     if (!purgeFiles) {
@@ -332,6 +492,71 @@ export class ManagedLibrary {
     return {
       fileName: `${safeSlug}-knowledge-pack.md`,
       markdown: lines.join('\n'),
+    };
+  }
+
+  /** Exports single document, collection, or full library bibliographic records as BibTeX or RIS. */
+  exportCitations(
+    format: 'bib' | 'ris',
+    options: { docId?: string; collectionId?: string } = {},
+  ): { fileName: string; content: string; count: number } {
+    const docs = this.store.listWorkspaceTree().filter((d) => {
+      if (options.docId && d.docId !== options.docId) return false;
+      if (options.collectionId && !(d.collectionIds ?? []).includes(options.collectionId)) return false;
+      return true;
+    });
+    const records = docs.map(docToCitationRecord);
+    const content = format === 'ris' ? formatRIS(records) : formatBibTeX(records);
+    const ext = format === 'ris' ? 'ris' : 'bib';
+    const base =
+      options.docId && docs[0]
+        ? docs[0].title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').replace(/\s+/g, '-').slice(0, 48) || options.docId
+        : 'babelpaper-library';
+    return { fileName: `${base}.${ext}`, content, count: records.length };
+  }
+
+  /**
+   * Imports BibTeX or RIS bibliographic metadata and enriches matching documents
+   * already in the Managed Library (matching by DOI, arXiv ID, or normalized title).
+   */
+  importCitationMetadata(
+    raw: string,
+    format?: 'bib' | 'ris',
+  ): { parsed: number; matched: number; unmatched: number; updatedDocIds: string[] } {
+    const trimmed = raw.trim();
+    const isRis = format === 'ris' || (!format && /^TY\s{1,2}-/m.test(trimmed));
+    const records = isRis ? parseRIS(trimmed) : parseBibTeX(trimmed);
+    const docs = this.store.listWorkspaceTree();
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+
+    const updatedDocIds: string[] = [];
+    let matched = 0;
+    for (const rec of records) {
+      const recTitle = norm(rec.title);
+      const target = docs.find((d) => {
+        if (rec.doi && d.metadata?.doi && d.metadata.doi.toLowerCase() === rec.doi.toLowerCase()) return true;
+        if (rec.arxivId && d.metadata?.arxivId && d.metadata.arxivId.toLowerCase() === rec.arxivId.toLowerCase()) return true;
+        const dTitle = norm(d.title);
+        if (recTitle && dTitle && (dTitle === recTitle || dTitle.includes(recTitle) || recTitle.includes(dTitle))) return true;
+        return false;
+      });
+      if (!target) continue;
+      matched++;
+      const meta = citationToAcademicMetadata(rec);
+      const mergedTags = [...new Set([...(target.tags ?? []), ...(rec.tags ?? [])])];
+      this.store.updateDocumentMeta(target.docId, {
+        title: rec.title || target.title,
+        tags: mergedTags,
+        metadata: meta,
+      });
+      updatedDocIds.push(target.docId);
+    }
+
+    return {
+      parsed: records.length,
+      matched,
+      unmatched: Math.max(0, records.length - matched),
+      updatedDocIds,
     };
   }
 

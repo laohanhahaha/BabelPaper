@@ -331,6 +331,33 @@ export class ProjectStore {
     this.run('UPDATE pages SET analyzed = ? WHERE page_index = ?', analyzed ? 1 : 0, pageIndex);
   }
 
+  /** Replaces all stored blocks on a single page (e.g. after BYOK VLM scanned-page transcription). */
+  replacePageBlocks(pageIndex: number, blocks: readonly Block[]): void {
+    const oldNodes = this.all<{ node_id: string }>('SELECT node_id FROM nodes WHERE page_index = ?', pageIndex).map(
+      (r) => r.node_id,
+    );
+    for (const nodeId of oldNodes) {
+      this.run('DELETE FROM annotations WHERE node_id = ?', nodeId);
+      this.run('UPDATE node_heads SET active_revision = NULL WHERE node_id = ?', nodeId);
+      this.run('DELETE FROM node_heads WHERE node_id = ?', nodeId);
+      this.run(
+        'DELETE FROM translation_segments WHERE revision_id IN (SELECT revision_id FROM translation_revisions WHERE node_id = ?)',
+        nodeId,
+      );
+      this.run('DELETE FROM translation_revisions WHERE node_id = ?', nodeId);
+      this.run(
+        'DELETE FROM usage_ledger WHERE attempt_id IN (SELECT attempt_id FROM job_attempts WHERE job_id IN (SELECT job_id FROM jobs WHERE node_id = ?))',
+        nodeId,
+      );
+      this.run('DELETE FROM job_attempts WHERE job_id IN (SELECT job_id FROM jobs WHERE node_id = ?)', nodeId);
+      this.run('DELETE FROM jobs WHERE node_id = ?', nodeId);
+      this.run('DELETE FROM nodes WHERE node_id = ?', nodeId);
+    }
+    this.run('DELETE FROM target_layouts WHERE page_index = ?', pageIndex);
+    this.run('DELETE FROM visual_reviews WHERE page_index = ?', pageIndex);
+    this.insertPageBlocks(pageIndex, blocks, true);
+  }
+
   setPageQuality(pageIndex: number, quality: PageQuality): void {
     this.run('UPDATE pages SET quality = ? WHERE page_index = ?', JSON.stringify(quality), pageIndex);
   }

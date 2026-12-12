@@ -177,6 +177,33 @@ const BUILTIN_SKILLS: readonly SkillDefinition[] = [
    - 若已开启联网，调用 \`search_literature\` 或 \`lookup_paper\`（开启 \`includeCitations\` / \`includeReferences\`）追踪奠基前作与最新后续工作。
 3. **构建对比矩阵 Artifact**：调用 \`create_artifact\`（\`kind: "table"\`）生成 Markdown 对比表（工作与年份 | 核心思路 | 关键优势 | 主要局限 | 代表指标 | 出处链接或 \`[p.N]\`），并总结当前领域的演进趋势与尚未解决的开放问题。`,
   },
+  {
+    id: 'multi-paper-compare',
+    name: '多论文条件对齐对比矩阵',
+    slashCommand: '/compare',
+    category: 'research',
+    description: '围绕当前研究专题中的多篇本地 PDF，并行检索并构建严格条件对齐的实验/架构对比矩阵、共识与分歧分析以及缺失证据清单。',
+    triggerHints: ['多篇对比', '对比矩阵', '横向对比', 'compare', '专题对比', '比较这几篇', '实验对齐'],
+    recommendedTools: ['search_workspace_papers', 'list_project_sources', 'read_attachment', 'inspect_attachment', 'dispatch_subagents', 'create_artifact'],
+    builtIn: true,
+    enabled: true,
+    instructions: `# 技能 SOP：多论文条件对齐对比矩阵（Multi-Paper Comparison）
+
+目标：对当前研究专题工作区（或本地库选定多篇文献）中的 2–10 篇论文/芯片手册做**严格条件对齐**的横向对比，杜绝跨条件乱比或遗漏关键假设。
+
+执行步骤：
+1. **清点专题文献集合**：核对当前激活的 Research Workspace 成员论文列表（或调用 \`list_project_sources\` 列出目标 \`docId\`）。
+2. **跨文献并行取证**：
+   - 使用 \`search_workspace_papers\` 按方法、数据集/测试条件、核心指标、消融与局限分维度跨全部专题论文并发检索；
+   - 对每篇论文的关键页调用 \`read_attachment\`（或当前文档用 \`read_pages\`）核对原始数字、实验配置、硬件/芯片参数与前提条件；
+   - 论文数量 ≥3 篇时，可用 \`dispatch_subagents\`（\`role: "cross_doc_analyst"\`）并行扇出提取各篇论文的结构化事实包。
+3. **输出严格带跨文档引用的对比产物**：
+   - 调用 \`create_artifact\`（\`kind: "comparison"\`）生成完整 Markdown 报告，包含：
+     1. **条件对齐核心对比表**：论文/年份 | 核心架构/机制 | 实验/测试条件（数据集/分辨率/主频/算力） | 关键指标（保留原单位） | 关键局限 | 精准溯源 \`[doc:<docId> p.N]\`
+     2. **共识（Agreements）与分歧（Disagreements）**：各篇结论一致处与存在矛盾/口径差异处（指明原因）
+     3. **缺失证据清单（Missing Evidence）**：哪些论文未报告可比指标或缺少消融，绝不脑补填表！
+   - 所有跨文档页码必须使用 \`[doc:<docId> p.N]\`（当前文档可直接用 \`[p.N]\`）以便用户一键跳回原页核验。`,
+  },
 ];
 
 function slugifySkillId(raw: string): string {

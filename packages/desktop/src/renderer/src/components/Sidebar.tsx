@@ -10,14 +10,28 @@
  * - Pinned bottom Settings + Light/Dark theme switcher
  */
 
-import { memo, useEffect, useRef, useState } from 'react';
-import type { WorkspaceDocument } from '@babelpaper/engine';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import type { ResearchWorkspace, WorkspaceCollection, WorkspaceDocument } from '@babelpaper/engine';
 import { useDocumentStore } from '../store/documentStore';
 import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore, type LeftTab } from '../store/uiStore';
 import { openFile, openPdf } from '../actions';
-import { exportDocumentPdf, exportManagedDocUrl, fetchManagedDocPdf, fetchWebPaper, hasEngineApi, isWebDevServer } from '../platform';
+import {
+  deleteLibraryCollection,
+  exportCitationsUrl,
+  exportDocumentPdf,
+  exportManagedDocUrl,
+  fetchManagedDocPdf,
+  fetchWebPaper,
+  hasEngineApi,
+  importCitationsText,
+  isWebDevServer,
+  listLibraryCollections,
+  saveLibraryCollection,
+} from '../platform';
+import { DocMetadataModal, ZoteroImportModal } from './LibraryAcademicModals';
+import { ResearchWorkspaceModal } from './ResearchWorkspaceModal';
 import { goto, gotoPage } from '../controllers/navigation';
 import { PdfRegion } from './PdfRegion';
 import {
@@ -155,6 +169,11 @@ function DocumentProjectsTree() {
   const currentDoc = useDocumentStore((s) => s.doc);
   const loading = useDocumentStore((s) => s.loading);
   const projects = useAgentStore((s) => s.projects);
+  const researchWorkspaces = useAgentStore((s) => s.researchWorkspaces);
+  const activeWorkspaceId = useAgentStore((s) => s.activeWorkspaceId);
+  const saveResearchWorkspace = useAgentStore((s) => s.saveResearchWorkspace);
+  const deleteResearchWorkspace = useAgentStore((s) => s.deleteResearchWorkspace);
+  const setActiveWorkspaceId = useAgentStore((s) => s.setActiveWorkspaceId);
   const library = useAgentStore((s) => s.library);
   const activeSessionId = useAgentStore((s) => s.activeSessionId);
   const selectSession = useAgentStore((s) => s.selectSession);
@@ -176,6 +195,27 @@ function DocumentProjectsTree() {
   const [taggingDocId, setTaggingDocId] = useState<string | null>(null);
   const [tagDraft, setTagDraft] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [collections, setCollections] = useState<WorkspaceCollection[]>([]);
+  const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [newColOpen, setNewColOpen] = useState(false);
+  const [newColName, setNewColName] = useState('');
+  const [metaDoc, setMetaDoc] = useState<WorkspaceDocument | null>(null);
+  const [zoteroOpen, setZoteroOpen] = useState(false);
+  const [wsModalState, setWsModalState] = useState<{ open: boolean; editing: ResearchWorkspace | null }>({
+    open: false,
+    editing: null,
+  });
+  const [bibNotice, setBibNotice] = useState<string | null>(null);
+  const bibImportRef = useRef<HTMLInputElement>(null);
+
+  const reloadCollections = useCallback(async () => {
+    if (!hasEngineApi) return;
+    setCollections(await listLibraryCollections());
+  }, []);
+
+  useEffect(() => {
+    void reloadCollections();
+  }, [reloadCollections, projects.length]);
 
   useEffect(() => {
     if (!addOpen && !menuDocId) return;
@@ -233,15 +273,21 @@ function DocumentProjectsTree() {
   ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   const q = filter.trim().toLowerCase();
-  const tagFiltered = activeTag
-    ? projects.filter((p) => (p.tags ?? []).some((t) => t.toLowerCase() === activeTag.toLowerCase()))
+  const colFiltered = activeCollectionId
+    ? projects.filter((p) => (p.collectionIds ?? []).includes(activeCollectionId))
     : projects;
+  const tagFiltered = activeTag
+    ? colFiltered.filter((p) => (p.tags ?? []).some((t) => t.toLowerCase() === activeTag.toLowerCase()))
+    : colFiltered;
   const visibleProjects = q
     ? tagFiltered
         .map((p) => {
           const docMatches =
             p.title.toLowerCase().includes(q) ||
             p.fileName.toLowerCase().includes(q) ||
+            (p.metadata?.authors ?? []).some((a) => a.toLowerCase().includes(q)) ||
+            (p.metadata?.doi ?? '').toLowerCase().includes(q) ||
+            (p.metadata?.venue ?? '').toLowerCase().includes(q) ||
             (p.tags ?? []).some((t) => t.toLowerCase().includes(q));
           const matchedSessions = p.sessions.filter((s) => s.title.toLowerCase().includes(q));
           if (!docMatches && matchedSessions.length === 0) return null;
@@ -276,12 +322,8 @@ function DocumentProjectsTree() {
           <button
             type="button"
             className={`icon-btn tiny proj-popover-trigger${addOpen ? ' active' : ''}`}
-            title="添加 PDF 文档到工作区"
+            title="导入 PDF / Zotero / BibTeX"
             onClick={() => {
-              if (!isWebDevServer) {
-                void openPdf();
-                return;
-              }
               setAddOpen((v) => !v);
               setMenuDocId(null);
             }}
@@ -289,6 +331,28 @@ function DocumentProjectsTree() {
             <IconFolderPlus size={14} />
           </button>
         </div>
+
+        <input
+          ref={bibImportRef}
+          type="file"
+          accept=".bib,.ris,.txt"
+          style={{ display: 'none' }}
+          onChange={async (e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (!file) return;
+            try {
+              const text = await file.text();
+              const fmt = file.name.toLowerCase().endsWith('.ris') ? 'ris' : 'bib';
+              const res = await importCitationsText(text, fmt);
+              useAgentStore.setState({ projects: res.projects });
+              setBibNotice(`已解析 ${res.parsed} 条引用，自动补全 ${res.matched} 篇文献元数据`);
+              setTimeout(() => setBibNotice(null), 4000);
+            } catch (err) {
+              setBibNotice(err instanceof Error ? err.message : String(err));
+            }
+          }}
+        />
 
         {addOpen && (
           <div className="proj-popover add-doc-popover">
@@ -302,6 +366,48 @@ function DocumentProjectsTree() {
             >
               <IconUpload size={13} /> 导入本地 PDF / 芯片手册…
             </button>
+            {hasEngineApi && (
+              <>
+                <button
+                  type="button"
+                  className="proj-popover-item"
+                  onClick={() => {
+                    setAddOpen(false);
+                    setZoteroOpen(true);
+                  }}
+                >
+                  从本机 Zotero 文献库导入…
+                </button>
+                <button
+                  type="button"
+                  className="proj-popover-item"
+                  onClick={() => {
+                    setAddOpen(false);
+                    bibImportRef.current?.click();
+                  }}
+                >
+                  导入 BibTeX / RIS 补全元数据…
+                </button>
+                <a
+                  className="proj-popover-item"
+                  style={{ textDecoration: 'none' }}
+                  href={exportCitationsUrl('bib', activeCollectionId ? { collectionId: activeCollectionId } : {})}
+                  download
+                  onClick={() => setAddOpen(false)}
+                >
+                  导出当前列表为 BibTeX (.bib)
+                </a>
+                <a
+                  className="proj-popover-item"
+                  style={{ textDecoration: 'none' }}
+                  href={exportCitationsUrl('ris', activeCollectionId ? { collectionId: activeCollectionId } : {})}
+                  download
+                  onClick={() => setAddOpen(false)}
+                >
+                  导出当前列表为 RIS (.ris)
+                </a>
+              </>
+            )}
             {library.length > 0 && (
               <>
                 <div className="proj-popover-sep" />
@@ -345,6 +451,154 @@ function DocumentProjectsTree() {
           onChange={(e) => setFilter(e.target.value)}
           autoFocus
         />
+      )}
+
+      {bibNotice && (
+        <p className="muted small" style={{ margin: '2px 4px 6px', color: 'var(--accent)' }}>
+          {bibNotice}
+        </p>
+      )}
+
+      {hasEngineApi && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '2px 2px 6px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
+            <span className="muted small" style={{ fontWeight: 600 }}>多论文研究专题</span>
+            <button
+              type="button"
+              className="link-btn"
+              style={{ fontSize: 11 }}
+              onClick={() => setWsModalState({ open: true, editing: null })}
+            >
+              + 新建专题
+            </button>
+          </div>
+          {researchWorkspaces.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+              {researchWorkspaces.map((ws) => {
+                const isOn = activeWorkspaceId === ws.id;
+                return (
+                  <span key={ws.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <button
+                      type="button"
+                      className={`cmd-search-mode${isOn ? ' on' : ''}`}
+                      style={{ fontSize: 11, padding: '2px 7px' }}
+                      title={ws.researchQuestion || `${ws.title}（${ws.docIds.length} 篇文献）`}
+                      onClick={async () => {
+                        if (isOn) {
+                          setActiveWorkspaceId(null);
+                          return;
+                        }
+                        setActiveWorkspaceId(ws.id);
+                        useUiStore.getState().set({ workspaceMode: 'split', agentSheetOpen: true });
+                        const firstMember = projects.find((p) => ws.docIds.includes(p.docId));
+                        if (firstMember && currentDoc?.docId !== firstMember.docId) {
+                          await openDocumentByName(firstMember.fileName, undefined, firstMember.docId);
+                        }
+                      }}
+                    >
+                      {ws.title} ({ws.docIds.length})
+                    </button>
+                    {isOn && (
+                      <>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          style={{ fontSize: 10.5 }}
+                          onClick={() => setWsModalState({ open: true, editing: ws })}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn tiny"
+                          title={`删除专题「${ws.title}」`}
+                          onClick={() => void deleteResearchWorkspace(ws.id)}
+                        >
+                          <IconTrash size={10} />
+                        </button>
+                      </>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasEngineApi && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '2px 2px 6px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }} role="tablist" aria-label="按合集筛选">
+            <button
+              type="button"
+              className={`cmd-search-mode${activeCollectionId === null ? ' on' : ''}`}
+              style={{ fontSize: 11, padding: '2px 7px' }}
+              onClick={() => setActiveCollectionId(null)}
+            >
+              全部文献 ({projects.length})
+            </button>
+            {collections.map((col) => (
+              <span key={col.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                <button
+                  type="button"
+                  className={`cmd-search-mode${activeCollectionId === col.id ? ' on' : ''}`}
+                  style={{ fontSize: 11, padding: '2px 7px' }}
+                  onClick={() => setActiveCollectionId(activeCollectionId === col.id ? null : col.id)}
+                >
+                  {col.name} ({col.docCount})
+                </button>
+                {activeCollectionId === col.id && (
+                  <button
+                    type="button"
+                    className="icon-btn tiny"
+                    title={`删除合集「${col.name}」`}
+                    onClick={async () => {
+                      const res = await deleteLibraryCollection(col.id);
+                      setCollections(res.collections);
+                      useAgentStore.setState({ projects: res.projects });
+                      setActiveCollectionId(null);
+                    }}
+                  >
+                    <IconTrash size={10} />
+                  </button>
+                )}
+              </span>
+            ))}
+            <button
+              type="button"
+              className="link-btn"
+              style={{ fontSize: 11 }}
+              onClick={() => setNewColOpen((v) => !v)}
+            >
+              + 合集
+            </button>
+          </div>
+          {newColOpen && (
+            <form
+              style={{ display: 'flex', gap: 4 }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newColName.trim()) return;
+                const res = await saveLibraryCollection({ name: newColName.trim() });
+                setCollections(res.collections);
+                setNewColName('');
+                setNewColOpen(false);
+              }}
+            >
+              <input
+                className="rail-filter"
+                style={{ flex: 1, margin: 0 }}
+                placeholder="新合集名称（如 芯片手册 / 精读论文）"
+                value={newColName}
+                onChange={(e) => setNewColName(e.target.value)}
+                autoFocus
+              />
+              <button type="submit" className="btn primary" style={{ fontSize: 11, padding: '2px 8px' }}>
+                创建
+              </button>
+            </form>
+          )}
+        </div>
       )}
 
       {allTags.length > 0 && (
@@ -572,6 +826,29 @@ function DocumentProjectsTree() {
                             onClick={() => {
                               setMenuDocId(null);
                               setConfirmPurgeDocId(null);
+                              setMetaDoc(project);
+                            }}
+                          >
+                            学术元数据 / DOI 补全…
+                          </button>
+                          <a
+                            className="proj-popover-item"
+                            style={{ textDecoration: 'none' }}
+                            href={exportCitationsUrl('bib', { docId: project.docId })}
+                            download
+                            onClick={() => {
+                              setMenuDocId(null);
+                              setConfirmPurgeDocId(null);
+                            }}
+                          >
+                            导出 BibTeX (.bib)
+                          </a>
+                          <button
+                            type="button"
+                            className="proj-popover-item"
+                            onClick={() => {
+                              setMenuDocId(null);
+                              setConfirmPurgeDocId(null);
                               void exportDocumentPdf({ docId: project.docId, title: displayTitle, mode: 'target', onlyTranslated: true });
                             }}
                           >
@@ -680,6 +957,44 @@ function DocumentProjectsTree() {
             );
           })}
         </div>
+      )}
+      {metaDoc && (
+        <DocMetadataModal
+          doc={projects.find((p) => p.docId === metaDoc.docId) ?? metaDoc}
+          collections={collections}
+          onClose={() => {
+            setMetaDoc(null);
+            void reloadCollections();
+          }}
+        />
+      )}
+      {zoteroOpen && (
+        <ZoteroImportModal
+          onClose={() => setZoteroOpen(false)}
+          onImported={() => void reloadCollections()}
+        />
+      )}
+      {wsModalState.open && (
+        <ResearchWorkspaceModal
+          existing={wsModalState.editing}
+          projects={projects}
+          initialDocIds={
+            activeCollectionId
+              ? projects.filter((p) => (p.collectionIds ?? []).includes(activeCollectionId)).map((p) => p.docId)
+              : undefined
+          }
+          onSave={async (input) => {
+            const saved = await saveResearchWorkspace(input);
+            if (saved) {
+              useUiStore.getState().set({ workspaceMode: 'split', agentSheetOpen: true });
+              const firstMember = projects.find((p) => saved.docIds.includes(p.docId));
+              if (firstMember && currentDoc?.docId !== firstMember.docId) {
+                await openDocumentByName(firstMember.fileName, undefined, firstMember.docId);
+              }
+            }
+          }}
+          onClose={() => setWsModalState({ open: false, editing: null })}
+        />
       )}
     </div>
   );

@@ -15,9 +15,11 @@ import {
   isMidSentenceContinuation,
   joinStitchedSourceText,
   normalizeModelExecutionLimits,
+  normalizeTranslationConfig,
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   reasoningForTask,
   type ModelExecutionLimits,
+  type TranslationConfig,
   mapSpan,
   segmentsText,
   type Annotation,
@@ -46,15 +48,22 @@ import { createAnalysisState, type AnalysisState, type NativeOutlineItem, type O
 import type { EmbeddingProvider } from '../index/embeddingProvider';
 import { ensureEmbeddingsIndexed, hybridSearch } from '../index/hybridSearch';
 import { SearchIndex, type SearchHit, type SearchOptions, type SymbolHit } from '../index/SearchIndex';
+import type { VectorIndexStatus } from '../agent/types';
 import { ModelUnavailableError, type ModelCall, type ModelDriver, type ModelError } from '../providers/ModelDriver';
 import { SegmentStreamDecoder } from '../translation/decoder';
 import { chunkSentences, planBlock, type PlannedSentence, type TranslationPlan } from '../translation/plan';
-import { buildUserPrompt, PROMPT_VERSION, SYSTEM_PROMPT, type CrossPagePromptInfo } from '../translation/prompt';
+import { buildSystemPrompt, buildUserPrompt, PROMPT_VERSION, type CrossPagePromptInfo } from '../translation/prompt';
+import { mergeGlossaries } from '../library/glossaryCodec';
 import { checkSentence } from '../translation/validate';
 import type { ProjectStore, RevisionRow } from '../store/ProjectStore';
 import { InvalidCommandError, validateAnnotation, validateGlossary, validSpan } from '../store/validation';
 import { makeTargetInput, targetPrompt, TARGET_SYSTEM, validateTargetPlan, type TargetPlanInput } from '../layout/targetPlan';
 import { assessSourcePage, SOURCE_SYSTEM, validateSourceRepair } from '../layout/sourceQuality';
+import {
+  buildVlmTranscribeUserPrompt,
+  parseVlmTranscribedBlocks,
+  VLM_TRANSCRIBE_SYSTEM,
+} from '../layout/vlmTranscribe';
 import { errorMessage, hashOf, newId, nowIso, sleep } from '../util';
 import { JobQueue, type QueuedJob, type RequestGate } from './scheduling';
 import { reviewDefects } from '../layout/reviewDefects';
@@ -76,6 +85,7 @@ export interface SessionSettings {
   visualReviewEnabled?: boolean;
   executionLimits?: Partial<ModelExecutionLimits>;
   translationExecutionLimits?: Partial<ModelExecutionLimits>;
+  translationConfig?: Partial<TranslationConfig>;
   layoutContextWindowTokens?: number;
 }
 
@@ -85,6 +95,8 @@ export interface SessionDeps {
   searchIndexPath?: string;
   /** Optional Dense Embedding provider for SQLite Hybrid Search. */
   embeddingProvider?: () => EmbeddingProvider | null;
+  /** Optional cross-document global glossary lookup (document glossary takes precedence). */
+  globalGlossary?: (targetLang?: string) => GlossaryEntry[];
   gate: RequestGate;
   /** Returns the model to use now, or an error explaining why none is available. */
   driver(): Promise<ModelDriver>;
@@ -149,6 +161,15 @@ export class DocumentSession {
   private analysisState: AnalysisState | null = null;
   private readonly searchIndex: SearchIndex;
   private backgroundIndexing: Promise<void> = Promise.resolve();
+  private vectorJob: {
+    controller: AbortController;
+    done: Promise<void>;
+    state: VectorIndexStatus['state'];
+    model: string | null;
+    embeddedPages: number;
+    totalChunks: number;
+    error?: string;
+  } | null = null;
 
   constructor(private readonly deps: SessionDeps) {
     this.store = deps.store;
@@ -204,6 +225,8 @@ export class DocumentSession {
     await Promise.all(running.map((r) => r.done));
     await this.layoutRun?.done;
     await this.analysis;
+    this.vectorJob?.controller.abort();
+    await this.vectorJob?.done;
     await this.backgroundIndexing;
     await this.source?.close();
     this.searchIndex.close();
@@ -1377,6 +1400,113 @@ export class DocumentSession {
     };
   }
 
+  /** Current persistent semantic vector index status and live build progress for this document. */
+  getVectorIndexStatus(): VectorIndexStatus {
+    const totalPages = this.store.getPages().length;
+    const ftsIndexedPages = this.searchIndex.indexedCount();
+    const provider = this.deps.embeddingProvider?.() ?? null;
+    const model = provider?.model ?? this.vectorJob?.model ?? null;
+    const embeddedPages = model ? this.searchIndex.embeddedPageCount(model) : 0;
+    const job = this.vectorJob;
+    let state: VectorIndexStatus['state'] = job?.state ?? 'idle';
+    if (state === 'idle' && model && totalPages > 0 && embeddedPages >= totalPages) {
+      state = 'done';
+    }
+    return {
+      state,
+      enabled: Boolean(provider),
+      model,
+      embeddedPages,
+      ftsIndexedPages,
+      totalPages,
+      totalChunks: job?.totalChunks ?? 0,
+      ...(job?.error ? { error: job.error } : {}),
+    };
+  }
+
+  /**
+   * Starts asynchronous full-document vector indexing across ALL pages (no 400-page cap)
+   * with live progress tracking and cancellation support.
+   */
+  startFullVectorIndexing(options: { forceRebuild?: boolean } = {}): VectorIndexStatus {
+    const provider = this.deps.embeddingProvider?.() ?? null;
+    if (!provider) {
+      throw new InvalidCommandError('请先在设置中启用语义向量检索（本地 ONNX 或 HTTP Embedding）');
+    }
+    if (this.vectorJob?.state === 'running' && !options.forceRebuild) {
+      return this.getVectorIndexStatus();
+    }
+    this.vectorJob?.controller.abort();
+    const controller = new AbortController();
+    const totalPages = this.store.getPages().length;
+
+    if (options.forceRebuild) {
+      this.searchIndex.clearEmbeddings(provider.model);
+    }
+
+    const job = {
+      controller,
+      done: Promise.resolve(),
+      state: 'running' as VectorIndexStatus['state'],
+      model: provider.model,
+      embeddedPages: this.searchIndex.embeddedPageCount(provider.model),
+      totalChunks: 0,
+      error: undefined as string | undefined,
+    };
+    this.vectorJob = job;
+
+    job.done = (async () => {
+      try {
+        // Ensure full-book FTS5 text extraction completes first so every page has text to embed.
+        const BATCH_PAGES = 120;
+        for (let start = 0; start < totalPages; start += BATCH_PAGES) {
+          if (controller.signal.aborted || this.closed) break;
+          const end = Math.min(totalPages - 1, start + BATCH_PAGES - 1);
+          await this.ensureSearchIndexed(start, end, 60_000);
+        }
+        if (controller.signal.aborted || this.closed) {
+          job.state = 'canceled';
+          return;
+        }
+        const res = await ensureEmbeddingsIndexed(this.searchIndex, provider, {
+          batchChunks: 24,
+          signal: controller.signal,
+          onProgress: (embedded) => {
+            job.embeddedPages = embedded;
+          },
+        });
+        job.embeddedPages = res.totalEmbeddedPages;
+        job.totalChunks = res.totalChunks;
+        job.state = controller.signal.aborted || this.closed ? 'canceled' : 'done';
+      } catch (err) {
+        if (controller.signal.aborted || this.closed) {
+          job.state = 'canceled';
+        } else {
+          job.state = 'error';
+          job.error = errorMessage(err);
+        }
+      }
+    })();
+
+    return this.getVectorIndexStatus();
+  }
+
+  cancelVectorIndexing(): VectorIndexStatus {
+    if (this.vectorJob?.state === 'running') {
+      this.vectorJob.controller.abort();
+      this.vectorJob.state = 'canceled';
+    }
+    return this.getVectorIndexStatus();
+  }
+
+  clearVectorIndex(): VectorIndexStatus {
+    this.vectorJob?.controller.abort();
+    const provider = this.deps.embeddingProvider?.() ?? null;
+    this.searchIndex.clearEmbeddings(provider?.model);
+    this.vectorJob = null;
+    return this.getVectorIndexStatus();
+  }
+
   /** Instant register / macro / hex / anchor lookup across the full manual (`SPI_CR1` or `SPI_*`). */
   async lookupSymbol(symbol: string, maxResults = 25, startPage?: number, endPage?: number): Promise<{
     symbol: string;
@@ -1410,6 +1540,97 @@ export class DocumentSession {
     if (pageIndex < 0 || pageIndex >= pages.length) throw new InvalidCommandError(`页码超出范围：${pageIndex + 1}（共 ${pages.length} 页）`);
     if (!this.source?.previewPage) throw new InvalidCommandError('当前文档源不支持页面截图渲染');
     return this.source.previewPage(pageIndex, region);
+  }
+
+  /**
+   * Lightweight BYOK VLM on-demand transcription for scanned PDFs (no native text
+   * layer) or pages with severely corrupted math/CID glyph encoding.
+   *
+   * Renders the page PNG, transcribes structured blocks via the user's configured
+   * multimodal driver, persists them into `project.babel`, refreshes the reader
+   * live via `pageLayoutReady`, and immediately updates the SQLite FTS5 index.
+   */
+  async transcribePageWithVlm(
+    pageIndex: number,
+    options: { autoTranslate?: boolean; reason?: string; signal?: AbortSignal } = {},
+  ): Promise<{ pageIndex: number; blocks: Block[]; quality: PageQuality; translatedQueued: number }> {
+    const pages = this.store.getPages();
+    const pageInfo = pages[pageIndex];
+    if (!pageInfo) {
+      throw new InvalidCommandError(`页码超出范围：${pageIndex + 1}（共 ${pages.length} 页）`);
+    }
+    const img = await this.previewPageImage(pageIndex);
+    const driver = await this.deps.driver();
+    const limits = normalizeModelExecutionLimits(this.deps.settings().translationExecutionLimits ?? this.deps.settings().executionLimits);
+    let rawText = '';
+    const result = await driver.call({
+      system: VLM_TRANSCRIBE_SYSTEM,
+      user: buildVlmTranscribeUserPrompt(pageIndex, pages.length, options.reason),
+      images: [{ data: img.data, mimeType: img.mimeType || 'image/png' }],
+      maxOutputTokens: Math.min(limits.translationMaxOutputTokens, 16_384),
+      reasoningEffort: reasoningForTask(limits, 'translation'),
+      signal: options.signal ?? this.analysisController.signal,
+      onText: (delta) => {
+        rawText += delta;
+      },
+    });
+    if (result.stopReason === 'error') {
+      throw new Error(result.error?.message || '视觉模型转录请求失败');
+    }
+
+    const startOrder = pageIndex * 1000;
+    const blocks = parseVlmTranscribedBlocks(rawText, pageInfo, startOrder);
+    const quality: PageQuality = {
+      state: 'verified',
+      reasons: ['已通过视觉模型按需转录为可检索/可翻译文本块'],
+    };
+
+    // Abort and remove any old blocks belonging to this page before committing replacements.
+    const oldPageBlocks = [...this.blocks.values()].filter((b) => b.pageIndex === pageIndex);
+    for (const old of oldPageBlocks) {
+      const queued = this.queue.get(old.id);
+      if (queued) {
+        this.queue.delete(old.id);
+        this.finishQueuedJob(queued, 'cancelled');
+      }
+      const running = this.inflight.get(old.id);
+      if (running) {
+        running.controller.abort();
+        this.inflight.delete(old.id);
+        this.orphans.add(running);
+      }
+      this.blocks.delete(old.id);
+      this.activeRevisions.delete(old.id);
+      this.states.delete(old.id);
+      this.generations.delete(old.id);
+    }
+
+    this.commit((emit) => {
+      this.store.replacePageBlocks(pageIndex, blocks);
+      this.store.setPageQuality(pageIndex, quality);
+      emit({ type: 'pageLayoutReady', docId: this.docId, pageIndex, blocks, quality, page: pageInfo });
+    });
+
+    for (const b of blocks) {
+      this.addBlock(b);
+    }
+
+    const pageText = blocks
+      .map((b) => b.sourceText.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    this.rawTextCache.set(pageIndex, pageText);
+    this.searchIndex.indexPages([
+      { pageIndex, heading: this.headingHintForPage(pageIndex), text: pageText },
+    ]);
+
+    let translatedQueued = 0;
+    if (options.autoTranslate) {
+      const res = await this.translatePages([pageIndex], 'visible');
+      translatedQueued = res.queued;
+    }
+
+    return { pageIndex, blocks, quality, translatedQueued };
   }
 
   /** On-demand targeted translation of specific 0-based pages without turning on whole-document auto-translation. */
@@ -1583,14 +1804,19 @@ export class DocumentSession {
       );
       return { revision: existing, plan: JSON.parse(existing.plan) as TranslationPlan };
     }
-    const plan = planBlock(block, this.resolveFigure, this.store.getGlossary());
+    const tCfg = normalizeTranslationConfig(this.deps.settings().translationConfig);
+    const effectiveGlossary = mergeGlossaries(
+      this.store.getGlossary(),
+      this.deps.globalGlossary?.(tCfg.targetLang) ?? [],
+    );
+    const plan = planBlock(block, this.resolveFigure, effectiveGlossary);
     const revision: RevisionRow = {
       revisionId: newId(),
       nodeId: job.nodeId,
       sourceRevision: 1,
       generation: job.generation,
       status: 'candidate',
-      inputHash: hashOf([block.sourceText, plan, PROMPT_VERSION, driver.provider, driver.model]),
+      inputHash: hashOf([block.sourceText, plan, PROMPT_VERSION, tCfg, driver.provider, driver.model]),
       provider: driver.provider,
       model: driver.model,
       promptVersion: PROMPT_VERSION,
@@ -1792,11 +2018,12 @@ export class DocumentSession {
       }
     };
 
+    const tCfg = normalizeTranslationConfig(this.deps.settings().translationConfig);
     let result;
     let receivedText = false;
     try {
       result = await driver.call({
-        system: SYSTEM_PROMPT,
+        system: buildSystemPrompt(tCfg),
         user,
         maxOutputTokens,
         reasoningEffort: reasoningForTask(limits, 'translation'),
@@ -1922,10 +2149,12 @@ export class DocumentSession {
       };
     }
 
+    const tCfg = normalizeTranslationConfig(this.deps.settings().translationConfig);
     const partial = chunk.length < plan.sentences.length;
     return {
       title: this.info.title,
       section,
+      targetLang: tCfg.targetLang,
       preceding: previous?.sourceText.slice(-400),
       following: following?.sourceText.slice(0, 400),
       ...(crossPage ? { crossPage } : {}),

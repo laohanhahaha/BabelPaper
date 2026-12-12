@@ -8,6 +8,7 @@ import type { ModelReasoningEffort } from '@babelpaper/core';
 export type AgentArtifactKind =
   | 'summary'
   | 'table'
+  | 'comparison'
   | 'glossary'
   | 'notes'
   | 'analysis'
@@ -128,6 +129,38 @@ export interface PresentationSpec {
   createdAt: string;
 }
 
+export interface AcademicMetadata {
+  authors?: string[];
+  year?: number;
+  venue?: string;
+  doi?: string;
+  arxivId?: string;
+  abstract?: string;
+  citationKey?: string;
+  url?: string;
+  zoteroKey?: string;
+}
+
+export interface WorkspaceCollection {
+  id: string;
+  name: string;
+  parentId: string | null;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+  docCount: number;
+}
+
+/** Multi-paper Research Workspace grouping 2..N documents under a shared research question. */
+export interface ResearchWorkspace {
+  id: string;
+  title: string;
+  researchQuestion: string;
+  docIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WorkspaceDocument {
   docId: string;
   fileName: string;
@@ -139,6 +172,10 @@ export interface WorkspaceDocument {
   lastOpenedAt: string;
   pinned?: boolean;
   tags?: string[];
+  /** Academic bibliographic metadata (authors, year, venue, DOI, arXiv, BibTeX key). */
+  metadata?: AcademicMetadata;
+  /** Folder / collection IDs this document belongs to. */
+  collectionIds?: string[];
   /** 0-based last read page persisted in `library.sqlite` (cloud-sync friendly). */
   lastPage?: number;
   updatedAt?: string;
@@ -154,6 +191,8 @@ export interface LibrarySearchHit {
   snippet: string;
   matchCount: number;
   score: number;
+  /** Retrieval channel that produced this hit (`lexical`, `vector`, or `hybrid`). */
+  matchedVia?: 'lexical' | 'vector' | 'hybrid';
 }
 
 export interface LibrarySearchResult {
@@ -161,7 +200,22 @@ export interface LibrarySearchResult {
   mode: 'auto' | 'exact' | 'symbol';
   totalDocs: number;
   indexedDocs: number;
+  /** Number of documents that had persisted embeddings matching the active vector model. */
+  vectorDocs?: number;
+  /** True when cross-document dense semantic vectors contributed to the ranking. */
+  usedVector?: boolean;
   matches: LibrarySearchHit[];
+}
+
+export interface VectorIndexStatus {
+  state: 'idle' | 'running' | 'done' | 'error' | 'canceled';
+  enabled: boolean;
+  model: string | null;
+  embeddedPages: number;
+  ftsIndexedPages: number;
+  totalPages: number;
+  totalChunks: number;
+  error?: string;
 }
 
 export interface AgentSession {
@@ -386,6 +440,8 @@ export interface LibraryStats {
 export interface AgentRunRequest {
   sessionId: string;
   docId: string;
+  /** Optional multi-paper Research Workspace ID binding multiple library PDFs into this turn. */
+  workspaceId?: string;
   prompt: string;
   /** 0-based page currently visible in the reader, if any. */
   currentPage?: number;

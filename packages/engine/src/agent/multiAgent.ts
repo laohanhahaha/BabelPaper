@@ -496,6 +496,7 @@ const ROLE_ALLOWED_TOOLS: Record<SubagentRole, ReadonlySet<string>> = {
   ]),
   cross_doc_analyst: new Set([
     'list_project_sources',
+    'search_workspace_papers',
     'search_attachment',
     'read_attachment',
     'query_attachment_table',

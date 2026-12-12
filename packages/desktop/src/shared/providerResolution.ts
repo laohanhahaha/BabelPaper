@@ -27,6 +27,7 @@ export interface ResolvedEmbeddingRuntimeConfig {
   baseUrl: string;
   model: string;
   apiKey?: string;
+  remoteHost?: string;
 }
 
 export interface ResolvedActiveModelConfig {
@@ -99,17 +100,31 @@ function findActiveInProfiles(
 }
 
 export function normalizeEmbeddingSettings(input?: Partial<EmbeddingSettings> | null): EmbeddingSettings {
-  const protocol: EmbeddingProtocol = input?.protocol === 'gemini' ? 'gemini' : 'openai';
+  const protocol: EmbeddingProtocol =
+    input?.protocol === 'gemini'
+      ? 'gemini'
+      : input?.protocol === 'local-onnx'
+        ? 'local-onnx'
+        : 'openai';
   const keyMode: EmbeddingKeyMode =
-    input?.keyMode === 'inherit' || input?.keyMode === 'none' || input?.keyMode === 'dedicated'
-      ? input.keyMode
-      : DEFAULT_EMBEDDING_SETTINGS.keyMode;
+    protocol === 'local-onnx'
+      ? 'none'
+      : input?.keyMode === 'inherit' || input?.keyMode === 'none' || input?.keyMode === 'dedicated'
+        ? input.keyMode
+        : DEFAULT_EMBEDDING_SETTINGS.keyMode;
+  const remoteHost = typeof input?.remoteHost === 'string' ? input.remoteHost.trim() : '';
   return {
     enabled: Boolean(input?.enabled),
     protocol,
     baseUrl: typeof input?.baseUrl === 'string' ? input.baseUrl.trim() : DEFAULT_EMBEDDING_SETTINGS.baseUrl,
-    model: typeof input?.model === 'string' ? input.model.trim() : DEFAULT_EMBEDDING_SETTINGS.model,
+    model:
+      typeof input?.model === 'string' && input.model.trim()
+        ? input.model.trim()
+        : protocol === 'local-onnx'
+          ? 'Xenova/multilingual-e5-small'
+          : DEFAULT_EMBEDDING_SETTINGS.model,
     keyMode,
+    ...(remoteHost ? { remoteHost } : {}),
   };
 }
 
@@ -131,6 +146,17 @@ export function resolveEmbeddingRuntimeConfig(
   const normalized = normalizeEmbeddingSettings(embedding);
   if ((options.requireEnabled ?? true) && !normalized.enabled) return null;
   if (!normalized.model) return null;
+
+  if (normalized.protocol === 'local-onnx') {
+    return {
+      protocol: 'local-onnx',
+      baseUrl: '',
+      model: normalized.model,
+      ...(normalized.remoteHost && /^https?:\/\//i.test(normalized.remoteHost)
+        ? { remoteHost: normalized.remoteHost.replace(/\/+$/, '') }
+        : {}),
+    };
+  }
 
   const active = resolveActiveModelConfig(model);
   let baseUrl = normalized.baseUrl;

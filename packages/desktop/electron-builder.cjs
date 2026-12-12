@@ -19,6 +19,23 @@ module.exports = {
   electronDist: resolve(__dirname, 'node_modules/electron/dist'),
   artifactName: 'BabelPaper-${version}-${arch}-setup.${ext}',
   win: { target: [{ target: 'nsis', arch: ['x64'] }], icon: 'build/icon.ico', signExecutable: false },
+  mac: {
+    category: 'public.app-category.productivity',
+    target: [
+      { target: 'dmg', arch: ['arm64', 'x64'] },
+      { target: 'zip', arch: ['arm64', 'x64'] },
+    ],
+    artifactName: 'BabelPaper-${version}-${arch}.${ext}',
+    identity: null,
+  },
+  linux: {
+    category: 'Office',
+    target: [
+      { target: 'AppImage', arch: ['x64'] },
+      { target: 'deb', arch: ['x64'] },
+    ],
+    artifactName: 'BabelPaper-${version}-${arch}.${ext}',
+  },
   fileAssociations: [
     { ext: 'pdf', name: 'PDF Document', description: 'Portable Document Format', role: 'Viewer' },
   ],

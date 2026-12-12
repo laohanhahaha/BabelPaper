@@ -9,3 +9,5 @@ export * from './pageQuality';
 export * from './visualReview';
 export * from './modelExecution';
 export * from './manualLayout';
+export * from './translationConfig';
+export * from './glossaryCodec';

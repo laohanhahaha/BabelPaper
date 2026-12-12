@@ -2,7 +2,7 @@ import { app, BrowserWindow, contentTracing, dialog, ipcMain, nativeTheme, net, 
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { fetchProviderModels, HttpEmbeddingProvider } from '@babelpaper/engine';
+import { fetchProviderModels, HttpEmbeddingProvider, LocalOnnxEmbeddingProvider } from '@babelpaper/engine';
 import {
   DEFAULT_DARK_BRIGHTNESS,
   DEFAULT_LIGHT_BRIGHTNESS,
@@ -396,13 +396,20 @@ function registerIpc(): void {
       throw new Error('请填写完整的 Embedding 接口地址、模型名以及所需 API Key');
     }
     const startedAt = Date.now();
-    const provider = new HttpEmbeddingProvider({
-      protocol: runtime.protocol,
-      baseUrl: runtime.baseUrl,
-      model: runtime.model,
-      apiKey: runtime.apiKey,
-      fetch: net.fetch as unknown as typeof globalThis.fetch,
-    });
+    const provider =
+      runtime.protocol === 'local-onnx'
+        ? new LocalOnnxEmbeddingProvider({
+            model: runtime.model,
+            cacheDir: join(app.getPath('userData'), 'models', 'onnx'),
+            remoteHost: runtime.remoteHost,
+          })
+        : new HttpEmbeddingProvider({
+            protocol: runtime.protocol,
+            baseUrl: runtime.baseUrl,
+            model: runtime.model,
+            apiKey: runtime.apiKey,
+            fetch: net.fetch as unknown as typeof globalThis.fetch,
+          });
     const vec = await provider.embedQuery('BabelPaper vector retrieval health check');
     return {
       ok: true,
@@ -422,6 +429,16 @@ function registerIpc(): void {
     const chosen = result.filePaths[0];
     if (result.canceled || !chosen) return null;
     return inspectLibraryDirectory(getActiveLibraryDir(), chosen);
+  });
+  ipcMain.handle('dialog:pickZoteroDir', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const options: Electron.OpenDialogOptions = {
+      title: '选择本机 Zotero 数据目录（包含 zotero.sqlite）',
+      properties: ['openDirectory'],
+    };
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths[0]) return null;
+    return result.filePaths[0];
   });
   ipcMain.handle('library:relocate', async (_event, input: LibraryRelocateRequest) => {
     const previousDir = getActiveLibraryDir();

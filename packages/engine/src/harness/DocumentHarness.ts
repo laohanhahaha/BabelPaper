@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import {
   PROTOCOL_VERSION,
   normalizeModelExecutionLimits,
+  normalizeTranslationConfig,
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   type CommandEnvelope,
   type CommandResult,
@@ -19,7 +20,9 @@ import {
   type EngineMessage,
   type EventEnvelope,
   type EvidenceRenderInput,
+  type GlossaryEntry,
   type RenderedEvidence,
+  type TranslationConfig,
 } from '@babelpaper/core';
 import { ANALYZER_VERSION, pdfLoader, type DocumentLoader } from '../pdf/source';
 import { ModelUnavailableError, type ModelDriver } from '../providers/ModelDriver';
@@ -44,6 +47,8 @@ export interface EngineConfig {
   searchConfig?: SearchRuntimeConfig;
   /** Optional Dense Embedding provider for SQLite Hybrid Search (Dense + BM25 + Symbol RRF). */
   embeddingProvider?: EmbeddingProvider | null;
+  /** Multi-language source/target & style configuration for block translation. */
+  translationConfig?: Partial<TranslationConfig>;
 }
 
 export interface HarnessOptions {
@@ -53,6 +58,8 @@ export interface HarnessOptions {
   resolveProjectPath?: (docId: string) => string;
   /** Optional resolver for per-document persistent FTS5 `search.sqlite` index paths. */
   resolveSearchIndexPath?: (docId: string) => string;
+  /** Optional provider returning cross-document global glossary entries for a target language. */
+  getGlobalGlossary?: (targetLang?: string) => GlossaryEntry[];
   loader?: DocumentLoader;
   /** Overrides the model, e.g. a fake one for tests and offline development. */
   driverFactory?: (profile: ModelProfile | null) => Promise<ModelDriver>;
@@ -91,10 +98,15 @@ export class DocumentHarness {
     const profileChanged = JSON.stringify(config.profile) !== JSON.stringify(this.config.profile);
     const layoutChanged = JSON.stringify(config.layoutProfile) !== JSON.stringify(this.config.layoutProfile) || config.layoutEnabled !== this.config.layoutEnabled
       || config.visualReviewEnabled !== this.config.visualReviewEnabled;
+    const translationChanged =
+      JSON.stringify(normalizeTranslationConfig(config.translationConfig)) !==
+      JSON.stringify(normalizeTranslationConfig(this.config.translationConfig));
     this.config = config;
     if (profileChanged) this.driver = null;
     if (layoutChanged) this.layoutDriver = null;
-    if (profileChanged || layoutChanged) for (const session of this.sessions.values()) session.settingsChanged();
+    if (profileChanged || layoutChanged || translationChanged) {
+      for (const session of this.sessions.values()) session.settingsChanged();
+    }
     // setLimit notifies sessions synchronously. Reset/cancel old configuration
     // before it can schedule the first page under the new configuration.
     this.gate.setLimit(config.concurrency);
@@ -102,6 +114,10 @@ export class DocumentHarness {
 
   getSearchConfig(): SearchRuntimeConfig | undefined {
     return this.config.searchConfig;
+  }
+
+  getEmbeddingProvider(): EmbeddingProvider | null {
+    return this.config.embeddingProvider ?? null;
   }
 
   getContextWindowTokens(): number {
@@ -115,6 +131,7 @@ export class DocumentHarness {
       executionLimits: normalizeModelExecutionLimits(profile?.executionLimits),
       layoutContextWindowTokens: profile?.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
       translationExecutionLimits: normalizeModelExecutionLimits(this.config.profile?.executionLimits),
+      translationConfig: normalizeTranslationConfig(this.config.translationConfig),
       sourceRepairEnabled: !!this.config.sourceRepairEnabled, layoutModelKey: hashOf(profile ? [profile.provider, profile.model, profile.baseUrl,
         profile.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS, normalizeModelExecutionLimits(profile.executionLimits)] : 'offline') };
   };
@@ -299,6 +316,7 @@ export class DocumentHarness {
       }
       const source = await this.loader.load(project ? (store.getAsset(project.fileHash) ?? data) : data, name);
       if (!project) {
+        const tCfg = normalizeTranslationConfig(this.config.translationConfig);
         store.transaction(() =>
           store.createProject({
             docId,
@@ -307,8 +325,8 @@ export class DocumentHarness {
             fileHash,
             data,
             pages: source.pages,
-            sourceLang: 'en',
-            targetLang: 'zh-CN',
+            sourceLang: tCfg.sourceLang,
+            targetLang: tCfg.targetLang,
             analyzerVersion: ANALYZER_VERSION,
           }),
         );
@@ -317,6 +335,7 @@ export class DocumentHarness {
         store,
         searchIndexPath: this.options.resolveSearchIndexPath?.(docId),
         embeddingProvider: () => this.config.embeddingProvider ?? null,
+        globalGlossary: this.options.getGlobalGlossary,
         gate: this.gate,
         driver: this.getDriver,
         layoutDriver: this.getLayoutDriver,

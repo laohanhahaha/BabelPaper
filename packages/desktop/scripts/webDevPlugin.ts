@@ -18,6 +18,7 @@ import {
   PROTOCOL_VERSION,
   normalizeContextWindowTokens,
   normalizeModelExecutionLimits,
+  normalizeTranslationConfig,
   type CommandEnvelope,
   type EngineMessage,
 } from '@babelpaper/core';
@@ -26,14 +27,24 @@ import {
   DocumentHarness,
   FakeModelDriver,
   HttpEmbeddingProvider,
+  LocalOnnxEmbeddingProvider,
   ManagedLibrary,
   PiModelDriver,
   ProjectStore,
+  SearchIndex,
   buildPrintablePagesFromBlocks,
   buildPrintableTranslationHtml,
+  detectDefaultZoteroDirs,
+  enrichAcademicMetadata,
+  exportGlossaryToCsv,
+  exportGlossaryToJson,
   fetchProviderModels,
+  importFromZotero,
+  inspectZoteroLibrary,
+  parseGlossaryImport,
   pdfLoader,
   summarizeAttachmentBytes,
+  type AcademicMetadata,
   type AgentRunRequest,
   type EngineConfig,
   type HarnessClient,
@@ -170,6 +181,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
       ...DEFAULT_SETTINGS,
       ...stored,
       model: mergedModel,
+      translation: normalizeTranslationConfig(stored.translation),
       search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
       embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
     };
@@ -190,7 +202,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
   };
 
   const buildEngineConfig = (): EngineConfig => {
-    const { model, search, embedding } = loadSettings();
+    const { model, translation, search, embedding } = loadSettings();
     const resolved = resolveActiveModelConfig(model);
     const secrets = loadSecrets();
     const apiKey = forceFake ? undefined : secrets[resolved.keyScope];
@@ -203,13 +215,20 @@ export function webDevPlugin(repoRoot: string): Plugin {
     const resolvedEmbedding = forceFake
       ? null
       : resolveEmbeddingRuntimeConfig(embedding, model, (scope) => secrets[scope] ?? null);
+    const onnxCacheDir = join(dataDir, 'models', 'onnx');
     const embeddingProvider = resolvedEmbedding
-      ? new HttpEmbeddingProvider({
-          protocol: resolvedEmbedding.protocol,
-          baseUrl: resolvedEmbedding.baseUrl,
-          model: resolvedEmbedding.model,
-          apiKey: resolvedEmbedding.apiKey,
-        })
+      ? resolvedEmbedding.protocol === 'local-onnx'
+        ? new LocalOnnxEmbeddingProvider({
+            model: resolvedEmbedding.model,
+            cacheDir: onnxCacheDir,
+            remoteHost: resolvedEmbedding.remoteHost,
+          })
+        : new HttpEmbeddingProvider({
+            protocol: resolvedEmbedding.protocol,
+            baseUrl: resolvedEmbedding.baseUrl,
+            model: resolvedEmbedding.model,
+            apiKey: resolvedEmbedding.apiKey,
+          })
       : null;
     const profile: ModelProfile | null = apiKey
       ? {
@@ -242,6 +261,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
       sourceRepairEnabled: !!model.sourceLayoutRepair,
       visualReviewEnabled: false,
       concurrency: model.concurrency,
+      translationConfig: normalizeTranslationConfig(translation),
       embeddingProvider,
       searchConfig: {
         webProvider: mergedSearch.webProvider,
@@ -280,6 +300,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
         projectsDir: activeLib.docsDir,
         resolveProjectPath: (docId) => activeLib.projectDbPath(docId),
         resolveSearchIndexPath: (docId) => activeLib.searchIndexPath(docId),
+        getGlobalGlossary: (targetLang) => activeLib.store.listGlobalGlossaryForTarget(targetLang),
         driverFactory: async (profile) => {
           if (currentSimulated || !profile) return fakeDriver;
           return PiModelDriver.create(profile);
@@ -367,13 +388,19 @@ export function webDevPlugin(repoRoot: string): Plugin {
       }
 
       if (req.method === 'GET' && path === '/api/web/library/search') {
-        const { library: lib } = ensureAgent();
+        const { library: lib, harness: h } = ensureAgent();
         const q = url.searchParams.get('q') ?? '';
         const modeParam = url.searchParams.get('mode');
         const mode = modeParam === 'exact' || modeParam === 'symbol' ? modeParam : 'auto';
         const limit = Math.max(1, Math.min(80, Number(url.searchParams.get('limit') ?? 30)));
         const tag = url.searchParams.get('tag') ?? undefined;
-        sendJson(res, 200, lib.searchLibrary(q, { mode, maxResults: limit, tag }));
+        const result = await lib.searchLibraryHybrid(q, {
+          mode,
+          maxResults: limit,
+          tag,
+          embeddingProvider: h.getEmbeddingProvider(),
+        });
+        sendJson(res, 200, result);
         return true;
       }
 
@@ -557,9 +584,62 @@ export function webDevPlugin(repoRoot: string): Plugin {
             pinned?: boolean;
             tags?: string[];
             lastPage?: number;
+            metadata?: Partial<AcademicMetadata>;
+            collectionIds?: string[];
           };
           store.updateDocumentMeta(docId, body);
           sendJson(res, 200, { projects: store.listWorkspaceTree() });
+          return true;
+        }
+
+        if (req.method === 'POST' && sub === 'enrich-metadata') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            doi?: string;
+            arxivId?: string;
+            title?: string;
+          };
+          const docMeta = store.getDocument(docId);
+          let leadingText = '';
+          const activeSession = h.getSession(docId);
+          if (activeSession) {
+            const p0 = await activeSession.getPageText(0).catch(() => '');
+            const p1 = activeSession.info.pageCount > 1 ? await activeSession.getPageText(1).catch(() => '') : '';
+            leadingText = `${p0}\n${p1}`;
+          } else {
+            const idxPath = join(lib.docDir(docId), 'search.sqlite');
+            if (existsSync(idxPath)) {
+              const idx = SearchIndex.open(idxPath);
+              try {
+                leadingText = `${idx.getPageContent(0) ?? ''}\n${idx.getPageContent(1) ?? ''}`;
+              } finally {
+                idx.close();
+              }
+            }
+          }
+          const enriched = await enrichAcademicMetadata(
+            {
+              doi: body.doi ?? docMeta?.metadata?.doi,
+              arxivId: body.arxivId ?? docMeta?.metadata?.arxivId,
+              title: body.title ?? docMeta?.title,
+              leadingText,
+            },
+            {
+              semanticScholarApiKey: h.getSearchConfig()?.apiKeys?.semantic_scholar,
+            },
+          );
+          if (!enriched) {
+            sendJson(res, 404, { error: '未在 Crossref / arXiv / OpenAlex 找到匹配文献元数据，请尝试手动填写 DOI 或 arXiv ID' });
+            return true;
+          }
+          const updated = store.updateDocumentMeta(docId, {
+            title: enriched.title || docMeta?.title,
+            metadata: enriched.metadata,
+          });
+          sendJson(res, 200, {
+            document: updated,
+            enriched,
+            projects: store.listWorkspaceTree(),
+          });
           return true;
         }
 
@@ -655,6 +735,41 @@ export function webDevPlugin(repoRoot: string): Plugin {
           sendJson(res, 200, session.getStats());
           return true;
         }
+        if (action === 'vector-index') {
+          if (req.method === 'GET') {
+            sendJson(res, 200, session.getVectorIndexStatus());
+            return true;
+          }
+          if (req.method === 'POST') {
+            const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+              action?: 'start' | 'rebuild' | 'cancel' | 'clear';
+            };
+            const act = body.action ?? 'start';
+            if (act === 'cancel') sendJson(res, 200, session.cancelVectorIndexing());
+            else if (act === 'clear') sendJson(res, 200, session.clearVectorIndex());
+            else sendJson(res, 200, session.startFullVectorIndexing({ forceRebuild: act === 'rebuild' }));
+            return true;
+          }
+        }
+        if (req.method === 'POST' && action === 'transcribe-page') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            pageIndex?: number;
+            autoTranslate?: boolean;
+            reason?: string;
+          };
+          const pageIndex = Math.trunc(Number(body.pageIndex ?? 0));
+          const resData = await session.transcribePageWithVlm(pageIndex, {
+            autoTranslate: Boolean(body.autoTranslate),
+            reason: body.reason,
+          });
+          sendJson(res, 200, {
+            pageIndex: resData.pageIndex,
+            blockCount: resData.blocks.length,
+            quality: resData.quality,
+            translatedQueued: resData.translatedQueued,
+          });
+          return true;
+        }
         if (req.method === 'GET' && action === 'crop') {
           const pageIndex = Math.max(0, Math.min(Math.max(0, session.info.pageCount - 1), Math.trunc(Number(url.searchParams.get('page') ?? 0))));
           const regionParam = url.searchParams.get('region');
@@ -743,6 +858,7 @@ export function webDevPlugin(repoRoot: string): Plugin {
                   ? { multiAgentMode: body.multiAgentMode }
                   : {}),
                 ...(body.skillId ? { skillId: body.skillId } : {}),
+                ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
               },
               (event) => {
                 if (event.type === 'run_start') activeRunId = event.runId;
@@ -1034,7 +1150,19 @@ export function webDevPlugin(repoRoot: string): Plugin {
         }
         try {
           const startedAt = Date.now();
-          const provider = new HttpEmbeddingProvider(runtime);
+          const provider =
+            runtime.protocol === 'local-onnx'
+              ? new LocalOnnxEmbeddingProvider({
+                  model: runtime.model,
+                  cacheDir: join(dataDir, 'models', 'onnx'),
+                  remoteHost: runtime.remoteHost,
+                })
+              : new HttpEmbeddingProvider({
+                  protocol: runtime.protocol,
+                  baseUrl: runtime.baseUrl,
+                  model: runtime.model,
+                  apiKey: runtime.apiKey,
+                });
           const vec = await provider.embedQuery('BabelPaper vector retrieval health check');
           sendJson(res, 200, {
             ok: true,
@@ -1302,6 +1430,227 @@ export function webDevPlugin(repoRoot: string): Plugin {
           });
         }
         sendJson(res, 200, { kind: 'result', result } satisfies EngineMessage);
+        return true;
+      }
+
+      if (path === '/api/web/glossary/global') {
+        const { store } = ensureAgent();
+        if (req.method === 'GET') {
+          const query = url.searchParams.get('q') ?? undefined;
+          const domain = url.searchParams.get('domain') ?? undefined;
+          const targetLang = url.searchParams.get('targetLang') ?? undefined;
+          sendJson(res, 200, {
+            entries: store.listGlobalGlossary({ query, domain, targetLang }),
+            domains: store.listGlossaryDomains(),
+          });
+          return true;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            source?: string;
+            target?: string;
+            domain?: string;
+            sourceLang?: string;
+            targetLang?: string;
+            note?: string;
+            id?: string;
+            importText?: string;
+            format?: 'json' | 'csv' | 'tsv';
+            entries?: Array<{
+              source: string;
+              target: string;
+              domain?: string;
+              sourceLang?: string;
+              targetLang?: string;
+              note?: string;
+            }>;
+          };
+          if (typeof body.importText === 'string') {
+            const parsed = parseGlossaryImport(body.importText, body.format);
+            const merged = store.bulkUpsertGlobalGlossary(
+              parsed.entries.map((e) => ({
+                ...e,
+                domain: e.domain || body.domain || undefined,
+                targetLang: e.targetLang || body.targetLang || undefined,
+              })),
+            );
+            sendJson(res, 200, { ...merged, skipped: parsed.skipped, format: parsed.format });
+            return true;
+          }
+          if (Array.isArray(body.entries)) {
+            const merged = store.bulkUpsertGlobalGlossary(body.entries);
+            sendJson(res, 200, merged);
+            return true;
+          }
+          if (!body.source?.trim() || !body.target?.trim()) {
+            sendJson(res, 400, { error: '原文术语和固定译法不能为空' });
+            return true;
+          }
+          sendJson(res, 200, store.upsertGlobalGlossary({
+            id: body.id,
+            source: body.source,
+            target: body.target,
+            domain: body.domain,
+            sourceLang: body.sourceLang,
+            targetLang: body.targetLang,
+            note: body.note,
+          }));
+          return true;
+        }
+      }
+
+      if (req.method === 'GET' && path === '/api/web/glossary/global/export') {
+        const { store } = ensureAgent();
+        const format = url.searchParams.get('format') === 'json' ? 'json' : 'csv';
+        const domain = url.searchParams.get('domain') ?? undefined;
+        const entries = store.listGlobalGlossary({ domain });
+        const content = format === 'json' ? exportGlossaryToJson(entries) : exportGlossaryToCsv(entries);
+        res.writeHead(200, {
+          'Content-Type': format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="babelpaper-glossary.${format}"`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(content);
+        return true;
+      }
+
+      if (path.startsWith('/api/web/glossary/global/')) {
+        const entryId = decodeURIComponent(path.slice('/api/web/glossary/global/'.length));
+        if (req.method === 'DELETE' && entryId) {
+          const deleted = ensureAgent().store.deleteGlobalGlossary(entryId);
+          sendJson(res, 200, { ok: true, deleted });
+          return true;
+        }
+      }
+
+      if (path === '/api/web/research-workspaces') {
+        const { store } = ensureAgent();
+        if (req.method === 'GET') {
+          sendJson(res, 200, { workspaces: store.listResearchWorkspaces() });
+          return true;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            id?: string;
+            title?: string;
+            researchQuestion?: string;
+            docIds?: string[];
+          };
+          const workspace = store.upsertResearchWorkspace({
+            id: body.id,
+            title: body.title ?? '',
+            researchQuestion: body.researchQuestion,
+            docIds: Array.isArray(body.docIds) ? body.docIds : [],
+          });
+          sendJson(res, 200, { workspace, workspaces: store.listResearchWorkspaces() });
+          return true;
+        }
+      }
+
+      if (path.startsWith('/api/web/research-workspaces/')) {
+        const wsId = decodeURIComponent(path.slice('/api/web/research-workspaces/'.length));
+        if (req.method === 'DELETE' && wsId) {
+          const { store } = ensureAgent();
+          const deleted = store.deleteResearchWorkspace(wsId);
+          sendJson(res, 200, { ok: true, deleted, workspaces: store.listResearchWorkspaces() });
+          return true;
+        }
+      }
+
+      if (path === '/api/web/library/collections') {
+        const { store } = ensureAgent();
+        if (req.method === 'GET') {
+          sendJson(res, 200, { collections: store.listCollections() });
+          return true;
+        }
+        if (req.method === 'POST') {
+          const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+            id?: string;
+            name?: string;
+            parentId?: string | null;
+            description?: string;
+          };
+          const collection = store.upsertCollection({
+            id: body.id,
+            name: body.name ?? '',
+            parentId: body.parentId ?? null,
+            description: body.description,
+          });
+          sendJson(res, 200, { collection, collections: store.listCollections() });
+          return true;
+        }
+      }
+
+      if (path.startsWith('/api/web/library/collections/')) {
+        const colId = decodeURIComponent(path.slice('/api/web/library/collections/'.length));
+        if (req.method === 'DELETE' && colId) {
+          const { store } = ensureAgent();
+          const deleted = store.deleteCollection(colId);
+          sendJson(res, 200, { ok: true, deleted, collections: store.listCollections(), projects: store.listWorkspaceTree() });
+          return true;
+        }
+      }
+
+      if (req.method === 'GET' && path === '/api/web/library/citations/export') {
+        const { library: lib } = ensureAgent();
+        const format = url.searchParams.get('format') === 'ris' ? 'ris' : 'bib';
+        const docId = url.searchParams.get('docId') ?? undefined;
+        const collectionId = url.searchParams.get('collectionId') ?? undefined;
+        const exported = lib.exportCitations(format, { docId, collectionId });
+        res.writeHead(200, {
+          'Content-Type': format === 'ris' ? 'application/x-research-info-systems; charset=utf-8' : 'application/x-bibtex; charset=utf-8',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(exported.fileName)}`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(exported.content);
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/citations/import') {
+        const { library: lib, store } = ensureAgent();
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as { content?: string; format?: 'bib' | 'ris' };
+        const result = lib.importCitationMetadata(body.content ?? '', body.format);
+        sendJson(res, 200, { ...result, projects: store.listWorkspaceTree() });
+        return true;
+      }
+
+      if (req.method === 'GET' && path === '/api/web/library/zotero/detect') {
+        sendJson(res, 200, { dirs: detectDefaultZoteroDirs() });
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/zotero/inspect') {
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as { zoteroDir?: string };
+        if (!body.zoteroDir?.trim()) {
+          sendJson(res, 400, { error: '请提供本机 Zotero 数据目录路径' });
+          return true;
+        }
+        sendJson(res, 200, inspectZoteroLibrary(body.zoteroDir.trim()));
+        return true;
+      }
+
+      if (req.method === 'POST' && path === '/api/web/library/zotero/import') {
+        const { library: lib, store } = ensureAgent();
+        const body = JSON.parse((await readBody(req)).toString('utf8')) as {
+          zoteroDir?: string;
+          itemKeys?: string[];
+          collectionKey?: string;
+          preserveCollections?: boolean;
+        };
+        if (!body.zoteroDir?.trim()) {
+          sendJson(res, 400, { error: '请提供本机 Zotero 数据目录路径' });
+          return true;
+        }
+        const summary = await importFromZotero(lib, body.zoteroDir.trim(), {
+          itemKeys: body.itemKeys,
+          collectionKey: body.collectionKey,
+          preserveCollections: body.preserveCollections,
+        });
+        sendJson(res, 200, {
+          ...summary,
+          projects: store.listWorkspaceTree(),
+          collections: store.listCollections(),
+        });
         return true;
       }
 

@@ -1,24 +1,38 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   annotationSpanOn,
+  exportGlossaryToCsv,
+  exportGlossaryToJson,
   isTranslatable,
+  normalizeTranslationConfig,
+  parseGlossaryImport,
   segmentText,
   segmentsText,
   type Annotation,
   type AnnotationColor,
+  type GlobalGlossaryEntry,
 } from '@babelpaper/core';
 import { annotationsToMarkdown, useAnnotationStore } from '../store/annotationStore';
 import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore, useEngine } from '../store/documentStore';
 import { useUiStore, type RightTab } from '../store/uiStore';
 import { useSettingsStore } from '../store/settingsStore';
+import type { VectorIndexStatus } from '@babelpaper/engine';
 import {
+  controlVectorIndex,
+  deleteGlobalGlossaryEntry,
   exportDocumentPdf,
+  exportGlobalGlossaryUrl,
   fetchDocStats,
+  fetchVectorIndexStatus,
   hasEngineApi,
+  importGlobalGlossaryText,
   isWebDevServer,
+  listGlobalGlossary,
   resetWebEngineCache,
+  transcribeDocPage,
   translateDocPages,
+  upsertGlobalGlossary,
   type WebDocStats,
 } from '../platform';
 import { goto } from '../controllers/navigation';
@@ -65,6 +79,7 @@ export function RightPanel() {
 const ARTIFACT_KIND_TAG: Record<string, string> = {
   summary: '摘要',
   table: '表格',
+  comparison: '跨文献对比',
   glossary: '术语',
   notes: '笔记',
   analysis: '解析',
@@ -94,23 +109,28 @@ function InspectorOverview() {
   const [exportOnlyTranslated, setExportOnlyTranslated] = useState(true);
   const [exportingPdf, setExportingPdf] = useState<'target' | 'bilingual' | null>(null);
   const [docStats, setDocStats] = useState<WebDocStats | null>(null);
+  const [vecStatus, setVecStatus] = useState<VectorIndexStatus | null>(null);
+  const [vecBusy, setVecBusy] = useState(false);
 
   const docId = doc?.docId ?? null;
   useEffect(() => {
     if (!docId || !hasEngineApi) {
       setDocStats(null);
+      setVecStatus(null);
       return;
     }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
-      const next = await fetchDocStats(docId).catch(() => null);
+      const [next, vec] = await Promise.all([
+        fetchDocStats(docId).catch(() => null),
+        fetchVectorIndexStatus(docId).catch(() => null),
+      ]);
       if (cancelled) return;
-      if (next) {
-        setDocStats(next);
-        if (next.indexedPages < next.pageCount) {
-          timer = setTimeout(() => void poll(), 1200);
-        }
+      if (next) setDocStats(next);
+      if (vec) setVecStatus(vec);
+      if ((next && next.indexedPages < next.pageCount) || vec?.state === 'running') {
+        timer = setTimeout(() => void poll(), 1000);
       }
     };
     void poll();
@@ -118,7 +138,7 @@ function InspectorOverview() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [docId]);
+  }, [docId, settings.embedding]);
 
   if (!doc) return <p className="panel-empty">打开文档后可查看概览、后台任务与产物。</p>;
 
@@ -296,6 +316,31 @@ function InspectorOverview() {
             <button type="button" className="btn" disabled={busy} onClick={() => setConfirmAll(true)}>
               翻译全文
             </button>
+            {hasEngineApi && (
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={busy}
+                title="对扫描页或公式字形异常页调用当前视觉模型按需 OCR 转录并写入译文/检索索引"
+                onClick={async () => {
+                  if (!docId) return;
+                  setBusy(true);
+                  setActionNote(`正在使用视觉模型转录第 ${currentPage + 1} 页…`);
+                  try {
+                    const res = await transcribeDocPage(docId, currentPage, { autoTranslate: true });
+                    setActionNote(
+                      `第 ${currentPage + 1} 页转录完成（${res.blockCount} 块${res.translatedQueued ? `，已开始翻译 ${res.translatedQueued} 段` : ''}）`,
+                    );
+                  } catch (err) {
+                    setActionNote(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                视觉转录本页
+              </button>
+            )}
             {isWebDevServer && (
               <button
                 type="button"
@@ -360,6 +405,144 @@ function InspectorOverview() {
           {actionNote && <p className="ov-note">{actionNote}</p>}
         </div>
       </section>
+
+      {hasEngineApi && vecStatus && (
+        <section className="ov-section">
+          <div className="ov-title">
+            <span>语义向量索引</span>
+            <span className="ov-badge">
+              {vecStatus.embeddedPages}/{vecStatus.totalPages} 页
+            </span>
+          </div>
+          <div className="ov-actions">
+            {!vecStatus.enabled ? (
+              <p className="ov-empty" style={{ margin: 0 }}>
+                未启用向量模型 · 可在「设置 → 检索与联网」开启本地 ONNX 或 HTTP Embedding。
+              </p>
+            ) : (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--ink-2)' }}>
+                  <span>{vecStatus.model}</span>
+                  <span>
+                    {vecStatus.state === 'running'
+                      ? '后台建库中…'
+                      : vecStatus.state === 'done'
+                        ? '已全量建库'
+                        : vecStatus.state === 'error'
+                          ? '构建出错'
+                          : '待构建'}
+                  </span>
+                </div>
+                <div style={{ height: 5, borderRadius: 4, background: 'var(--border)', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${vecStatus.totalPages > 0 ? Math.min(100, Math.round((vecStatus.embeddedPages / vecStatus.totalPages) * 100)) : 0}%`,
+                      height: '100%',
+                      background: 'var(--accent)',
+                      transition: 'width 200ms ease',
+                    }}
+                  />
+                </div>
+                {vecStatus.error && <p className="memory-error" style={{ margin: 0 }}>{vecStatus.error}</p>}
+                <div className="ov-actions-row">
+                  {vecStatus.state === 'running' ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={vecBusy}
+                      onClick={async () => {
+                        if (!docId) return;
+                        setVecBusy(true);
+                        try {
+                          setVecStatus(await controlVectorIndex(docId, 'cancel'));
+                        } finally {
+                          setVecBusy(false);
+                        }
+                      }}
+                    >
+                      停止建库
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={vecBusy || (vecStatus.totalPages > 0 && vecStatus.embeddedPages >= vecStatus.totalPages)}
+                        onClick={async () => {
+                          if (!docId) return;
+                          setVecBusy(true);
+                          try {
+                            const next = await controlVectorIndex(docId, 'start');
+                            setVecStatus(next);
+                            const pollRunning = async () => {
+                              const latest = await fetchVectorIndexStatus(docId).catch(() => null);
+                              if (!latest) return;
+                              setVecStatus(latest);
+                              if (latest.state === 'running') setTimeout(() => void pollRunning(), 900);
+                            };
+                            setTimeout(() => void pollRunning(), 800);
+                          } catch (err) {
+                            setActionNote(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setVecBusy(false);
+                          }
+                        }}
+                      >
+                        全量向量建库
+                      </button>
+                      {vecStatus.embeddedPages > 0 && (
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          disabled={vecBusy}
+                          onClick={async () => {
+                            if (!docId) return;
+                            setVecBusy(true);
+                            try {
+                              setVecStatus(await controlVectorIndex(docId, 'rebuild'));
+                              const pollRunning = async () => {
+                                const latest = await fetchVectorIndexStatus(docId).catch(() => null);
+                                if (!latest) return;
+                                setVecStatus(latest);
+                                if (latest.state === 'running') setTimeout(() => void pollRunning(), 900);
+                              };
+                              setTimeout(() => void pollRunning(), 800);
+                            } catch (err) {
+                              setActionNote(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setVecBusy(false);
+                            }
+                          }}
+                        >
+                          重建
+                        </button>
+                      )}
+                      {vecStatus.embeddedPages > 0 && (
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          disabled={vecBusy}
+                          onClick={async () => {
+                            if (!docId) return;
+                            setVecBusy(true);
+                            try {
+                              setVecStatus(await controlVectorIndex(docId, 'clear'));
+                            } finally {
+                              setVecBusy(false);
+                            }
+                          }}
+                        >
+                          清空
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      )}
 
       <section className="ov-section">
         <div className="ov-title">
@@ -600,41 +783,281 @@ function VisualReviewDetails() {
 function Glossary() {
   const entries = useDocumentStore((s) => s.glossary);
   const docId = useDocumentStore((s) => s.doc?.docId);
+  const targetLang = useSettingsStore((s) => normalizeTranslationConfig(s.settings.translation).targetLang);
   const engine = useEngine();
+  const [scope, setScope] = useState<'doc' | 'global'>('doc');
+  const [globalEntries, setGlobalEntries] = useState<GlobalGlossaryEntry[]>([]);
   const [source, setSource] = useState('');
   const [target, setTarget] = useState('');
+  const [domain, setDomain] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
-  return <div className="glossary-panel">
-    <p className="muted small">术语用于新启动的翻译。已有译文可点击“重新翻译”应用新译法。</p>
-    {!engine.saveGlossaryEntry ? <p>术语编辑需要桌面引擎。</p> : <form onSubmit={async (e) => {
-      e.preventDefault();
-      if (!docId) return;
-      setSaving(true);
-      try {
-        await engine.saveGlossaryEntry!(docId, { id: editing ?? crypto.randomUUID(), source, target });
-        setSource(''); setTarget(''); setEditing(null); setError('');
-      } catch (failure) { setError(String(failure)); }
-      finally { setSaving(false); }
-    }}>
-      <label>原文术语<input required maxLength={200} value={source} onChange={(e) => setSource(e.target.value)} /></label>
-      <label>固定译法<input required maxLength={200} value={target} onChange={(e) => setTarget(e.target.value)} /></label>
-      <button className="btn primary" disabled={saving}>{editing ? '保存修改' : '添加术语'}</button>
-      {editing && <button type="button" className="link-btn" onClick={() => { setEditing(null); setSource(''); setTarget(''); }}>取消</button>}
-    </form>}
-    {error && <p role="alert" className="memory-error">{error}</p>}
-    <ul className="glossary-list">{entries.map((entry) => <li key={entry.id}>
-      <button className="glossary-term" onClick={() => { setEditing(entry.id); setSource(entry.source); setTarget(entry.target); }}>
-        <strong>{entry.source}</strong><span>{entry.target}</span>
-      </button>
-      <button className="icon-btn" aria-label={`删除术语 ${entry.source}`} onClick={async () => {
-        if (!docId) return;
-        try { await engine.deleteGlossaryEntry?.(docId, entry.id); setError(''); }
-        catch (failure) { setError(String(failure)); }
-      }}><IconTrash /></button>
-    </li>)}</ul>
-  </div>;
+  const importRef = useRef<HTMLInputElement>(null);
+
+  const loadGlobal = useCallback(async () => {
+    if (!hasEngineApi) return;
+    const res = await listGlobalGlossary({ targetLang });
+    setGlobalEntries(res.entries);
+  }, [targetLang]);
+
+  useEffect(() => {
+    void loadGlobal();
+  }, [loadGlobal]);
+
+  const downloadBlob = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      const text = await file.text();
+      const lower = file.name.toLowerCase();
+      const format = lower.endsWith('.json') ? 'json' : lower.endsWith('.tsv') ? 'tsv' : 'csv';
+      if (scope === 'global') {
+        const res = await importGlobalGlossaryText({ importText: text, format, targetLang });
+        setNotice(`全局词库导入：新增 ${res.added}、更新 ${res.updated}`);
+        await loadGlobal();
+      } else {
+        if (!docId || !engine.saveGlossaryEntry) throw new Error('当前文档未就绪');
+        const parsed = parseGlossaryImport(text, format);
+        let imported = 0;
+        const existingBySrc = new Map(entries.map((it) => [it.source.toLowerCase(), it.id]));
+        for (const item of parsed.entries) {
+          await engine.saveGlossaryEntry(docId, {
+            id: existingBySrc.get(item.source.toLowerCase()) ?? crypto.randomUUID(),
+            source: item.source,
+            target: item.target,
+          });
+          imported++;
+        }
+        setNotice(`已导入 ${imported} 条本文档术语`);
+      }
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="glossary-panel">
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 8 }}>
+        <div className="st-seg-pills">
+          <button
+            type="button"
+            className={`st-seg-btn${scope === 'doc' ? ' on' : ''}`}
+            onClick={() => { setScope('doc'); setEditing(null); setSource(''); setTarget(''); setError(''); }}
+          >
+            本文档 ({entries.length})
+          </button>
+          {hasEngineApi && (
+            <button
+              type="button"
+              className={`st-seg-btn${scope === 'global' ? ' on' : ''}`}
+              onClick={() => { setScope('global'); setEditing(null); setSource(''); setTarget(''); setError(''); }}
+            >
+              全局共享 ({globalEntries.length})
+            </button>
+          )}
+        </div>
+        <div style={{ display: 'flex', gap: 4 }}>
+          <input ref={importRef} type="file" accept=".csv,.tsv,.json,.txt" style={{ display: 'none' }} onChange={(e) => void handleImportFile(e)} />
+          <button type="button" className="link-btn" disabled={saving} onClick={() => importRef.current?.click()}>
+            导入
+          </button>
+          {scope === 'global' ? (
+            <a className="link-btn" href={exportGlobalGlossaryUrl('csv')} download="babelpaper-glossary.csv">
+              导出 CSV
+            </a>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="link-btn"
+                disabled={entries.length === 0}
+                onClick={() => downloadBlob(exportGlossaryToCsv(entries), 'doc-glossary.csv', 'text/csv;charset=utf-8')}
+              >
+                CSV
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                disabled={entries.length === 0}
+                onClick={() => downloadBlob(exportGlossaryToJson(entries), 'doc-glossary.json', 'application/json;charset=utf-8')}
+              >
+                JSON
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <p className="muted small">
+        {scope === 'doc'
+          ? '本文档术语优先于全局术语；已有译文可点击“重译此段”应用新译法。'
+          : '全局术语自动应用于所有文档翻译，可在设置中统一管理全部语言与领域。'}
+      </p>
+
+      {scope === 'doc' ? (
+        !engine.saveGlossaryEntry ? (
+          <p>术语编辑需要桌面引擎。</p>
+        ) : (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!docId) return;
+              setSaving(true);
+              try {
+                await engine.saveGlossaryEntry!(docId, { id: editing ?? crypto.randomUUID(), source, target });
+                setSource('');
+                setTarget('');
+                setEditing(null);
+                setError('');
+              } catch (failure) {
+                setError(String(failure));
+              } finally {
+                setSaving(false);
+              }
+            }}
+          >
+            <label>原文术语<input required maxLength={200} value={source} onChange={(e) => setSource(e.target.value)} /></label>
+            <label>固定译法<input required maxLength={200} value={target} onChange={(e) => setTarget(e.target.value)} /></label>
+            <button className="btn primary" disabled={saving}>{editing ? '保存修改' : '添加本文档术语'}</button>
+            {editing && (
+              <button type="button" className="link-btn" onClick={() => { setEditing(null); setSource(''); setTarget(''); }}>
+                取消
+              </button>
+            )}
+          </form>
+        )
+      ) : (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setSaving(true);
+            try {
+              await upsertGlobalGlossary({
+                id: editing ?? undefined,
+                source,
+                target,
+                domain: domain.trim() || undefined,
+                targetLang,
+              });
+              setSource('');
+              setTarget('');
+              setDomain('');
+              setEditing(null);
+              setError('');
+              setNotice('已保存到全局术语库');
+              await loadGlobal();
+            } catch (failure) {
+              setError(failure instanceof Error ? failure.message : String(failure));
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          <label>原文术语<input required maxLength={200} value={source} onChange={(e) => setSource(e.target.value)} /></label>
+          <label>固定译法<input required maxLength={200} value={target} onChange={(e) => setTarget(e.target.value)} /></label>
+          <label>领域标签（可选）<input maxLength={80} placeholder="例如 AI / 芯片 / 金融" value={domain} onChange={(e) => setDomain(e.target.value)} /></label>
+          <button className="btn primary" disabled={saving}>{editing ? '保存修改' : '添加全局术语'}</button>
+          {editing && (
+            <button type="button" className="link-btn" onClick={() => { setEditing(null); setSource(''); setTarget(''); setDomain(''); }}>
+              取消
+            </button>
+          )}
+        </form>
+      )}
+
+      {notice && <p className="muted small" style={{ color: 'var(--accent)' }}>{notice}</p>}
+      {error && <p role="alert" className="memory-error">{error}</p>}
+
+      {scope === 'doc' ? (
+        <ul className="glossary-list">
+          {entries.map((entry) => (
+            <li key={entry.id}>
+              <button className="glossary-term" onClick={() => { setEditing(entry.id); setSource(entry.source); setTarget(entry.target); }}>
+                <strong>{entry.source}</strong><span>{entry.target}</span>
+              </button>
+              {hasEngineApi && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  title="同步到全局共享术语库"
+                  style={{ fontSize: 11, whiteSpace: 'nowrap' }}
+                  onClick={async () => {
+                    try {
+                      await upsertGlobalGlossary({ source: entry.source, target: entry.target, targetLang });
+                      setNotice(`已同步「${entry.source}」到全局术语库`);
+                      await loadGlobal();
+                    } catch (failure) {
+                      setError(failure instanceof Error ? failure.message : String(failure));
+                    }
+                  }}
+                >
+                  升全局
+                </button>
+              )}
+              <button
+                className="icon-btn"
+                aria-label={`删除术语 ${entry.source}`}
+                onClick={async () => {
+                  if (!docId) return;
+                  try { await engine.deleteGlossaryEntry?.(docId, entry.id); setError(''); }
+                  catch (failure) { setError(String(failure)); }
+                }}
+              >
+                <IconTrash />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <ul className="glossary-list">
+          {globalEntries.map((entry) => (
+            <li key={entry.id}>
+              <button
+                className="glossary-term"
+                onClick={() => {
+                  setEditing(entry.id);
+                  setSource(entry.source);
+                  setTarget(entry.target);
+                  setDomain(entry.domain ?? '');
+                }}
+              >
+                <strong>{entry.source}</strong>
+                <span>{entry.target}{entry.domain ? ` · [${entry.domain}]` : ''}</span>
+              </button>
+              <button
+                className="icon-btn"
+                aria-label={`删除全局术语 ${entry.source}`}
+                onClick={async () => {
+                  await deleteGlobalGlossaryEntry(entry.id);
+                  await loadGlobal();
+                }}
+              >
+                <IconTrash />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 function Details() {

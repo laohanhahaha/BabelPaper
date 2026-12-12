@@ -13,6 +13,7 @@ import type { HostMessage } from '../engine/main';
 import { getApiKey, loadSettings } from './settings';
 import { renderEvidence } from './evidenceRenderer';
 import type { EvidenceRenderInput } from '@babelpaper/core';
+import { normalizeTranslationConfig } from '@babelpaper/core';
 
 import { DEFAULT_SEARCH_SETTINGS, type EngineApiInfo } from '../shared/ipc';
 import {
@@ -63,7 +64,7 @@ export function getActiveLibraryDir(): string {
 }
 
 function currentConfigPayload(): { config: EngineConfig; embedding: ResolvedEmbeddingRuntimeConfig | null } {
-  const { model, search, embedding } = loadSettings();
+  const { model, translation, search, embedding } = loadSettings();
   const resolved = resolveActiveModelConfig(model);
   const apiKey = getApiKey(resolved.keyScope);
   const mergedSearch = { ...DEFAULT_SEARCH_SETTINGS, ...search };
@@ -103,6 +104,7 @@ function currentConfigPayload(): { config: EngineConfig; embedding: ResolvedEmbe
       sourceRepairEnabled: !!model.sourceLayoutRepair,
       visualReviewEnabled: model.visualReview ?? true,
       concurrency: model.concurrency,
+      translationConfig: normalizeTranslationConfig(translation),
       searchConfig: {
         webProvider: mergedSearch.webProvider,
         literatureSources: mergedSearch.literatureSources,
@@ -143,6 +145,7 @@ function start(): UtilityProcess {
     type: 'init',
     projectsDir: join(app.getPath('userData'), 'projects'),
     libraryDir: getActiveLibraryDir(),
+    onnxCacheDir: join(app.getPath('userData'), 'models', 'onnx'),
     fakeModel,
   });
   const payload = currentConfigPayload();

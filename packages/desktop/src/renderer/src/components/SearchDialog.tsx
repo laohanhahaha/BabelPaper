@@ -199,6 +199,7 @@ function SearchDialogInner({ onClose }: { onClose: () => void }) {
                   <div className="cmd-search-meta">
                     <span>跨文档命中 {libResult.matches.length} 处</span>
                     <span className="muted small">
+                      {libResult.usedVector ? `语义混合（${libResult.vectorDocs ?? 0} 篇向量库） · ` : ''}
                       已检索 {libResult.indexedDocs}/{libResult.totalDocs} 篇已建索引文档
                     </span>
                   </div>
@@ -215,6 +216,8 @@ function SearchDialogInner({ onClose }: { onClose: () => void }) {
                             <span className="search-hit-heading" style={{ fontWeight: 600 }}>
                               {m.title}
                             </span>
+                            {m.matchedVia === 'hybrid' && <span className="md-cite">混合</span>}
+                            {m.matchedVia === 'vector' && <span className="md-cite">语义</span>}
                             {m.heading && <span className="muted small">· {m.heading}</span>}
                             <span className="muted small">{m.matchCount} 处匹配</span>
                           </span>

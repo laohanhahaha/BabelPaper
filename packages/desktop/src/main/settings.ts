@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { normalizeModelExecutionLimits, normalizeContextWindowTokens } from '@babelpaper/core';
+import { normalizeModelExecutionLimits, normalizeContextWindowTokens, normalizeTranslationConfig } from '@babelpaper/core';
 import {
   DEFAULT_DARK_BRIGHTNESS,
   DEFAULT_EMBEDDING_SETTINGS,
@@ -46,6 +46,7 @@ export function loadSettings(): AppSettings {
     ...DEFAULT_SETTINGS,
     ...stored,
     model: withoutBudget({ ...DEFAULT_SETTINGS.model, ...stored.model }),
+    translation: normalizeTranslationConfig(stored.translation),
     search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
     embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
     libraryDir,
@@ -59,6 +60,7 @@ export function saveSettings(settings: AppSettings): void {
   writeJson(settingsPath(), {
     ...settings,
     model: withoutBudget(settings.model),
+    translation: normalizeTranslationConfig(settings.translation),
     search: { ...DEFAULT_SEARCH_SETTINGS, ...settings.search },
     embedding: normalizeEmbeddingSettings(settings.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
     libraryDir,

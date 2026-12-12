@@ -1,10 +1,21 @@
 import type { Block, BlockKind, PageInfo, PageQuality } from '@babelpaper/core';
 import { suspiciousPreservedText } from './coverage';
+import { inspectPageGlyphHealth } from '../analysis/glyphHealth';
 
 export function assessSourcePage(page: PageInfo, blocks: readonly Block[]): PageQuality {
   const text = blocks.filter((b) => b.sourceText.trim().length > 0);
-  if (!text.length) return { state: 'unsupported', reasons: ['页面没有可用的原生文本层，保留原页阅读'] };
+  if (!text.length) return { state: 'unsupported', reasons: ['页面没有可用的原生文本层，可使用视觉模型按需转录或保留原页阅读'] };
+  const glyphHealth = inspectPageGlyphHealth(blocks);
+  if (glyphHealth.corrupted && glyphHealth.badRatio >= 0.25) {
+    return {
+      state: 'unsupported',
+      reasons: [`原生文本层字形编码严重损坏（${glyphHealth.badGlyphs} 个异常字形），建议使用视觉模型按需转录本页`],
+    };
+  }
   const reasons: string[] = [];
+  if (glyphHealth.corrupted) {
+    reasons.push(`检测到 ${glyphHealth.badGlyphs} 个异常字形（公式/特殊字体编码损坏），可使用视觉模型转录修复`);
+  }
   if (blocks.some(suspiciousPreservedText)) reasons.push('疑似正文被归为作者或页眉页脚，可能跳过翻译');
   if (blocks.some((b) => b.bbox.some((v) => !Number.isFinite(v)) || b.bbox[2] <= b.bbox[0] || b.bbox[3] <= b.bbox[1] ||
     b.bbox[0] < -2 || b.bbox[1] < -2 || b.bbox[2] > page.width + 2 || b.bbox[3] > page.height + 2)) reasons.push('块边界超出页面');
