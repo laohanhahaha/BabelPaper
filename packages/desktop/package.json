@@ -2,6 +2,13 @@
   "name": "@babelpaper/desktop",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "author": "laohanhahaha",
+  "homepage": "https://github.com/laohanhahaha/BabelPaper",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/laohanhahaha/BabelPaper.git"
+  },
   "description": "BabelPaper — structure-preserving AI paper translator",
   "main": "out/main/index.js",
   "scripts": {
@@ -21,7 +28,9 @@
     "package:mac": "electron-builder --config electron-builder.cjs --mac --publish never",
     "package:linux": "electron-builder --config electron-builder.cjs --linux --publish never",
     "prepackage:dir": "node scripts/create-icon.mjs",
-    "prepackage:win": "node scripts/create-icon.mjs"
+    "prepackage:win": "node scripts/create-icon.mjs",
+    "prepackage:mac": "node scripts/create-icon.mjs",
+    "prepackage:linux": "node scripts/create-icon.mjs"
   },
   "dependencies": {
     "@babelpaper/core": "workspace:*",

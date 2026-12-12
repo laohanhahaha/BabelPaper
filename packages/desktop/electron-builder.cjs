@@ -21,6 +21,7 @@ module.exports = {
   win: { target: [{ target: 'nsis', arch: ['x64'] }], icon: 'build/icon.ico', signExecutable: false },
   mac: {
     category: 'public.app-category.productivity',
+    icon: 'build/icon.png',
     target: [
       { target: 'dmg', arch: ['arm64', 'x64'] },
       { target: 'zip', arch: ['arm64', 'x64'] },
@@ -30,6 +31,7 @@ module.exports = {
   },
   linux: {
     category: 'Office',
+    icon: 'build/icon.png',
     target: [
       { target: 'AppImage', arch: ['x64'] },
       { target: 'deb', arch: ['x64'] },
@@ -42,5 +44,10 @@ module.exports = {
   nsis: { oneClick: false, perMachine: false, allowElevation: false,
     allowToChangeInstallationDirectory: true, createDesktopShortcut: true,
     createStartMenuShortcut: true, deleteAppDataOnUninstall: false, runAfterFinish: false },
-  publish: feed ? [{ provider: 'generic', url: feed }] : null,
+  publish:
+    process.env.BABEL_DISABLE_UPDATE_FEED === '1'
+      ? null
+      : feed
+        ? [{ provider: 'generic', url: feed }]
+        : [{ provider: 'github', owner: 'laohanhahaha', repo: 'BabelPaper', releaseType: 'release' }],
 };

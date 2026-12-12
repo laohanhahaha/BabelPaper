@@ -15,17 +15,21 @@ import {
   type PdfExportRequest,
   type ProviderId,
 } from '../shared/ipc';
-import { resolveEmbeddingRuntimeConfig } from '../shared/providerResolution';
+import { resolveActiveModelConfig, resolveEmbeddingRuntimeConfig } from '../shared/providerResolution';
+import { buildDiagnosticZipBuffer, installProcessErrorHooks } from './diagnosticLogger';
 import { apiKeyStatus, clearApiKey, getApiKey, loadSettings, saveSettings, setApiKey } from './settings';
 import {
   connectRenderer,
   getActiveLibraryDir,
   getDefaultLibraryDir,
   getEngineApiInfo,
+  getLogsDir,
+  getMainLogger,
   reconfigureEngine,
   restartEngine,
   startEngine,
   stopEngine,
+  syncHostAndEngineProxy,
 } from './engineHost';
 import { executeLibraryRelocation, inspectLibraryDirectory } from './libraryRelocate';
 import {
@@ -258,13 +262,19 @@ function createWindow(): BrowserWindow {
   }
 
   scheduleScreenshot(win);
+  win.webContents.on('render-process-gone', (_event, details) => {
+    getMainLogger().error('renderer', 'render-process-gone:', details);
+    if (process.env.BABEL_DEBUG && !app.isPackaged) console.log('[renderer gone]', details);
+  });
+  win.webContents.on('did-fail-load', (_event, code, description, url) => {
+    getMainLogger().error('renderer', `did-fail-load (${code}): ${description} ${url}`);
+    if (process.env.BABEL_DEBUG && !app.isPackaged) console.log('[load failed]', code, description, url);
+  });
   if (process.env.BABEL_DEBUG && !app.isPackaged) {
     // Development aid: mirror renderer console output into the terminal.
     win.webContents.on('console-message', (event) => {
       console.log(`[renderer:${event.level}] ${event.message} (${event.sourceId}:${event.lineNumber})`);
     });
-    win.webContents.on('render-process-gone', (_event, details) => console.log('[renderer gone]', details));
-    win.webContents.on('did-fail-load', (_event, code, description, url) => console.log('[load failed]', code, description, url));
   }
   return win;
 }
@@ -382,6 +392,7 @@ function registerIpc(): void {
   ipcMain.handle('models:fetch', async (_event, input: { provider: ProviderId; baseUrl: string; keyScope?: string }) => {
     const apiKey = getApiKey(input.keyScope || input.provider);
     if (!apiKey) throw new Error('请先保存当前提供商的 API Key 再获取模型列表');
+    await syncHostAndEngineProxy();
     return fetchProviderModels({
       provider: input.provider,
       baseUrl: input.baseUrl,
@@ -395,6 +406,7 @@ function registerIpc(): void {
     if (!runtime) {
       throw new Error('请填写完整的 Embedding 接口地址、模型名以及所需 API Key');
     }
+    await syncHostAndEngineProxy();
     const startedAt = Date.now();
     const provider =
       runtime.protocol === 'local-onnx'
@@ -563,6 +575,34 @@ function registerIpc(): void {
   // The renderer asks for a port at startup and again after an engine restart or reload.
   ipcMain.on('engine:connect', (event) => connectRenderer(event.sender));
   ipcMain.handle('engine:api', () => getEngineApiInfo());
+  ipcMain.handle('diagnostics:export', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const saveOpts: Electron.SaveDialogOptions = {
+      title: '导出脱敏诊断日志包',
+      defaultPath: `babelpaper-diagnostics-${stamp}.zip`,
+      filters: [{ name: 'ZIP 归档', extensions: ['zip'] }],
+    };
+    const picked = win ? await dialog.showSaveDialog(win, saveOpts) : await dialog.showSaveDialog(saveOpts);
+    if (picked.canceled || !picked.filePath) return { canceled: true };
+
+    const settings = loadSettings();
+    const resolvedModel = resolveActiveModelConfig(settings.model);
+    getMainLogger().info('diagnostics', 'Exporting diagnostic zip bundle');
+    const zipBuffer = buildDiagnosticZipBuffer({
+      logsDir: getLogsDir(),
+      summary: {
+        appVersion: app.getVersion(),
+        proxyMode: settings.proxy?.mode ?? 'system',
+        activeProviderProtocol: resolvedModel.provider,
+        embeddingProtocol: settings.embedding?.protocol ?? 'openai',
+        embeddingEnabled: Boolean(settings.embedding?.enabled),
+        customLibraryDir: Boolean(settings.libraryDir?.trim()),
+      },
+    });
+    await writeFile(picked.filePath, zipBuffer);
+    return { saved: true, path: picked.filePath };
+  });
 }
 
 if (hasSingleInstanceLock) {
@@ -587,6 +627,9 @@ if (hasSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    const logger = getMainLogger();
+    installProcessErrorHooks(logger, 'main');
+    logger.info('boot', `BabelPaper v${app.getVersion()} starting on ${process.platform}-${process.arch}`);
     if (benchmark && process.env.BABEL_STARTUP_TRACE) {
       void contentTracing.startRecording({ included_categories: ['devtools.timeline', 'blink.user_timing', 'v8'] }).then(() => {
         setTimeout(() => { void contentTracing.stopRecording(resolve(process.env.BABEL_STARTUP_TRACE!)); }, 5000);

@@ -10,6 +10,13 @@ import {
   type RenderedEvidence,
   type TranslationConfig,
 } from '@babelpaper/core';
+import {
+  DEFAULT_PROXY_SETTINGS,
+  type ProxyMode,
+  type ProxySettings,
+} from './proxyConfig';
+
+export { DEFAULT_PROXY_SETTINGS, type ProxyMode, type ProxySettings };
 
 export interface EvidenceViewApi {
   input(): Promise<EvidenceRenderInput>;
@@ -212,6 +219,7 @@ export interface AppSettings {
   translation?: TranslationConfig;
   search?: SearchSettings;
   embedding?: EmbeddingSettings;
+  proxy?: ProxySettings;
   /** Optional custom Managed Library root directory (empty = default `<userData>/library`). */
   libraryDir?: string;
   theme: 'light' | 'dark' | 'system';
@@ -256,6 +264,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   search: { ...DEFAULT_SEARCH_SETTINGS },
   translation: { ...DEFAULT_TRANSLATION_CONFIG },
   embedding: { ...DEFAULT_EMBEDDING_SETTINGS },
+  proxy: { ...DEFAULT_PROXY_SETTINGS },
   theme: 'system',
   paperTone: 'matte',
   lightBrightness: DEFAULT_LIGHT_BRIGHTNESS,
@@ -297,6 +306,8 @@ export interface BabelApi {
   relocateLibrary?(input: LibraryRelocateRequest): Promise<LibraryRelocateResult>;
   /** Renders translated/bilingual document HTML via Electron `printToPDF` and saves a real A4 PDF to disk. */
   exportTranslatedPdf?(input: PdfExportRequest): Promise<PdfExportResult>;
+  /** Exports redacted main + engine rolling logs and sanitized environment info as a `.zip` bundle. */
+  exportDiagnosticLogs?(): Promise<{ saved?: boolean; canceled?: boolean; path?: string }>;
   /** Synchronizes native Windows/Linux titleBarOverlay colors with the live eye-care dimmer veil. */
   syncTitleBarOverlay?(input: { dark: boolean; paperTone: PaperTone; dimOpacity: number }): void;
   getUpdateStatus(): Promise<UpdateStatus>;

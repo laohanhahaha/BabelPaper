@@ -1,0 +1,24 @@
+name: Bug 反馈 / Bug Report
+description: 反馈崩溃、解析排版异常或模型连接问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      placeholder: 请简述遇到的问题及复现步骤…
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 系统与版本
+      placeholder: 例如 Windows 11 x64 · BabelPaper v0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断日志（可选，推荐附上）
+      description: 可在「设置 → 快捷键与关于 → 导出诊断日志」一键生成已自动脱敏 API Key 的诊断包并拖入此处。

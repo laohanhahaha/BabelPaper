@@ -22,6 +22,7 @@ import {
   DEFAULT_DARK_BRIGHTNESS,
   DEFAULT_EMBEDDING_SETTINGS,
   DEFAULT_LIGHT_BRIGHTNESS,
+  DEFAULT_PROXY_SETTINGS,
   DEFAULT_SEARCH_SETTINGS,
   MAX_BRIGHTNESS,
   MIN_BRIGHTNESS,
@@ -37,12 +38,15 @@ import {
   type PaperTone,
   type ProviderId,
   type ProviderProfile,
+  type ProxyMode,
+  type ProxySettings,
   type RemoteModelInfo,
   type SavedModelEntry,
   type SearchSettings,
   type UpdateStatus,
   type WebSearchProviderId,
 } from '../../../shared/ipc';
+import { normalizeProxySettings } from '../../../shared/proxyConfig';
 import { EMBEDDING_KEY_SCOPE, normalizeEmbeddingSettings } from '../../../shared/providerResolution';
 import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
@@ -346,6 +350,7 @@ function initialDraftFromStored(stored: AppSettings): AppSettings {
     translation: normalizeTranslationConfig(stored.translation ?? DEFAULT_TRANSLATION_CONFIG),
     search: normalizeSearchSettings(stored.search),
     embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
+    proxy: normalizeProxySettings(stored.proxy ?? DEFAULT_PROXY_SETTINGS),
   };
 }
 
@@ -455,6 +460,23 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
       ...d,
       embedding: { ...normalizeEmbeddingSettings(d.embedding), ...patch },
     }));
+  };
+
+  const setProxy = (patch: Partial<ProxySettings>) => {
+    setDraft((d) => {
+      const current = d.proxy ?? DEFAULT_PROXY_SETTINGS;
+      const nextMode: ProxyMode = patch.mode ?? current.mode;
+      const nextUrl =
+        patch.url !== undefined
+          ? patch.url
+          : nextMode === 'custom' && !current.url.trim()
+            ? 'http://127.0.0.1:7890'
+            : current.url;
+      return {
+        ...d,
+        proxy: { mode: nextMode, url: nextUrl },
+      };
+    });
   };
 
   const updateProfile = (profileId: string, updater: (prev: ProviderProfile) => ProviderProfile) => {
@@ -746,6 +768,8 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
   const storedNormalizedSearch = useMemo(() => normalizeSearchSettings(stored.search), [stored.search]);
   const normalizedNextEmbedding = useMemo(() => normalizeEmbeddingSettings(draft.embedding), [draft.embedding]);
   const storedNormalizedEmbedding = useMemo(() => normalizeEmbeddingSettings(stored.embedding), [stored.embedding]);
+  const normalizedNextProxy = useMemo(() => normalizeProxySettings(draft.proxy), [draft.proxy]);
+  const storedNormalizedProxy = useMemo(() => normalizeProxySettings(stored.proxy), [stored.proxy]);
 
   const modelDirty = useMemo(
     () => JSON.stringify(normalizedNextModel) !== JSON.stringify(storedNormalizedModel),
@@ -763,7 +787,11 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
     () => JSON.stringify(normalizedNextEmbedding) !== JSON.stringify(storedNormalizedEmbedding),
     [normalizedNextEmbedding, storedNormalizedEmbedding],
   );
-  const hasUnsavedChanges = modelDirty || translationDirty || searchDirty || embeddingDirty;
+  const proxyDirty = useMemo(
+    () => JSON.stringify(normalizedNextProxy) !== JSON.stringify(storedNormalizedProxy),
+    [normalizedNextProxy, storedNormalizedProxy],
+  );
+  const hasUnsavedChanges = modelDirty || translationDirty || searchDirty || embeddingDirty || proxyDirty;
 
   const applyModelChanges = async () => {
     setSaving(true);
@@ -777,6 +805,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
         translation: normalizedNextTranslation,
         search: normalizedNextSearch,
         embedding: normalizedNextEmbedding,
+        proxy: normalizedNextProxy,
       });
       if (normalizedNextSearch.enabledByDefault !== prevDefault) {
         useAgentStore.getState().setWebSearchEnabled(normalizedNextSearch.enabledByDefault);
@@ -1555,8 +1584,10 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                 <SearchSettingsSection
                   search={normalizedNextSearch}
                   embedding={normalizedNextEmbedding}
+                  proxy={draft.proxy ?? DEFAULT_PROXY_SETTINGS}
                   onChange={setSearch}
                   onEmbeddingChange={setEmbedding}
+                  onProxyChange={setProxy}
                 />
               )}
 
@@ -2074,13 +2105,17 @@ const EMBEDDING_PRESETS: Array<{
 function SearchSettingsSection({
   search,
   embedding,
+  proxy,
   onChange,
   onEmbeddingChange,
+  onProxyChange,
 }: {
   search: SearchSettings;
   embedding: EmbeddingSettings;
+  proxy: ProxySettings;
   onChange: (patch: Partial<SearchSettings>) => void;
   onEmbeddingChange: (patch: Partial<EmbeddingSettings>) => void;
+  onProxyChange: (patch: Partial<ProxySettings>) => void;
 }) {
   const [sourceHint, setSourceHint] = useState<string | null>(null);
   const [testingEmbed, setTestingEmbed] = useState(false);
@@ -2133,6 +2168,51 @@ function SearchSettingsSection({
       <header className="st-header">
         <h2>检索与联网</h2>
       </header>
+
+      <div className="st-block">
+        <div className="st-block-title">网络代理</div>
+        <div className="st-group">
+          <div className="st-row">
+            <div className="st-row-text">
+              <strong>代理模式</strong>
+            </div>
+            <div className="st-seg-pills">
+              {(
+                [
+                  ['system', '跟随系统'],
+                  ['custom', '自定义代理'],
+                  ['direct', '直连'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`st-seg-btn tactile${proxy.mode === id ? ' on' : ''}`}
+                  onClick={() => onProxyChange({ mode: id })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {proxy.mode === 'custom' && (
+            <div className="st-row">
+              <div className="st-row-text">
+                <strong>代理地址</strong>
+              </div>
+              <input
+                className="st-input compact"
+                style={{ width: 280 }}
+                placeholder="http://127.0.0.1:7890"
+                value={proxy.url}
+                onChange={(e) => onProxyChange({ url: e.target.value })}
+                spellCheck={false}
+              />
+            </div>
+          )}
+        </div>
+      </div>
 
       <div className="st-block">
         <div className="st-block-title">语义向量检索</div>
@@ -2807,6 +2887,9 @@ function LibrarySection() {
 
 function UpdateSection() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [diagMsg, setDiagMsg] = useState<string | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
+
   useEffect(() => {
     let active = true;
     void babel.getUpdateStatus().then((s) => {
@@ -2822,52 +2905,112 @@ function UpdateSection() {
   if (!status) return null;
 
   const messages: Record<UpdateStatus['phase'], string> = {
-    disabled: '当前为独立构建，可直接使用新版安装包覆盖升级并保留全部项目数据。',
-    idle: '可手动检查是否有新版本可用。',
+    disabled: '当前为本地构建',
+    idle: '支持从 GitHub Releases 检查更新',
     checking: '正在检查更新…',
-    current: '当前已是最新版本。',
-    available: `发现新版本 ${status.version}。`,
-    downloading: `正在下载更新 ${Math.round(status.percent ?? 0)}%…`,
-    downloaded: `版本 ${status.version} 已下载就绪。`,
-    error: status.message ?? '检查更新失败。',
+    current: '当前已是最新版本',
+    available: `发现新版本 ${status.version}`,
+    downloading: `正在下载 ${Math.round(status.percent ?? 0)}%…`,
+    downloaded: `版本 ${status.version} 已就绪`,
+    error: status.message ?? '检查更新失败',
+  };
+
+  const handleExportDiag = async () => {
+    if (!babel.exportDiagnosticLogs) return;
+    setExportingDiag(true);
+    setDiagMsg(null);
+    try {
+      const res = await babel.exportDiagnosticLogs();
+      if (res.saved && res.path) {
+        setDiagMsg(`已导出：${res.path}`);
+      }
+    } catch (err) {
+      setDiagMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingDiag(false);
+    }
   };
 
   return (
     <div className="st-block">
-      <div className="st-block-title">版本与更新</div>
+      <div className="st-block-title">版本与诊断</div>
       <div className="st-group">
         <div className="st-row">
           <div className="st-row-text">
             <strong>BabelPaper v{status.currentVersion}</strong>
             <span role="status">{messages[status.phase]}</span>
           </div>
-          {['idle', 'current', 'error'].includes(status.phase) && (
-            <button
-              type="button"
+          <div className="st-inline-actions">
+            {babel.exportDiagnosticLogs && (
+              <button
+                type="button"
+                className="st-pill-btn tactile"
+                disabled={exportingDiag}
+                onClick={() => void handleExportDiag()}
+              >
+                {exportingDiag ? '导出中…' : '导出诊断日志'}
+              </button>
+            )}
+            {['idle', 'current', 'error'].includes(status.phase) && (
+              <button
+                type="button"
+                className="st-pill-btn tactile"
+                onClick={() => void babel.checkForUpdates().then(setStatus)}
+              >
+                检查更新
+              </button>
+            )}
+            {status.phase === 'available' && (
+              <button
+                type="button"
+                className="st-pill-btn primary tactile"
+                onClick={() => void babel.downloadUpdate().then(setStatus)}
+              >
+                下载更新
+              </button>
+            )}
+            {status.phase === 'downloaded' && (
+              <button
+                type="button"
+                className="st-pill-btn primary tactile"
+                onClick={() => void babel.installUpdate()}
+              >
+                重启安装
+              </button>
+            )}
+          </div>
+        </div>
+
+        {diagMsg && (
+          <div className="st-row">
+            <span style={{ fontSize: 12, color: 'var(--accent)' }}>{diagMsg}</span>
+          </div>
+        )}
+
+        <div className="st-row">
+          <div className="st-row-text">
+            <strong>开源仓库 · MIT License</strong>
+          </div>
+          <div className="st-inline-actions">
+            <a
               className="st-pill-btn tactile"
-              onClick={() => void babel.checkForUpdates().then(setStatus)}
+              style={{ textDecoration: 'none' }}
+              href="https://github.com/laohanhahaha/BabelPaper"
+              target="_blank"
+              rel="noreferrer"
             >
-              检查更新
-            </button>
-          )}
-          {status.phase === 'available' && (
-            <button
-              type="button"
-              className="st-pill-btn primary tactile"
-              onClick={() => void babel.downloadUpdate().then(setStatus)}
+              GitHub 仓库
+            </a>
+            <a
+              className="st-pill-btn tactile"
+              style={{ textDecoration: 'none' }}
+              href="https://github.com/laohanhahaha/BabelPaper/issues"
+              target="_blank"
+              rel="noreferrer"
             >
-              下载更新
-            </button>
-          )}
-          {status.phase === 'downloaded' && (
-            <button
-              type="button"
-              className="st-pill-btn primary tactile"
-              onClick={() => void babel.installUpdate()}
-            >
-              重启安装
-            </button>
-          )}
+              反馈 Issue
+            </a>
+          </div>
         </div>
       </div>
     </div>

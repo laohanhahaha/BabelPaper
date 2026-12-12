@@ -11,8 +11,8 @@
 - **多语言双模式结构保持阅读（`Ctrl+M`）**：支持英/中/日/韩/德/法/西/俄多语种源/目标切换、4 档译文风格与自定义提示词、全局共享术语库（CSV/TSV/JSON 导入导出）以及译文行内微调；支持「原版坐标对照」与「中文手册精排」（跨页断句与续表缝合）、双栏划词双向联动批注、护眼亮度同步与纯译文/双语 A4 PDF 导出。
 - **超长文档懒解析、全量向量建库与跨库语义检索**：40 页以上按需懒解析 + HTTP `206` 分片加载；基于 `node:sqlite` 融合 FTS5 BM25、技术符号表、意图门控目录/附注与稠密向量（支持 OpenAI/Gemini/Ollama 及按需下载的本地离线 ONNX）4 路 RRF，支持单文档无上限全量后台向量建库进度控制与全库跨文档混合语义检索。
 - **自适应三层多 Agent 与多论文专题对比**：按复杂度路由同轮并行快路径 + 表格单元格溯源计算沙箱（Tier 1）、只读子 Agent 扇出（Tier 2）与两阶段盲态核验（Tier 3）；支持**多论文研究专题工作区**与 `/compare` 条件对齐跨文献对比矩阵，支持 `[p.N]` 及 `[doc:<id> p.N]` 跨文档直跳原页。
-- **扫描件轻量视觉转录与学术文献生态**：纯扫描页或坏字形公式页支持调用现有 BYOK 多模态模型按需 OCR 转录并写入 FTS5/翻译链路；内置合集管理、DOI/arXiv 元数据自动补全、BibTeX/RIS 双向导入导出与**本机 Zotero 快照只读导入**；会话内同步支持图片/CSV/XLSX/DOCX/PPTX/代码与五大免 Key 学术库检索。
-- **本地托管与安全隔离**：导入的 PDF 按 SHA-256 去重独立落盘（支持跨盘安全迁移），支持 Markdown、PDF 与 `.pptx` 导出；API Key 经 Electron `safeStorage` 加密且仅单向注入引擎进程，本机 API 绑定 `127.0.0.1` 随机端口与 256-bit 令牌校验。
+- **扫描件轻量视觉转录与外部文献库生态**：纯扫描页或坏字形公式页支持调用现有 BYOK 多模态模型按需 OCR 转录并写入 FTS5/翻译链路；内置合集管理、DOI/arXiv 元数据自动补全，以及统一的**外部文献库导入向导**（支持本机 Zotero 快照只读直连、EndNote/Mendeley/JabRef `.bib`/`.ris`/`.xml` 含附件导入与本地论文目录递归扫描）；会话内同步支持图片/CSV/XLSX/DOCX/PPTX/代码与五大免 Key 学术库检索。
+- **本地托管、代理适配与安全隔离**：导入的 PDF 按 SHA-256 去重独立落盘（支持跨盘安全迁移），支持 Markdown、PDF 与 `.pptx` 导出；内置系统代理 / 自定义 HTTP(S) 代理 / 直连切换与一键导出自动脱敏诊断日志；API Key 经 Electron `safeStorage` 加密且仅单向注入引擎进程，本机 API 绑定 `127.0.0.1` 随机端口与 256-bit 令牌校验。
 
 ## 系统架构
 
@@ -33,7 +33,16 @@
 | **反事实删页防幻觉**（15 对真实 SEC 财报） | 30 组对照 | — | — | 完整版 86.7% | 删页指缺 86.7% · **记忆编造泄漏 0%** |
 | **顶会学术论文**（Transformer / ResNet） | 27 页 · 16 题 | 88.1%（Hit@5 92.9%） | **100.0%** | **93.8%**（均分 96.9%） | 中问英答 100% · 拒答 100% |
 
-## 快速开始
+## 下载与安装
+
+可前往 [GitHub Releases](https://github.com/laohanhahaha/BabelPaper/releases) 下载由 GitHub Actions 自动编译的各平台安装包（附 `SHA256SUMS.txt`）：
+
+- **Windows (`x64`)**：下载 `BabelPaper-*-x64-setup.exe` 安装。开源构建未附带商业证书，首次运行若弹出蓝色 SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可。
+- **macOS (`Apple Silicon` / `Intel`)**：下载对应 `.dmg` 拖入 `/Applications`；若首次打开提示“无法验证开发者 / 已损坏”，在终端执行 `xattr -cr /Applications/BabelPaper.app` 即可解除隔离标记。
+- **Linux (`x64`)**：提供 `.AppImage` 与 `.deb` 安装包。
+- **网络代理与排障**：国内网络环境下可在「设置 → 检索与联网 → 网络代理」选择「跟随系统」或填入本地代理（如 `http://127.0.0.1:7890`）；反馈 Issue 时可在「设置 → 快捷键与关于 → 导出诊断日志」一键生成已自动脱敏 API Key 的 `.zip` 诊断包。
+
+## 从源码构建
 
 环境要求：Node.js `>= 24`（内置 `node:sqlite`）、pnpm `10.x`。
 
@@ -87,3 +96,7 @@ benchmarks/
 相关文档：[前端设计](docs/frontend-design.md) · [后端设计](docs/backend-design.md) · [内嵌 Harness](docs/pi-harness-design.md) · [开发状态记录](docs/development-status.md)
 
 </details>
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。所有 API Key 与文档数据均保存在用户本机，无任何后台遥测或第三方云端同步。

@@ -1,6 +1,13 @@
 {
   "name": "babelpaper",
   "private": true,
+  "license": "MIT",
+  "author": "laohanhahaha",
+  "homepage": "https://github.com/laohanhahaha/BabelPaper",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/laohanhahaha/BabelPaper.git"
+  },
   "packageManager": "pnpm@10.26.2",
   "scripts": {
     "dev": "pnpm --filter @babelpaper/desktop dev",

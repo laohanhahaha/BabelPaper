@@ -6,12 +6,14 @@ import {
   DEFAULT_DARK_BRIGHTNESS,
   DEFAULT_EMBEDDING_SETTINGS,
   DEFAULT_LIGHT_BRIGHTNESS,
+  DEFAULT_PROXY_SETTINGS,
   DEFAULT_SEARCH_SETTINGS,
   DEFAULT_SETTINGS,
   clampBrightness,
   type ApiKeyStatus,
   type AppSettings,
 } from '../shared/ipc';
+import { normalizeProxySettings } from '../shared/proxyConfig';
 import { isValidKeyScope, normalizeEmbeddingSettings } from '../shared/providerResolution';
 
 const settingsPath = () => join(app.getPath('userData'), 'settings.json');
@@ -49,6 +51,7 @@ export function loadSettings(): AppSettings {
     translation: normalizeTranslationConfig(stored.translation),
     search: { ...DEFAULT_SEARCH_SETTINGS, ...stored.search },
     embedding: normalizeEmbeddingSettings(stored.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
+    proxy: normalizeProxySettings(stored.proxy ?? DEFAULT_PROXY_SETTINGS),
     libraryDir,
     lightBrightness: clampBrightness(stored.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS),
     darkBrightness: clampBrightness(stored.darkBrightness, DEFAULT_DARK_BRIGHTNESS),
@@ -63,6 +66,7 @@ export function saveSettings(settings: AppSettings): void {
     translation: normalizeTranslationConfig(settings.translation),
     search: { ...DEFAULT_SEARCH_SETTINGS, ...settings.search },
     embedding: normalizeEmbeddingSettings(settings.embedding ?? DEFAULT_EMBEDDING_SETTINGS),
+    proxy: normalizeProxySettings(settings.proxy ?? DEFAULT_PROXY_SETTINGS),
     libraryDir,
     lightBrightness: clampBrightness(settings.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS),
     darkBrightness: clampBrightness(settings.darkBrightness, DEFAULT_DARK_BRIGHTNESS),

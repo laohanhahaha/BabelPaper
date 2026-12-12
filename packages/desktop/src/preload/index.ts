@@ -24,6 +24,7 @@ const api: BabelApi = {
   pickDirectory: (title) => ipcRenderer.invoke('dialog:pickDir', title),
   relocateLibrary: (input) => ipcRenderer.invoke('library:relocate', input),
   exportTranslatedPdf: (input) => ipcRenderer.invoke('export:pdf', input),
+  exportDiagnosticLogs: () => ipcRenderer.invoke('diagnostics:export'),
   syncTitleBarOverlay: (input) => ipcRenderer.send('window:syncTitleBar', input),
   getUpdateStatus: () => ipcRenderer.invoke('update:get'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),

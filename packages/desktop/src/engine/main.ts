@@ -21,12 +21,20 @@ import {
   type EngineConfig,
   type HarnessClient,
 } from '@babelpaper/engine';
+import type { ProxyMode } from '../shared/proxyConfig';
+import { applyNodeEnvProxy } from '../shared/proxyConfig';
 import type { ResolvedEmbeddingRuntimeConfig } from '../shared/providerResolution';
+import { RollingFileLogger, installProcessErrorHooks } from '../main/diagnosticLogger';
 import { startLocalApiServer, type LocalApiHandle } from './localApiServer';
 
 export type HostMessage =
-  | { type: 'init'; projectsDir: string; libraryDir: string; onnxCacheDir?: string; fakeModel: boolean }
-  | { type: 'configure'; config: EngineConfig; embedding?: ResolvedEmbeddingRuntimeConfig | null }
+  | { type: 'init'; projectsDir: string; libraryDir: string; onnxCacheDir?: string; logsDir?: string; fakeModel: boolean }
+  | {
+      type: 'configure';
+      config: EngineConfig;
+      embedding?: ResolvedEmbeddingRuntimeConfig | null;
+      proxy?: { mode: ProxyMode; effectiveUrl: string | null };
+    }
   | { type: 'connect' }
   | { type: 'evidenceResult'; requestId: string; result?: RenderedEvidence; error?: string }
   /** Settle in-flight attempts, close the project databases and exit. */
@@ -38,6 +46,22 @@ let agent: DocumentAgent | null = null;
 let apiHandle: LocalApiHandle | null = null;
 let pendingConfig: EngineConfig | null = null;
 let onnxCacheDir: string | undefined;
+let engineLogger: RollingFileLogger | null = null;
+let activeProxyMode: ProxyMode = 'system';
+const rawNodeFetch = globalThis.fetch.bind(globalThis);
+const electronNetFetch = net.fetch as unknown as typeof globalThis.fetch;
+
+/**
+ * Dynamic outbound fetch wrapper:
+ * - `'system'` delegates to `electron.net.fetch` (native OS WinINET/macOS/PAC support)
+ * - `'custom'` and `'direct'` delegate to Node 24 `fetch` backed by live-updated `EnvHttpProxyAgent`
+ */
+const routedFetch: typeof globalThis.fetch = (input, init) => {
+  if (activeProxyMode === 'custom' || activeProxyMode === 'direct') {
+    return rawNodeFetch(input, init);
+  }
+  return electronNetFetch(input, init);
+};
 const evidenceRuns = new Map<string, { resolve(value: RenderedEvidence): void; reject(error: Error): void }>();
 
 function renderEvidence(input: EvidenceRenderInput, signal: AbortSignal): Promise<RenderedEvidence> {
@@ -119,6 +143,21 @@ process.parentPort.on('message', (event) => {
   switch (message.type) {
     case 'init': {
       onnxCacheDir = message.onnxCacheDir;
+      if (message.logsDir && !engineLogger) {
+        engineLogger = new RollingFileLogger(message.logsDir, 'engine');
+        installProcessErrorHooks(engineLogger, 'engine');
+        const origWarn = console.warn.bind(console);
+        const origErr = console.error.bind(console);
+        console.warn = (...args: unknown[]) => {
+          engineLogger?.warn('console', ...args);
+          origWarn(...args);
+        };
+        console.error = (...args: unknown[]) => {
+          engineLogger?.error('console', ...args);
+          origErr(...args);
+        };
+        engineLogger.info('init', `Engine utilityProcess booted (Node ${process.versions.node})`);
+      }
       const requestedLatency = Number(process.env.BABEL_FAKE_LATENCY_MS);
       const latencyMs =
         process.env.BABEL_FAKE_LATENCY_MS !== undefined && Number.isFinite(requestedLatency)
@@ -143,8 +182,8 @@ process.parentPort.on('message', (event) => {
         resolveSearchIndexPath: (docId) => activeLib.searchIndexPath(docId),
         getGlobalGlossary: (targetLang) => activeLib.store.listGlobalGlossaryForTarget(targetLang),
         driverFactory: fake ? async () => fake : undefined,
-        // Electron's fetch honours the system proxy configuration.
-        piOptions: { fetch: net.fetch as unknown as typeof globalThis.fetch },
+        // Routed fetch honours system OS proxy, custom HTTP(S) proxy, or explicit direct mode.
+        piOptions: { fetch: routedFetch },
         renderEvidence,
       });
       if (pendingConfig) harness.configure(pendingConfig);
@@ -152,6 +191,7 @@ process.parentPort.on('message', (event) => {
       void startLocalApiServer({ harness, library: activeLib, agent })
         .then((handle) => {
           apiHandle = handle;
+          engineLogger?.info('localApi', `Local API listening on ${handle.baseUrl}`);
           process.parentPort.postMessage({ type: 'apiReady', baseUrl: handle.baseUrl, token: handle.token });
         })
         .catch((error) => {
@@ -160,7 +200,14 @@ process.parentPort.on('message', (event) => {
       break;
     }
     case 'configure': {
-      const electronFetch = net.fetch as unknown as typeof globalThis.fetch;
+      if (message.proxy) {
+        activeProxyMode = message.proxy.mode;
+        applyNodeEnvProxy(message.proxy.mode, message.proxy.effectiveUrl);
+        engineLogger?.info(
+          'proxy',
+          `Proxy configured: mode=${message.proxy.mode}${message.proxy.effectiveUrl ? ` url=${message.proxy.effectiveUrl}` : ''}`,
+        );
+      }
       const embeddingProvider = message.embedding
         ? message.embedding.protocol === 'local-onnx'
           ? new LocalOnnxEmbeddingProvider({
@@ -173,7 +220,7 @@ process.parentPort.on('message', (event) => {
               baseUrl: message.embedding.baseUrl,
               model: message.embedding.model,
               apiKey: message.embedding.apiKey,
-              fetch: electronFetch,
+              fetch: routedFetch,
             })
         : null;
       const cfg: EngineConfig = {
@@ -183,7 +230,7 @@ process.parentPort.on('message', (event) => {
           ? {
               searchConfig: {
                 ...message.config.searchConfig,
-                fetch: electronFetch,
+                fetch: routedFetch,
               },
             }
           : {}),
