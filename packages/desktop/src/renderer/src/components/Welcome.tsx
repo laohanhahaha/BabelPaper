@@ -314,9 +314,9 @@ export function Welcome() {
                   <IconGlobe size={13} />
                   <span>联网</span>
                 </button>
-                <span className="home-scope-hint">
-                  {extraFiles.length > 0 ? `已附带 ${extraFiles.length} 个补充文件` : '按需精翻 · 零自动扣费'}
-                </span>
+                {extraFiles.length > 0 && (
+                  <span className="home-scope-hint">已附带 {extraFiles.length} 个文件</span>
+                )}
               </div>
 
               <div className="home-composer-right">
@@ -427,12 +427,12 @@ export function Welcome() {
                   <button
                     type="button"
                     className="home-dock-btn"
-                    title="从 Zotero、EndNote、Mendeley、JabRef、NoteExpress、BibTeX/RIS 或本地论文文件夹批量导入"
+                    title="从外部文献库导入"
                     disabled={loading || launching}
                     onClick={() => setExternalImportOpen(true)}
                   >
                     <IconFolder size={13} />
-                    <span>从外部文献库导入</span>
+                    <span>导入文献库</span>
                   </button>
                   <button
                     type="button"

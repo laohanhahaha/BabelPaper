@@ -25,7 +25,7 @@ import {
 import { useAgentStore } from '../store/agentStore';
 import { useDocumentStore } from '../store/documentStore';
 import { GlassSelect, type GlassSelectOption } from './GlassSelect';
-import { IconCheck, IconChevronDown, IconChevronRight, IconPlus, IconSparkle, IconTrash } from './icons';
+import { IconCheck, IconChevronDown, IconChevronRight, IconPlus, IconTrash } from './icons';
 
 const LAYER_LABELS: Record<MemoryLayer, string> = {
   profile: '用户画像 (L1)',
@@ -214,16 +214,12 @@ export function MemorySkillsSection() {
     <section className="st-pane">
       <header className="st-header">
         <h2>记忆与技能</h2>
-        <p>
-          基于 SQLite + FTS5 的三层长期记忆（用户画像 / 跨文档情景 / 当前文档工作记忆）与渐进式披露技能库（Progressive
-          Disclosure Skills）。
-        </p>
       </header>
 
       {/* -------------------------------------------------- Section 1: 3-Layer Memory */}
       <div className="st-block">
         <div className="st-block-head-row">
-          <div className="st-block-title">三层长期记忆（Memory Engine）</div>
+          <div className="st-block-title">长期记忆</div>
           <button
             type="button"
             className="btn small"
@@ -326,9 +322,7 @@ export function MemorySkillsSection() {
           {loadingMem ? (
             <p className="muted small ms-empty">正在读取记忆索引…</p>
           ) : memories.length === 0 ? (
-            <p className="muted small ms-empty">
-              暂无匹配记忆。你可以点击上方快捷芯片写入偏好，或在对话中直接告诉 Agent「记住我喜欢先看架构图再看公式」。
-            </p>
+            <p className="muted small ms-empty">暂无记忆</p>
           ) : (
             <ul className="ms-list">
               {memories.map((m) => (
@@ -395,7 +389,7 @@ export function MemorySkillsSection() {
       {/* -------------------------------------------------- Section 2: Progressive Disclosure Skills */}
       <div className="st-block">
         <div className="st-block-head-row">
-          <div className="st-block-title">领域技能库（Progressive Disclosure Skills）</div>
+          <div className="st-block-title">领域技能库</div>
           <button
             type="button"
             className="btn small"
@@ -404,16 +398,11 @@ export function MemorySkillsSection() {
               setSkillError(null);
             }}
           >
-            <IconPlus size={12} /> {addingSkill ? '收起' : '新建自定义技能'}
+            <IconPlus size={12} /> {addingSkill ? '收起' : '新建技能'}
           </button>
         </div>
 
         <div className="st-group ms-card">
-          <p className="muted small ms-skill-hint">
-            <IconSparkle size={12} /> Tier 0 仅向模型暴露轻量化目录索引（~220 tokens），不膨胀上下文；仅当输入{' '}
-            <code>/指令</code>、在输入框选中技能，或 Agent 按需调用 <code>load_skill</code> 时才载入完整 SOP。
-          </p>
-
           {savedSkillMsg && (
             <div className="ms-toast">
               <IconCheck size={13} /> {savedSkillMsg}

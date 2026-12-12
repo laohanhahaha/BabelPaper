@@ -65,19 +65,15 @@ export function ResearchWorkspaceModal({
   };
 
   return (
-    <Modal title={existing ? '编辑多论文研究专题' : '新建多论文研究专题'} onClose={onClose} width={580}>
+    <Modal title={existing ? '编辑研究专题' : '新建研究专题'} onClose={onClose} width={540}>
       <form onSubmit={(e) => void handleSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <p className="muted small" style={{ margin: 0 }}>
-          将 2–10 篇相关论文或芯片手册组成专题工作区，Agent 会自动跨文献并行检索并支持 <code>/compare</code> 生成条件对齐对比矩阵与可点击的跨文档页码溯源。
-        </p>
-
         <label className="small" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <span>专题名称</span>
           <input
             className="st-input"
             required
             maxLength={120}
-            placeholder="例如：轻量超分 Transformer 横向对比 / MCU SPI+DMA 架构选型"
+            placeholder="输入专题名称"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             autoFocus
@@ -85,12 +81,12 @@ export function ResearchWorkspaceModal({
         </label>
 
         <label className="small" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <span>核心研究问题（可选）</span>
+          <span>研究问题（可选）</span>
           <textarea
             className="st-input"
             rows={2}
             maxLength={800}
-            placeholder="例如：对比这些方法在 Set5/Urban100 4× 超分任务下的参数量、FLOPs、PSNR 与推理延迟差异"
+            placeholder="输入对比或研究问题"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
           />

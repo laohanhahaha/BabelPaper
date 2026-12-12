@@ -417,7 +417,7 @@ function InspectorOverview() {
           <div className="ov-actions">
             {!vecStatus.enabled ? (
               <p className="ov-empty" style={{ margin: 0 }}>
-                未启用向量模型 · 可在「设置 → 检索与联网」开启本地 ONNX 或 HTTP Embedding。
+                未启用向量模型
               </p>
             ) : (
               <>

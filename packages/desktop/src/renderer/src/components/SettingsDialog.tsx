@@ -869,7 +869,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                 <section className="st-pane">
                   <header className="st-header">
                     <h2>外观与布局</h2>
-                    <p>调整护眼纸张色调、浅深色主题与默认阅读交互布局，所有更改即时生效。</p>
                   </header>
 
                   <div className="st-block">
@@ -884,7 +883,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                           <IconBook size={18} />
                         </span>
                         <strong>沉浸对开 · 灵动胶囊</strong>
-                        <span>97% 全出血零中缝双栏纸面，底部悬浮提问胶囊按需展开为玻璃抽屉。</span>
                       </button>
 
                       <button
@@ -896,7 +894,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                           <IconColumns size={18} />
                         </span>
                         <strong>并排分栏 · 边读边问</strong>
-                        <span>双栏对开与右侧研读对话栏常驻并排，支持拖动中线自由调节比例。</span>
                       </button>
                     </div>
                   </div>
@@ -907,7 +904,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                       <div className="st-row">
                         <div className="st-row-text">
                           <strong>界面明暗主题</strong>
-                          <span>深色模式下左右 PDF 与译文同步低眩光暗灰纸面，保持插图原色不反相。</span>
                         </div>
                         <div className="st-seg-pills">
                           {(
@@ -932,7 +928,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                   </div>
 
                   <div className="st-block">
-                    <div className="st-block-title">护眼亮度调节（浅深色独立记忆）</div>
+                    <div className="st-block-title">护眼亮度调节</div>
                     <div className="st-group">
                       {(() => {
                         const lightVal = clampBrightness(stored.lightBrightness, DEFAULT_LIGHT_BRIGHTNESS);
@@ -942,7 +938,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                             <div className="st-row">
                               <div className="st-row-text">
                                 <strong>浅色模式亮度</strong>
-                                <span>默认 86% 柔和护眼；从深色切到浅色时自动缓慢适应过渡，避免白屏刺眼。</span>
                               </div>
                               <div className="st-brightness-ctl">
                                 <input
@@ -979,7 +974,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                             <div className="st-row">
                               <div className="st-row-text">
                                 <strong>深色模式亮度</strong>
-                                <span>深夜关灯阅读时可进一步压暗整窗亮度，与浅色亮度互不影响。</span>
                               </div>
                               <div className="st-brightness-ctl">
                                 <input
@@ -1044,7 +1038,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                     <>
                       <header className="st-header">
                         <h2>模型服务</h2>
-                        <p>支持添加多个官方或自定义模型提供商，各自独立保存加密 API Key 与模型列表，并在输入框中按分组自由切换。</p>
                       </header>
 
                       <div className="st-block">
@@ -1162,7 +1155,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
                         <header className="st-header st-header-compact">
                           <h2>{editingProfile.name.trim() || '新建模型提供商'}</h2>
-                          <p>该提供商独立保存加密 API Key、端点地址与模型清单，并在模型选择菜单中作为一个独立分组显示。</p>
                         </header>
 
                         <div className="st-block">
@@ -1170,8 +1162,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                           <div className="st-group">
                             <div className="st-row">
                               <div className="st-row-text">
-                                <strong>提供商名称（分组名）</strong>
-                                <span>显示在提供商卡片与输入框分组菜单顶部，便于区分官方与不同中转。</span>
+                                <strong>提供商名称</strong>
                               </div>
                               <input
                                 className="st-input compact"
@@ -1187,7 +1178,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                             <div className="st-row">
                               <div className="st-row-text">
                                 <strong>协议适配器</strong>
-                                <span>按该接口支持的底层协议选择（OpenAI Responses / Anthropic / Gemini / 兼容协议）。</span>
                               </div>
                               <GlassSelect
                                 variant="pill"
@@ -1223,8 +1213,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
                             <div className="st-row">
                               <div className="st-row-text">
-                                <strong>快速填充常用预设</strong>
-                                <span>一键设置常见国内/官方服务商协议与端点。</span>
+                                <strong>常用预设</strong>
                               </div>
                               <div className="st-inline-actions">
                                 {(
@@ -1257,8 +1246,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
                             <div className="st-row st-row-stack">
                               <div className="st-row-text">
-                                <strong>API Key（独立加密保存）</strong>
-                                <span>仅绑定当前提供商分组，保存在本机系统钥匙串中，界面进程不读取明文。</span>
+                                <strong>API Key</strong>
                               </div>
                               <div className="st-key-bar">
                                 {editKeyStatus?.configured ? (
@@ -1305,13 +1293,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                             <div className="st-row st-row-stack">
                               <div className="st-row-text">
                                 <strong>Base URL</strong>
-                                <span>
-                                  {editingProfile.protocol === 'gemini'
-                                    ? 'Gemini 需包含版本路径（如 /v1beta），且中转须支持 Gemini 原生协议。'
-                                    : editingProfile.protocol === 'anthropic'
-                                      ? '填写服务根地址（不含 /v1/messages），须支持 Messages 协议。'
-                                      : '留空使用官方地址，也可填写兼容对应协议的自建/中转端点。'}
-                                </span>
                               </div>
                               <input
                                 className="st-input"
@@ -1355,10 +1336,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                               </button>
                             </div>
                           </div>
-
-                          <p className="st-block-desc">
-                            此处配置的模型会归类在「{editingProfile.name.trim() || PROVIDER_SHORT_LABELS[editingProfile.protocol]}」分组下，并按各自的「思考等级」动态呈现滑块档位。
-                          </p>
 
                           {fetchModelsError && <div className="st-fetch-error">{fetchModelsError}</div>}
 
@@ -1587,16 +1564,14 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                 <section className="st-pane">
                   <header className="st-header">
                     <h2>翻译与排版</h2>
-                    <p>控制多语言翻译方向、译文风格、全局共享术语库、并发翻译与后台审校预算。</p>
                   </header>
 
                   <div className="st-block">
-                    <div className="st-block-title">多语言与翻译风格</div>
+                    <div className="st-block-title">语言与风格</div>
                     <div className="st-group">
                       <div className="st-row">
                         <div className="st-row-text">
-                          <strong>源语言（原文档语种）</strong>
-                          <span>默认自动检测，支持英、中、日、韩、德、法、西、俄语文献与手册。</span>
+                          <strong>源语言</strong>
                         </div>
                         <select
                           className="st-input"
@@ -1615,8 +1590,7 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
                       <div className="st-row">
                         <div className="st-row-text">
-                          <strong>目标语言（译文语种）</strong>
-                          <span>更改后对新启动的翻译与重译段落生效；已有缓存段落可按需重译。</span>
+                          <strong>目标语言</strong>
                         </div>
                         <select
                           className="st-input"
@@ -1635,16 +1609,14 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
 
                       <div className="st-row">
                         <div className="st-row-text">
-                          <strong>译文风格预设</strong>
-                          <span>
-                            {TRANSLATION_STYLE_PRESETS.find((p) => p.id === normalizedNextTranslation.style)?.description}
-                          </span>
+                          <strong>译文风格</strong>
                         </div>
                         <div className="st-seg-pills">
                           {TRANSLATION_STYLE_PRESETS.map((preset) => (
                             <button
                               key={preset.id}
                               type="button"
+                              title={preset.description}
                               className={`st-seg-btn tactile${normalizedNextTranslation.style === preset.id ? ' on' : ''}`}
                               onClick={() => setTranslation({ style: preset.id })}
                             >
@@ -1657,13 +1629,12 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                       <div className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
                         <div className="st-row-text">
                           <strong>自定义翻译要求（可选）</strong>
-                          <span>附加到系统提示词中，如“保留芯片外设英文缩写”“面向金融分析读者”等（不影响公式与引用保护）。</span>
                         </div>
                         <textarea
                           className="st-input"
                           rows={2}
                           maxLength={MAX_CUSTOM_TRANSLATION_INSTRUCTIONS}
-                          placeholder="例如：保留所有英文专有名词并在首次出现时括注；技术参数严格保留原单位…"
+                          placeholder="输入附加翻译要求"
                           value={normalizedNextTranslation.customInstructions}
                           onChange={(e) => setTranslation({ customInstructions: e.target.value })}
                         />
@@ -1674,23 +1645,20 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                   <GlobalGlossarySection />
 
                   <div className="st-block">
-                    <div className="st-block-title">排版与审校管道</div>
+                    <div className="st-block-title">排版与审校</div>
                     <div className="st-group">
                       <ToggleRow
                         title="AI 辅助结构排版"
-                        desc="当前页优先优化中文换行与字号缩放，减少与插图或相邻栏的重叠。"
                         checked={draft.model.modelLayout ?? true}
                         onChange={(v) => setModel({ modelLayout: v })}
                       />
                       <ToggleRow
-                        title="首次解析时检查复杂源页"
-                        desc="仅针对原生 PDF 解析不确定的多栏复杂页调用多模态纠偏。"
+                        title="首次解析检查复杂源页"
                         checked={draft.model.sourceLayoutRepair ?? false}
                         onChange={(v) => setModel({ sourceLayoutRepair: v })}
                       />
                       <ToggleRow
                         title="译后视觉截图审校"
-                        desc="按需将渲染后的页面与批注截图交给多模态模型抽检并局部修复。"
                         checked={draft.model.visualReview ?? true}
                         onChange={(v) => setModel({ visualReview: v })}
                       />
@@ -1698,12 +1666,11 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                   </div>
 
                   <div className="st-block">
-                    <div className="st-block-title">并发与推理策略</div>
+                    <div className="st-block-title">并发与推理</div>
                     <div className="st-group">
                       <div className="st-row">
                         <div className="st-row-text">
                           <strong>同时翻译并发块数</strong>
-                          <span>按顺序并行流式译出多个段落块（默认 4，范围 1–16）。</span>
                         </div>
                         <input
                           type="number"
@@ -1720,7 +1687,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                       <div className="st-row">
                         <div className="st-row-text">
                           <strong>推理强度策略</strong>
-                          <span>自动策略按版面复杂度动态升档；固定策略始终使用下方所选档位。</span>
                         </div>
                         <div className="st-seg-pills">
                           {(
@@ -1748,11 +1714,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                               {phase === 'translation' ? '翻译推理' : '审校推理'}
                               {executionInput.reasoningPolicy === 'adaptive' ? '上限' : '强度'}
                             </strong>
-                            <span>
-                              {phase === 'translation'
-                                ? '影响长难句术语对齐与公式上下文语义准确度。'
-                                : '影响复杂双栏页视觉排版审校的思考深度。'}
-                            </span>
                           </div>
                           <div className="st-seg-pills">
                             {(
@@ -1879,7 +1840,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                 <section className="st-pane">
                   <header className="st-header">
                     <h2>快捷键与关于</h2>
-                    <p>高频阅读与检索快捷键速查，以及当前版本更新状态。</p>
                   </header>
 
                   {SHORTCUT_GROUPS.map((group) => (
@@ -1890,7 +1850,6 @@ function SettingsWindow({ onClose }: { onClose: () => void }) {
                           <div className="st-row" key={item.label}>
                             <div className="st-row-text">
                               <strong>{item.label}</strong>
-                              <span>{item.desc}</span>
                             </div>
                             <div className="st-kbd-group">
                               {item.keys.map((k) => (
@@ -1952,7 +1911,7 @@ function ToggleRow({
   onChange,
 }: {
   title: string;
-  desc: string;
+  desc?: string;
   checked: boolean;
   onChange: (value: boolean) => void;
 }) {
@@ -1960,7 +1919,7 @@ function ToggleRow({
     <div className="st-row">
       <div className="st-row-text">
         <strong>{title}</strong>
-        <span>{desc}</span>
+        {desc && <span>{desc}</span>}
       </div>
       <button
         type="button"
@@ -2072,7 +2031,7 @@ const EMBEDDING_PRESETS: Array<{
 }> = [
   {
     id: 'local-onnx',
-    label: '本地离线 ONNX（零 Key，按需下载）',
+    label: '本地 ONNX',
     protocol: 'local-onnx',
     baseUrl: '',
     model: 'Xenova/multilingual-e5-small',
@@ -2096,7 +2055,7 @@ const EMBEDDING_PRESETS: Array<{
   },
   {
     id: 'ollama',
-    label: '本地 Ollama（零 Key）',
+    label: '本地 Ollama',
     protocol: 'openai',
     baseUrl: 'http://127.0.0.1:11434/v1',
     model: 'nomic-embed-text',
@@ -2173,15 +2132,13 @@ function SearchSettingsSection({
     <section className="st-pane">
       <header className="st-header">
         <h2>检索与联网</h2>
-        <p>配置本地 4 路混合检索的语义向量接口，以及模型原生联网与五大开放学术文献库。</p>
       </header>
 
       <div className="st-block">
-        <div className="st-block-title">本地文档语义向量检索（4 路 Hybrid RRF）</div>
+        <div className="st-block-title">语义向量检索</div>
         <div className="st-group">
           <ToggleRow
-            title="启用稠密向量语义通道"
-            desc="开启后在 FTS5 全文、技术符号表与目录通道基础上叠加语义向量，显著提升中文搜英文论文及同义表述召回。"
+            title="启用向量语义检索"
             checked={embedding.enabled}
             onChange={(enabled) => {
               setEmbedTestMsg(null);
@@ -2193,8 +2150,7 @@ function SearchSettingsSection({
             <>
               <div className="st-row st-row-stack">
                 <div className="st-row-text">
-                  <strong>常用预设一键填入</strong>
-                  <span>支持 SiliconFlow、OpenAI、Gemini、DashScope 及本机 Ollama（无需 Key）。</span>
+                  <strong>常用预设</strong>
                 </div>
                 <div className="st-inline-actions" style={{ flexWrap: 'wrap', gap: 6 }}>
                   {EMBEDDING_PRESETS.map((preset) => (
@@ -2221,7 +2177,6 @@ function SearchSettingsSection({
               <div className="st-row">
                 <div className="st-row-text">
                   <strong>接口协议</strong>
-                  <span>支持 OpenAI 兼容、Gemini 原生，或本地 ONNX 零 Key 离线推理（首次开启时按需下载至用户目录，不占安装包体积）。</span>
                 </div>
                 <div className="st-seg-pills">
                   {(
@@ -2261,13 +2216,12 @@ function SearchSettingsSection({
                 <>
                   <div className="st-row">
                     <div className="st-row-text">
-                      <strong>HuggingFace 镜像地址（可选）</strong>
-                      <span>国内网络首次按需下载 ONNX 权重可填 `https://hf-mirror.com`；下载完成后缓存在用户数据目录离线复用。</span>
+                      <strong>镜像地址（可选）</strong>
                     </div>
                     <input
                       className="st-input compact"
                       style={{ width: 280 }}
-                      placeholder="https://hf-mirror.com（留空走官方源）"
+                      placeholder="https://hf-mirror.com"
                       value={embedding.remoteHost ?? ''}
                       onChange={(e) => {
                         setEmbedTestMsg(null);
@@ -2280,8 +2234,7 @@ function SearchSettingsSection({
               ) : (
                 <div className="st-row">
                   <div className="st-row-text">
-                    <strong>Embedding Base URL</strong>
-                    <span>自动补全 `/embeddings`（Ollama 本地填 `http://127.0.0.1:11434/v1`）。</span>
+                    <strong>Base URL</strong>
                   </div>
                   <input
                     className="st-input compact"
@@ -2300,11 +2253,6 @@ function SearchSettingsSection({
               <div className="st-row">
                 <div className="st-row-text">
                   <strong>向量模型 ID</strong>
-                  <span>
-                    {embedding.protocol === 'local-onnx'
-                      ? '默认 `Xenova/multilingual-e5-small`（384 维中英双语量化模型，约 115MB，首次使用时按需下载）。'
-                      : '推荐使用中英双语表现出色的 `BAAI/bge-m3` 或 `text-embedding-3-small`。'}
-                  </span>
                 </div>
                 <input
                   className="st-input compact"
@@ -2323,7 +2271,6 @@ function SearchSettingsSection({
                 <div className="st-row">
                   <div className="st-row-text">
                     <strong>鉴权方式</strong>
-                    <span>可单独保存加密 Key、复用当前主模型 Key，或对本地 Ollama 免鉴权。</span>
                   </div>
                   <div className="st-seg-pills">
                     {(
@@ -2353,7 +2300,6 @@ function SearchSettingsSection({
                 <div className="st-row st-row-stack">
                   <div className="st-row-text">
                     <strong>Embedding API Key</strong>
-                    <span>仅保存在系统加密钥匙串中，绝不暴露给渲染进程。</span>
                   </div>
                   <ScopedApiKeyBar scope={EMBEDDING_KEY_SCOPE} placeholder="sk-..." />
                 </div>
@@ -2363,15 +2309,11 @@ function SearchSettingsSection({
                 <div className="st-row">
                   <div className="st-row-text">
                     <strong>连通性检测</strong>
-                    <span>
-                      {embedTestMsg ? (
-                        <span style={{ color: embedTestMsg.ok ? 'var(--accent)' : 'var(--danger, #e5534b)' }}>
-                          {embedTestMsg.text}
-                        </span>
-                      ) : (
-                        '发送一条短文本测试向量维度与响应延迟（独立 Key 请先点「保存密钥」）。'
-                      )}
-                    </span>
+                    {embedTestMsg && (
+                      <span style={{ color: embedTestMsg.ok ? 'var(--accent)' : 'var(--danger, #e5534b)' }}>
+                        {embedTestMsg.text}
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2389,57 +2331,37 @@ function SearchSettingsSection({
       </div>
 
       <div className="st-block">
-        <div className="st-block-title">通用联网策略</div>
+        <div className="st-block-title">联网检索</div>
         <div className="st-group">
           <ToggleRow
-            title="新会话默认开启联网与文献检索"
-            desc="开启后可在输入框一键启停；Agent 将按需检索最新网页、标准规范与关联论文。"
+            title="新会话默认开启联网"
             checked={search.enabledByDefault}
             onChange={(v) => onChange({ enabledByDefault: v })}
           />
 
           <div className="st-row">
             <div className="st-row-text">
-              <strong>通用联网检索引擎</strong>
-              <span>{selectedProvider.desc}</span>
+              <strong>联网检索引擎</strong>
             </div>
             <GlassSelect
               variant="pill"
               align="right"
-              menuMinWidth={304}
+              menuMinWidth={260}
               ariaLabel="通用联网检索引擎"
               value={search.webProvider}
               options={WEB_SEARCH_PROVIDERS.map((p) => ({
                 value: p.id,
                 label: p.id === 'native' ? '模型厂商原生联网' : p.label,
-                badge: p.id === 'native' ? '推荐 · 零 Key' : undefined,
-                desc: p.desc,
+                badge: p.id === 'native' ? '推荐' : undefined,
               }))}
               onChange={(webProvider) => onChange({ webProvider })}
             />
           </div>
 
-          {search.webProvider === 'native' ? (
-            <div className="st-row st-row-stack">
-              <div className="st-search-note">
-                <strong>已自动适配五大厂商原生服务端联网参数</strong>
-                <div className="st-search-vendors">
-                  <span>OpenAI · web_search</span>
-                  <span>Anthropic · web_search_20250305</span>
-                  <span>Gemini · googleSearch</span>
-                  <span>DeepSeek · deepseek_web_search</span>
-                  <span>StepFun · /v1/search</span>
-                </div>
-                <p>
-                  直接使用当前模型分组的 API Key，无需额外注册；若第三方中转不支持服务端联网参数，将自动静默降级并保留学术文献工具，不影响正常对话。
-                </p>
-              </div>
-            </div>
-          ) : (
+          {search.webProvider !== 'native' && (
             <div className="st-row st-row-stack">
               <div className="st-row-text">
                 <strong>{selectedProvider.label} API Key</strong>
-                <span>{selectedProvider.keyHint}</span>
               </div>
               <ScopedApiKeyBar
                 scope={`search:${selectedProvider.id}`}
@@ -2451,7 +2373,6 @@ function SearchSettingsSection({
           <div className="st-row">
             <div className="st-row-text">
               <strong>单次检索返回条数</strong>
-              <span>控制每次联网或文献检索返回给模型阅读的最高结果数（默认 6，范围 3–15）。</span>
             </div>
             <input
               type="number"
@@ -2471,7 +2392,7 @@ function SearchSettingsSection({
 
       <div className="st-block">
         <div className="st-block-head">
-          <div className="st-block-title">学术文献检索引擎（零 Key 开箱即用）</div>
+          <div className="st-block-title">学术文献源</div>
           {sourceHint && <span className="st-search-warn">{sourceHint}</span>}
         </div>
         <div className="st-group">
@@ -2479,7 +2400,6 @@ function SearchSettingsSection({
             <ToggleRow
               key={src.id}
               title={src.title}
-              desc={src.desc}
               checked={search.literatureSources.includes(src.id)}
               onChange={(v) => toggleLiteratureSource(src.id, v)}
             />
@@ -2487,12 +2407,11 @@ function SearchSettingsSection({
 
           <div className="st-row st-row-stack">
             <div className="st-row-text">
-              <strong>Semantic Scholar API Key（可选 · 提速）</strong>
-              <span>不填也可免费使用公共额度；填写个人 Key 可显著提升并发与限流配额。</span>
+              <strong>Semantic Scholar API Key（可选）</strong>
             </div>
             <ScopedApiKeyBar
               scope="search:semantic_scholar"
-              placeholder="可选，留空默认使用免费公共接口"
+              placeholder="可选"
             />
           </div>
         </div>
@@ -2651,7 +2570,6 @@ function LibrarySection() {
     <section className="st-pane">
       <header className="st-header">
         <h2>文档库与存储</h2>
-        <p>导入的 PDF 按 SHA-256 哈希去重托管在本地项目目录，支持一键迁移至非系统盘，原文件移动或改名不会断链。</p>
       </header>
 
       {stats ? (
@@ -2824,20 +2742,18 @@ function LibrarySection() {
         <div className="st-group">
           <div className="st-row">
             <div className="st-row-text">
-              <strong>正在读取托管库统计…</strong>
-              <span>统计原 PDF 与 SQLite FTS5 索引占用情况。</span>
+              <strong>正在读取统计…</strong>
             </div>
           </div>
         </div>
       )}
 
       <div className="st-block">
-        <div className="st-block-title">外部文献库导入与引用导出</div>
+        <div className="st-block-title">外部文献库</div>
         <div className="st-group">
           <div className="st-row">
             <div className="st-row-text">
-              <strong>从其他文献管理软件或本地目录导入</strong>
-              <span>支持 Zotero（本地只读直连）、EndNote / Mendeley / JabRef / NoteExpress（.bib / .ris / .xml 含附件 PDF）及本地论文文件夹（含 Calibre / EndNote .Data/PDF），按 SHA-256 自动去重。</span>
+              <strong>从外部文献库导入</strong>
             </div>
             <div className="st-inline-actions">
               <button
@@ -2845,7 +2761,7 @@ function LibrarySection() {
                 className="st-pill-btn primary tactile"
                 onClick={() => setExternalImportTab('zotero')}
               >
-                从外部文献库导入
+                导入文献库
               </button>
               <button
                 type="button"
@@ -2859,12 +2775,11 @@ function LibrarySection() {
 
           <div className="st-row">
             <div className="st-row-text">
-              <strong>BibTeX / RIS / EndNote XML 快捷导入与导出</strong>
-              <span>一键导入 .bib / .ris / .xml 补全元数据（或附带导入本地 PDF），也可将当前文献库导出为标准 BibTeX / RIS。</span>
+              <strong>BibTeX / RIS / XML</strong>
             </div>
             <div className="st-inline-actions">
               <button type="button" className="st-pill-btn tactile" onClick={() => setExternalImportTab('citation')}>
-                打开 .bib/.ris/.xml 向导
+                导入文件
               </button>
               <a className="st-pill-btn tactile" style={{ textDecoration: 'none' }} href={exportCitationsUrl('bib')} download>
                 导出 BibTeX

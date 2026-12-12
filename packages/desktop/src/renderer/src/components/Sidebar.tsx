@@ -136,11 +136,11 @@ export function Sidebar() {
           <button
             type="button"
             className="rail-nav-item"
-            title="从 Zotero、EndNote、Mendeley、JabRef、BibTeX/RIS 或本地文献文件夹批量导入"
+            title="从外部文献库导入"
             onClick={() => setRailImportOpen(true)}
           >
             <IconFolderPlus size={14} />
-            <span>从外部文献库导入</span>
+            <span>导入文献库</span>
           </button>
         )}
       </div>
@@ -369,7 +369,7 @@ function DocumentProjectsTree() {
                     setExternalImportTab('zotero');
                   }}
                 >
-                  从外部文献库导入（Zotero / EndNote / 文件夹）…
+                  从外部文献库导入…
                 </button>
                 <button
                   type="button"
@@ -379,7 +379,7 @@ function DocumentProjectsTree() {
                     setExternalImportTab('citation');
                   }}
                 >
-                  导入 BibTeX / RIS / EndNote XML…
+                  导入 BibTeX / RIS / XML…
                 </button>
                 <button
                   type="button"
@@ -389,7 +389,7 @@ function DocumentProjectsTree() {
                     setExternalImportTab('folder');
                   }}
                 >
-                  批量扫描本地文献文件夹…
+                  扫描本地文件夹…
                 </button>
                 <a
                   className="proj-popover-item"
@@ -398,7 +398,7 @@ function DocumentProjectsTree() {
                   download
                   onClick={() => setAddOpen(false)}
                 >
-                  导出当前列表为 BibTeX (.bib)
+                  导出 BibTeX (.bib)
                 </a>
                 <a
                   className="proj-popover-item"
@@ -407,7 +407,7 @@ function DocumentProjectsTree() {
                   download
                   onClick={() => setAddOpen(false)}
                 >
-                  导出当前列表为 RIS (.ris)
+                  导出 RIS (.ris)
                 </a>
               </>
             )}

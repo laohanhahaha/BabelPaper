@@ -401,12 +401,8 @@ export function ExternalLibraryImportModal({
   };
 
   return (
-    <Modal title="从外部文献库导入" onClose={onClose} width={680}>
+    <Modal title="从外部文献库导入" onClose={onClose} width={640}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <p className="muted small" style={{ margin: 0 }}>
-          支持 Zotero、EndNote、Mendeley、JabRef、NoteExpress、Papers、Calibre 及任意本地论文目录；全部采用只读访问，导入 PDF 按 SHA-256 自动去重。
-        </p>
-
         {/* Unified source switcher */}
         <div
           role="tablist"
@@ -423,9 +419,9 @@ export function ExternalLibraryImportModal({
         >
           {(
             [
-              { id: 'zotero', label: 'Zotero 本地库', sub: '直连 zotero.sqlite' },
-              { id: 'citation', label: 'BibTeX / RIS / XML', sub: 'EndNote · Mendeley · JabRef' },
-              { id: 'folder', label: '本地文献文件夹', sub: 'EndNote .Data/PDF · Calibre' },
+              { id: 'zotero', label: 'Zotero' },
+              { id: 'citation', label: 'BibTeX / RIS / XML' },
+              { id: 'folder', label: '本地文件夹' },
             ] as const
           ).map((t) => {
             const active = tab === t.id;
@@ -438,21 +434,20 @@ export function ExternalLibraryImportModal({
                 onClick={() => setTab(t.id)}
                 style={{
                   display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'flex-start',
-                  gap: 2,
-                  padding: '7px 10px',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '8px 10px',
                   borderRadius: 8,
                   border: active ? '1px solid var(--accent)' : '1px solid transparent',
                   background: active ? 'var(--bg-panel)' : 'transparent',
                   color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  fontSize: 13,
+                  fontWeight: active ? 600 : 500,
                   cursor: 'pointer',
-                  textAlign: 'left',
                   transition: 'background 0.12s, border-color 0.12s',
                 }}
               >
-                <span style={{ fontSize: 12.5, fontWeight: active ? 600 : 500 }}>{t.label}</span>
-                <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{t.sub}</span>
+                {t.label}
               </button>
             );
           })}
@@ -461,15 +456,11 @@ export function ExternalLibraryImportModal({
         {/* Tab 1: Zotero direct snapshot */}
         {tab === 'zotero' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <p className="muted small" style={{ margin: 0 }}>
-              采用临时快照只读读取 <code>zotero.sqlite</code>，绝不锁库、绝不修改原数据，保留作者/年份/DOI/标签与分类。
-            </p>
-
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 className="st-input"
                 style={{ flex: 1 }}
-                placeholder="例如 C:\Users\你的用户名\Zotero"
+                placeholder="Zotero 数据目录（含 zotero.sqlite）"
                 value={zoteroDir}
                 onChange={(e) => setZoteroDir(e.target.value)}
               />
@@ -502,7 +493,7 @@ export function ExternalLibraryImportModal({
 
             {detectedDirs.length > 0 && !zoteroInspected && (
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <span className="muted small">自动检测到本机目录：</span>
+                <span className="muted small">已检测：</span>
                 {detectedDirs.map((d) => (
                   <button
                     key={d}
@@ -633,10 +624,6 @@ export function ExternalLibraryImportModal({
         {/* Tab 2: BibTeX / RIS / EndNote XML */}
         {tab === 'citation' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <p className="muted small" style={{ margin: 0 }}>
-              从 <strong>EndNote、Mendeley、JabRef、NoteExpress、Papers、Citavi</strong> 等导出 <code>.bib</code>、<code>.ris</code> 或 EndNote <code>.xml</code> 文件，可同时自动导入条目中关联的本地 PDF 并补全标题/作者/年份/DOI/标签。
-            </p>
-
             <input
               ref={citFileRef}
               type="file"
@@ -660,28 +647,30 @@ export function ExternalLibraryImportModal({
               <button type="button" className="btn primary" onClick={() => citFileRef.current?.click()}>
                 选择 .bib / .ris / .xml 文件…
               </button>
-              <span className="muted small">
-                {citFileName ? `已选择：${citFileName}（${Math.max(1, Math.round(citContent.length / 1024))} KB）` : '尚未选择文献库导出文件'}
-              </span>
+              {citFileName && (
+                <span className="muted small">
+                  {citFileName}（{Math.max(1, Math.round(citContent.length / 1024))} KB）
+                </span>
+              )}
             </div>
 
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
               <input
                 type="checkbox"
                 checked={citImportPdfs}
                 onChange={(e) => setCitImportPdfs(e.target.checked)}
               />
-              <span>自动导入条目关联的本地 PDF 附件（解析 BibTeX <code>file</code>、RIS <code>L1</code>、EndNote <code>internal-pdf</code>）</span>
+              <span>同时导入关联 PDF</span>
             </label>
 
             {citImportPdfs && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span className="small muted">PDF 根目录（可选，例如 EndNote 的 <code>MyLibrary.Data\PDF</code> 或 JabRef/Mendeley 文献目录）：</span>
+                <span className="small">PDF 根目录（可选）</span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="st-input"
                     style={{ flex: 1 }}
-                    placeholder="绝对路径可留空；相对路径或 EndNote internal-pdf 请选根目录"
+                    placeholder="如 EndNote .Data\PDF 或本地文献目录"
                     value={citPdfBaseDir}
                     onChange={(e) => setCitPdfBaseDir(e.target.value)}
                   />
@@ -690,7 +679,7 @@ export function ExternalLibraryImportModal({
                       type="button"
                       className="btn"
                       onClick={async () => {
-                        const picked = await pickAnyDir('选择文献库对应的 PDF 根目录（如 EndNote .Data/PDF）');
+                        const picked = await pickAnyDir('选择 PDF 根目录');
                         if (picked) setCitPdfBaseDir(picked);
                       }}
                     >
@@ -702,10 +691,10 @@ export function ExternalLibraryImportModal({
             )}
 
             <label className="small" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span className="muted">归入指定文献合集（可选）</span>
+              <span>归入合集（可选）</span>
               <input
                 className="st-input"
-                placeholder="例如：EndNote 导入 / Mendeley 综述库"
+                placeholder="输入合集名称"
                 value={citCollectionName}
                 onChange={(e) => setCitCollectionName(e.target.value)}
               />
@@ -717,10 +706,10 @@ export function ExternalLibraryImportModal({
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
               <div style={{ display: 'flex', gap: 6 }}>
                 <a className="btn ghost" style={{ textDecoration: 'none' }} href={exportCitationsUrl('bib')} download>
-                  <IconDownload size={12} /> 导出全库 BibTeX
+                  <IconDownload size={12} /> 导出 BibTeX
                 </a>
                 <a className="btn ghost" style={{ textDecoration: 'none' }} href={exportCitationsUrl('ris')} download>
-                  <IconDownload size={12} /> 导出全库 RIS
+                  <IconDownload size={12} /> 导出 RIS
                 </a>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
@@ -731,7 +720,7 @@ export function ExternalLibraryImportModal({
                   disabled={importingCit || !citContent.trim()}
                   onClick={() => void handleImportCitation()}
                 >
-                  {importingCit ? '导入中…' : '开始导入文献库'}
+                  {importingCit ? '导入中…' : '开始导入'}
                 </button>
               </div>
             </div>
@@ -741,15 +730,11 @@ export function ExternalLibraryImportModal({
         {/* Tab 3: Local PDF folder batch import */}
         {tab === 'folder' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <p className="muted small" style={{ margin: 0 }}>
-              直接扫描任意本地论文文件夹（如 <strong>EndNote <code>*.Data/PDF</code>、Calibre 书库、Mendeley 本地目录、自建论文文件夹</strong>），支持按子文件夹自动创建合集，并自动匹配同目录 <code>.bib</code>/<code>.ris</code>/<code>.xml</code> 元数据。
-            </p>
-
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 className="st-input"
                 style={{ flex: 1 }}
-                placeholder="例如 D:\Papers 或 C:\Users\你的用户名\Documents\MyLibrary.Data\PDF"
+                placeholder="本地 PDF 文件夹路径"
                 value={folderDir}
                 onChange={(e) => setFolderDir(e.target.value)}
               />
@@ -846,7 +831,7 @@ export function ExternalLibraryImportModal({
 
                 <input
                   className="st-input compact"
-                  placeholder="可选：统一归入合集名称（留空则仅按子目录归类）"
+                  placeholder="归入合集（可选）"
                   value={folderColName}
                   onChange={(e) => setFolderColName(e.target.value)}
                 />

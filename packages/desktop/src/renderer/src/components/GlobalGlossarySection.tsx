@@ -107,7 +107,7 @@ export function GlobalGlossarySection() {
   return (
     <div className="st-block">
       <div className="st-block-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <span>全局共享术语库（跨文档自动生效 · {entries.length} 条）</span>
+        <span>全局术语库（{entries.length}）</span>
         <div style={{ display: 'flex', gap: 6 }}>
           <input
             ref={fileRef}
@@ -145,14 +145,10 @@ export function GlobalGlossarySection() {
       </div>
 
       <div className="st-group" style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <p className="muted small" style={{ margin: 0 }}>
-          所有论文与手册在翻译时会自动合并全局术语；若单篇文档内配置了同名术语，则以单篇文档为准。
-        </p>
-
         <form onSubmit={(e) => void handleSave(e)} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 110px 115px auto', gap: 6 }}>
           <input
             className="st-input"
-            placeholder="原文术语（如 Attention）"
+            placeholder="原文术语"
             required
             maxLength={200}
             value={source}
@@ -160,7 +156,7 @@ export function GlobalGlossarySection() {
           />
           <input
             className="st-input"
-            placeholder="固定译法（如 注意力机制）"
+            placeholder="固定译法"
             required
             maxLength={200}
             value={target}
