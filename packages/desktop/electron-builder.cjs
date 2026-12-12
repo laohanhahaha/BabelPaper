@@ -36,7 +36,6 @@ module.exports = {
   },
   linux: {
     executableName: 'babelpaper',
-    packageName: 'babelpaper',
     category: 'Office',
     icon: 'build/icon.png',
     maintainer: 'laohanhahaha <161525884+laohanhahaha@users.noreply.github.com>',
@@ -47,6 +46,9 @@ module.exports = {
       { target: 'deb', arch: ['x64'] },
     ],
     artifactName: 'BabelPaper-${version}-${arch}.${ext}',
+  },
+  deb: {
+    packageName: 'babelpaper',
   },
   fileAssociations: [
     { ext: 'pdf', name: 'PDF Document', description: 'Portable Document Format', mimeType: 'application/pdf', role: 'Viewer' },
