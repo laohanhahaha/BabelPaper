@@ -80,6 +80,7 @@ export function Sidebar() {
   const doc = useDocumentStore((s) => s.doc);
   const settings = useSettingsStore((s) => s.settings);
   const saveSettings = useSettingsStore((s) => s.save);
+  const [railZoteroOpen, setRailZoteroOpen] = useState(false);
 
   const isDark =
     settings.theme === 'dark' ||
@@ -132,6 +133,17 @@ export function Sidebar() {
           <span>导入 PDF</span>
           <span className="rail-nav-kbd">Ctrl+O</span>
         </button>
+        {hasEngineApi && (
+          <button
+            type="button"
+            className="rail-nav-item"
+            title="从本机 Zotero 文献库只读导入 PDF、元数据、标签与分类"
+            onClick={() => setRailZoteroOpen(true)}
+          >
+            <IconFolderPlus size={14} />
+            <span>从 Zotero 导入</span>
+          </button>
+        )}
       </div>
 
       <div className="panel-tabs">
@@ -160,6 +172,12 @@ export function Sidebar() {
           {isDark ? <IconSun size={14} /> : <IconMoon size={14} />}
         </button>
       </div>
+      {railZoteroOpen && (
+        <ZoteroImportModal
+          onClose={() => setRailZoteroOpen(false)}
+          onImported={() => void useAgentStore.getState().refreshWorkspace()}
+        />
+      )}
     </aside>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -47,7 +47,15 @@ import { EMBEDDING_KEY_SCOPE, normalizeEmbeddingSettings } from '../../../shared
 import { useAgentStore } from '../store/agentStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUiStore, type SettingsTab } from '../store/uiStore';
-import { babel, fetchLibraryStats, hasEngineApi, initEngineApi, resetEngineApiCache } from '../platform';
+import {
+  babel,
+  exportCitationsUrl,
+  fetchLibraryStats,
+  hasEngineApi,
+  importCitationsText,
+  initEngineApi,
+  resetEngineApiCache,
+} from '../platform';
 import {
   PROVIDER_CATALOG,
   PROVIDER_SHORT_LABELS,
@@ -78,6 +86,7 @@ import {
 import { GlassSelect, type GlassSelectOption } from './GlassSelect';
 import { MemorySkillsSection } from './MemorySkillsSection';
 import { GlobalGlossarySection } from './GlobalGlossarySection';
+import { ZoteroImportModal } from './LibraryAcademicModals';
 
 const PROVIDERS = PROVIDER_CATALOG;
 
@@ -2580,6 +2589,9 @@ function LibrarySection() {
   const [removeOld, setRemoveOld] = useState(false);
   const [relocating, setRelocating] = useState(false);
   const [relocateMsg, setRelocateMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [zoteroOpen, setZoteroOpen] = useState(false);
+  const [bibMsg, setBibMsg] = useState<string | null>(null);
+  const bibFileRef = useRef<HTMLInputElement>(null);
 
   const reloadStats = async () => {
     const next = await fetchLibraryStats().catch(() => null);
@@ -2820,6 +2832,74 @@ function LibrarySection() {
             </div>
           </div>
         </div>
+      )}
+
+      <div className="st-block">
+        <div className="st-block-title">外部文献管理库接入（Zotero / BibTeX / RIS）</div>
+        <div className="st-group">
+          <div className="st-row">
+            <div className="st-row-text">
+              <strong>从本机 Zotero 文献库只读导入</strong>
+              <span>自动检测本机 Zotero 目录或手动选择，按临时快照只读读取 zotero.sqlite（绝不锁库），导入 PDF、作者、年份、DOI、标签与分类。</span>
+            </div>
+            <button type="button" className="st-pill-btn primary tactile" onClick={() => setZoteroOpen(true)}>
+              打开 Zotero 导入向导
+            </button>
+          </div>
+
+          <div className="st-row">
+            <div className="st-row-text">
+              <strong>BibTeX / RIS 文献元数据导入导出</strong>
+              <span>导入 .bib / .ris 自动匹配并补全已有 PDF 元数据，或一键导出全库引用。</span>
+            </div>
+            <div className="st-inline-actions">
+              <input
+                ref={bibFileRef}
+                type="file"
+                accept=".bib,.ris,.txt"
+                style={{ display: 'none' }}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  try {
+                    const text = await file.text();
+                    const fmt = file.name.toLowerCase().endsWith('.ris') ? 'ris' : 'bib';
+                    const res = await importCitationsText(text, fmt);
+                    useAgentStore.setState({ projects: res.projects });
+                    setBibMsg(`已解析 ${res.parsed} 条记录，成功补全 ${res.matched} 篇文献元数据`);
+                  } catch (err) {
+                    setBibMsg(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+              />
+              <button type="button" className="st-pill-btn tactile" onClick={() => bibFileRef.current?.click()}>
+                导入 .bib / .ris
+              </button>
+              <a className="st-pill-btn tactile" style={{ textDecoration: 'none' }} href={exportCitationsUrl('bib')} download>
+                导出 BibTeX
+              </a>
+              <a className="st-pill-btn tactile" style={{ textDecoration: 'none' }} href={exportCitationsUrl('ris')} download>
+                导出 RIS
+              </a>
+            </div>
+          </div>
+
+          {bibMsg && (
+            <div className="st-row">
+              <span style={{ fontSize: 12, color: 'var(--accent)' }}>{bibMsg}</span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {zoteroOpen && (
+        <ZoteroImportModal
+          onClose={() => setZoteroOpen(false)}
+          onImported={() => {
+            void Promise.all([reloadStats(), useAgentStore.getState().refreshWorkspace()]);
+          }}
+        />
       )}
     </section>
   );

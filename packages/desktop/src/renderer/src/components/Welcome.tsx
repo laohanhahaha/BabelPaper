@@ -17,10 +17,12 @@ import { importAdditionalPdfs, openFile, openPdf } from '../actions';
 import {
   fetchManagedDocPdf,
   fetchWebPaper,
+  hasEngineApi,
   isWebDevServer,
   readDroppedFile,
   type WebPaperEntry,
 } from '../platform';
+import { ZoteroImportModal } from './LibraryAcademicModals';
 import {
   IconArrowUp,
   IconBrandFolio,
@@ -66,6 +68,7 @@ export function Welcome() {
   const [dragging, setDragging] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
+  const [zoteroOpen, setZoteroOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -418,6 +421,29 @@ export function Welcome() {
                 <IconUpload size={13} />
                 <span>导入 PDF</span>
               </button>
+
+              {hasEngineApi && (
+                <>
+                  <button
+                    type="button"
+                    className="home-dock-btn"
+                    title="只读扫描本机 Zotero 数据目录并批量导入 PDF、元数据与分类"
+                    disabled={loading || launching}
+                    onClick={() => setZoteroOpen(true)}
+                  >
+                    <IconFolder size={13} />
+                    <span>从 Zotero 导入</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="home-dock-btn"
+                    title="展开左侧栏查看文献合集、多论文专题与 BibTeX/RIS 管理"
+                    onClick={() => useUiStore.getState().set({ leftOpen: true, leftTab: 'workspace' })}
+                  >
+                    <span>文献库与专题</span>
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="home-dock-right">
@@ -445,6 +471,16 @@ export function Welcome() {
           </p>
         )}
       </div>
+
+      {zoteroOpen && (
+        <ZoteroImportModal
+          onClose={() => setZoteroOpen(false)}
+          onImported={() => {
+            void useAgentStore.getState().refreshWorkspace();
+            useUiStore.getState().set({ leftOpen: true, leftTab: 'workspace' });
+          }}
+        />
+      )}
     </div>
   );
 }

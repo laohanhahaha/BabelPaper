@@ -2053,6 +2053,7 @@
   border-top: none;
   background: var(--bg-panel);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -2062,6 +2063,7 @@
 .home-dock-left,
 .home-dock-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -2080,6 +2082,7 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: 12.5px;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.12s, color 0.12s;
 }
