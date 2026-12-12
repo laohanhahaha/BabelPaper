@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "author": "laohanhahaha",
+  "author": "laohanhahaha <161525884+laohanhahaha@users.noreply.github.com>",
+  "desktopName": "babelpaper.desktop",
   "homepage": "https://github.com/laohanhahaha/BabelPaper",
   "repository": {
     "type": "git",

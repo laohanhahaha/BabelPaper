@@ -114,6 +114,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
+          if [ -d release ]; then mv release/* . && rmdir release; fi
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 

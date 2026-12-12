@@ -82,6 +82,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Linux AppImage runtime (libfuse2)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse2
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
@@ -96,6 +102,8 @@ jobs:
 
       - name: Build installer
         run: ${{ matrix.cmd }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4

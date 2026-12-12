@@ -1,3 +1,4 @@
+const { existsSync } = require('node:fs');
 const { resolve } = require('node:path');
 
 // Publishing is explicit; a local build never uploads release artifacts.
@@ -16,7 +17,9 @@ module.exports = {
   asar: true,
   asarUnpack: ['**/*.node'],
   npmRebuild: false, // Canvas uses Node-API binaries, SQLite is built into Electron.
-  ...(process.platform === 'win32' || process.platform === 'linux'
+  ...(!process.env.CI &&
+  (process.platform === 'win32' || process.platform === 'linux') &&
+  existsSync(resolve(__dirname, 'node_modules/electron/dist'))
     ? { electronDist: resolve(__dirname, 'node_modules/electron/dist') }
     : {}),
   artifactName: 'BabelPaper-${version}-${arch}-setup.${ext}',
@@ -34,6 +37,9 @@ module.exports = {
   linux: {
     category: 'Office',
     icon: 'build/icon.png',
+    maintainer: 'laohanhahaha <161525884+laohanhahaha@users.noreply.github.com>',
+    synopsis: 'Structure-preserving AI paper translator',
+    syncDesktopName: true,
     target: [
       { target: 'AppImage', arch: ['x64'] },
       { target: 'deb', arch: ['x64'] },
@@ -41,7 +47,7 @@ module.exports = {
     artifactName: 'BabelPaper-${version}-${arch}.${ext}',
   },
   fileAssociations: [
-    { ext: 'pdf', name: 'PDF Document', description: 'Portable Document Format', role: 'Viewer' },
+    { ext: 'pdf', name: 'PDF Document', description: 'Portable Document Format', mimeType: 'application/pdf', role: 'Viewer' },
   ],
   nsis: { oneClick: false, perMachine: false, allowElevation: false,
     allowToChangeInstallationDirectory: true, createDesktopShortcut: true,
