@@ -23,6 +23,7 @@ import {
   type WebPaperEntry,
 } from '../platform';
 import { ExternalLibraryImportModal } from './LibraryAcademicModals';
+import { FirstRunSetupCard } from './FirstRunSetupCard';
 import {
   IconArrowUp,
   IconBrandFolio,
@@ -463,6 +464,8 @@ export function Welcome() {
               )}
             </div>
           </div>
+
+          {!keyConfigured && <FirstRunSetupCard />}
         </div>
 
         {(hint || loadError) && (

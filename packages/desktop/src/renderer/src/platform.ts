@@ -226,6 +226,11 @@ export function exportManagedDocUrl(docId: string): string {
   return engineApiUrl(`/api/web/workspace/${encodeURIComponent(docId)}/export`, true);
 }
 
+/** Downloads a copy of the original PDF with BabelPaper highlights & notes written as standard ISO PDF annotations. */
+export function exportAnnotatedPdfUrl(docId: string): string {
+  return engineApiUrl(`/api/web/workspace/${encodeURIComponent(docId)}/annotated-pdf`, true);
+}
+
 /** Exports translated or bilingual PDF via Electron native `printToPDF` (or opens printable view in browser dev mode). */
 export async function exportDocumentPdf(
   input: import('../../shared/ipc').PdfExportRequest,

@@ -40,6 +40,7 @@ interface OpenDoc {
   name: string;
   data: Uint8Array;
   managedDocId?: string;
+  password?: string;
   /** Highest persisted sequence applied to the UI. */
   seq: number;
 }
@@ -92,7 +93,7 @@ export class PortEngineClient implements EngineClient {
     if (!doc) return;
     try {
       await this.ensurePort();
-      await this.send({ type: 'openDocument', name: doc.name, data: doc.data, managedDocId: doc.managedDocId });
+      await this.send({ type: 'openDocument', name: doc.name, data: doc.data, managedDocId: doc.managedDocId, password: doc.password });
       await this.resync(doc);
     } catch (error) {
       this.emit({ type: 'error', docId: doc.docId, code: 'internal', message: `重新连接引擎失败：${String(error)}`, retryable: true });
@@ -179,9 +180,9 @@ export class PortEngineClient implements EngineClient {
     if (!req.data && !req.managedDocId) throw new Error('需要文件内容');
     const data = req.data ?? new Uint8Array(0);
     const name = req.path.split(/[\\/]/).pop() ?? req.path;
-    const value = await this.send({ type: 'openDocument', name, data, managedDocId: req.managedDocId });
+    const value = await this.send({ type: 'openDocument', name, data, managedDocId: req.managedDocId, password: req.password });
     if (value?.type !== 'opened') throw new Error('engine did not open the document');
-    const doc: OpenDoc = { docId: value.doc.docId, name, data, managedDocId: req.managedDocId, seq: 0 };
+    const doc: OpenDoc = { docId: value.doc.docId, name, data, managedDocId: req.managedDocId, password: req.password, seq: 0 };
     this.doc = doc;
     await this.resync(doc);
     return value.doc;

@@ -100,6 +100,8 @@ export interface OpenDocumentRequest {
   data?: Uint8Array;
   /** Optional Managed Library docId so local/web engines can open straight from disk without re-uploading bytes. */
   managedDocId?: string;
+  /** Optional user password for encrypted PDFs. */
+  password?: string;
 }
 
 export interface EngineClient {

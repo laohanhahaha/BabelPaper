@@ -15,6 +15,7 @@
     "build": "pnpm --filter @babelpaper/desktop build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
+    "test:e2e": "node scripts/e2e-smoke.mjs",
     "benchmark": "node scripts/benchmark.mjs",
     "eval:rag": "node benchmarks/rag-eval/run.mjs",
     "eval:rag:agentic": "node benchmarks/rag-eval/run.mjs --mode both",

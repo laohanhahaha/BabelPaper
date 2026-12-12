@@ -11,3 +11,4 @@ export * from './modelExecution';
 export * from './manualLayout';
 export * from './translationConfig';
 export * from './glossaryCodec';
+export * from './tokenEstimate';

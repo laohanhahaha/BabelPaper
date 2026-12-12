@@ -32,6 +32,8 @@ export interface OpenedFile {
   url?: string;
   /** Optional Managed Library docId for zero-upload opening on the web dev engine. */
   managedDocId?: string;
+  /** Optional user password for encrypted PDFs. */
+  password?: string;
 }
 
 export type ProviderId = 'anthropic' | 'openai' | 'gemini' | 'openai-compatible' | 'deepseek' | 'stepfun';
@@ -308,6 +310,20 @@ export interface BabelApi {
   exportTranslatedPdf?(input: PdfExportRequest): Promise<PdfExportResult>;
   /** Exports redacted main + engine rolling logs and sanitized environment info as a `.zip` bundle. */
   exportDiagnosticLogs?(): Promise<{ saved?: boolean; canceled?: boolean; path?: string }>;
+  /** Exports a full or database-only Managed Library `.zip` backup archive. */
+  exportLibraryBackup?(input: { includePdfs: boolean }): Promise<{
+    saved?: boolean;
+    canceled?: boolean;
+    path?: string;
+    fileCount?: number;
+    bytes?: number;
+  }>;
+  /** Restores a Managed Library `.zip` backup archive (saving a pre-restore safety snapshot first). */
+  restoreLibraryBackup?(): Promise<{
+    restored?: boolean;
+    canceled?: boolean;
+    restoredFiles?: number;
+  }>;
   /** Synchronizes native Windows/Linux titleBarOverlay colors with the live eye-care dimmer veil. */
   syncTitleBarOverlay?(input: { dark: boolean; paperTone: PaperTone; dimOpacity: number }): void;
   getUpdateStatus(): Promise<UpdateStatus>;

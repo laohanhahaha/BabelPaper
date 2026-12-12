@@ -131,6 +131,11 @@ export {
   type PrintableTranslationInput,
 } from './export/bilingualPrintHtml';
 export {
+  exportAnnotatedPdfBytes,
+  resolveSourceHighlightBoxes,
+  type AnnotatedPdfExportInput,
+} from './export/pdfAnnotationWriter';
+export {
   buildPresentationSpecFromWalkthrough,
   generatePptxBuffer,
   parsePresentationArtifact,

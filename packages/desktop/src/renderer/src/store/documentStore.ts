@@ -76,12 +76,14 @@ export interface DocumentState {
   notices: EngineNotice[];
   loading: boolean;
   loadError: string | null;
+  passwordPrompt: { file: OpenedFile; wrongPassword: boolean } | null;
 
   setEngine(engine: EngineClient): void;
   openFile(file: OpenedFile): Promise<string | null>;
   closeFile(): Promise<void>;
   markRasterReady(pdf: PDFDocumentProxy, pageIndex: number): void;
   dismissNotice(id: number): void;
+  dismissPasswordPrompt(): void;
 }
 
 let pending: EngineEvent[] = [];
@@ -133,6 +135,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   notices: [],
   loading: false,
   loadError: null,
+  passwordPrompt: null,
 
   setEngine(engine) {
     unsubscribe?.();
@@ -157,15 +160,34 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     const { engine } = get();
     if (!engine) throw new Error('engine not initialised');
     await get().closeFile();
-    set({ loading: true, loadError: null, file, rasterReadyPages: new Set() });
+    set({ loading: true, loadError: null, passwordPrompt: null, file, rasterReadyPages: new Set() });
     try {
-      const pdf = await loadPdf(file.url ? { url: file.url } : file.data);
+      const pdf = await loadPdf(file.url ? { url: file.url } : file.data, file.password);
       set({ pdf });
       // The engine emits `documentOpened` (pages) and then streams page layouts.
-      const info = await engine.openDocument({ path: file.path, data: file.data, managedDocId: file.managedDocId });
+      const info = await engine.openDocument({
+        path: file.path,
+        data: file.data,
+        managedDocId: file.managedDocId,
+        password: file.password,
+      });
       return info.docId;
     } catch (error) {
-      set({ loading: false, loadError: error instanceof Error ? error.message : String(error), file: null, pdf: null });
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('PDF_PASSWORD_REQUIRED') || msg.includes('PDF_PASSWORD_INCORRECT')) {
+        set({
+          loading: false,
+          loadError: null,
+          file: null,
+          pdf: null,
+          passwordPrompt: {
+            file,
+            wrongPassword: msg.includes('PDF_PASSWORD_INCORRECT'),
+          },
+        });
+        return null;
+      }
+      set({ loading: false, loadError: msg, file: null, pdf: null });
       return null;
     }
   },
@@ -205,6 +227,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   dismissNotice(id) {
     set((s) => ({ notices: s.notices.filter((n) => n.id !== id) }));
+  },
+
+  dismissPasswordPrompt() {
+    set({ passwordPrompt: null });
   },
 }));
 

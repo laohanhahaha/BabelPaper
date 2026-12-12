@@ -2587,6 +2587,8 @@ function LibrarySection() {
   const [removeOld, setRemoveOld] = useState(false);
   const [relocating, setRelocating] = useState(false);
   const [relocateMsg, setRelocateMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [externalImportTab, setExternalImportTab] = useState<ExternalImportTab | null>(null);
 
   const reloadStats = async () => {
@@ -2824,6 +2826,104 @@ function LibrarySection() {
             <div className="st-row-text">
               <strong>正在读取统计…</strong>
             </div>
+          </div>
+        </div>
+      )}
+
+      {(babel.exportLibraryBackup || babel.restoreLibraryBackup) && (
+        <div className="st-block">
+          <div className="st-block-title">备份与恢复</div>
+          <div className="st-group">
+            <div className="st-row">
+              <div className="st-row-text">
+                <strong>全库打包备份与恢复</strong>
+              </div>
+              <div className="st-inline-actions">
+                {babel.exportLibraryBackup && (
+                  <>
+                    <button
+                      type="button"
+                      className="st-pill-btn primary tactile"
+                      disabled={backupBusy}
+                      onClick={async () => {
+                        setBackupBusy(true);
+                        setBackupMsg(null);
+                        try {
+                          const res = await babel.exportLibraryBackup!({ includePdfs: true });
+                          resetEngineApiCache();
+                          await initEngineApi();
+                          if (res.saved) {
+                            setBackupMsg({ ok: true, text: `已导出全库备份（${res.fileCount ?? 0} 个文件）` });
+                          }
+                        } catch (err) {
+                          setBackupMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                        } finally {
+                          setBackupBusy(false);
+                        }
+                      }}
+                    >
+                      导出全库备份
+                    </button>
+                    <button
+                      type="button"
+                      className="st-pill-btn tactile"
+                      disabled={backupBusy}
+                      onClick={async () => {
+                        setBackupBusy(true);
+                        setBackupMsg(null);
+                        try {
+                          const res = await babel.exportLibraryBackup!({ includePdfs: false });
+                          resetEngineApiCache();
+                          await initEngineApi();
+                          if (res.saved) {
+                            setBackupMsg({ ok: true, text: `已导出数据库备份（${res.fileCount ?? 0} 个文件）` });
+                          }
+                        } catch (err) {
+                          setBackupMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                        } finally {
+                          setBackupBusy(false);
+                        }
+                      }}
+                    >
+                      仅导出数据库
+                    </button>
+                  </>
+                )}
+                {babel.restoreLibraryBackup && (
+                  <button
+                    type="button"
+                    className="st-pill-btn tactile"
+                    disabled={backupBusy}
+                    onClick={async () => {
+                      setBackupBusy(true);
+                      setBackupMsg(null);
+                      try {
+                        const res = await babel.restoreLibraryBackup!();
+                        resetEngineApiCache();
+                        await initEngineApi();
+                        if (res.restored) {
+                          await Promise.all([reloadStats(), useAgentStore.getState().loadLibrary()]);
+                          setBackupMsg({ ok: true, text: `已成功恢复 ${res.restoredFiles ?? 0} 个库文件` });
+                        }
+                      } catch (err) {
+                        setBackupMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                      } finally {
+                        setBackupBusy(false);
+                      }
+                    }}
+                  >
+                    从备份恢复…
+                  </button>
+                )}
+              </div>
+            </div>
+            {backupMsg && (
+              <div className="st-row">
+                <span style={{ fontSize: 12, color: backupMsg.ok ? 'var(--accent)' : 'var(--danger, #e5534b)' }}>
+                  {backupMsg.text}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       )}

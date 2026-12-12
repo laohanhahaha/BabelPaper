@@ -24,6 +24,7 @@ import {
   buildPrintableTranslationHtml,
   detectDefaultZoteroDirs,
   enrichAcademicMetadata,
+  exportAnnotatedPdfBytes,
   exportGlossaryToCsv,
   exportGlossaryToJson,
   importCitationLibrary,
@@ -409,6 +410,57 @@ export async function startLocalApiServer(deps: {
             'Cache-Control': 'no-store',
           });
           res.end(bundle.markdown);
+          return;
+        }
+
+        if (req.method === 'GET' && sub === 'annotated-pdf') {
+          const pdfBytes = library.readSourcePdf(docId);
+          if (!pdfBytes) {
+            sendJson(res, 404, { error: '原 PDF 文件不存在' });
+            return;
+          }
+          const docMeta = store.getDocument(docId);
+          let blocksMap: Record<string, import('@babelpaper/core').Block> = {};
+          let translationsMap: Record<string, { segments: readonly import('@babelpaper/core').Segment[] }> = {};
+          let annotationsList: import('@babelpaper/core').Annotation[] = [];
+
+          const activeSession = harness.getSession(docId);
+          if (activeSession) {
+            const snap = activeSession.snapshot();
+            blocksMap = Object.fromEntries(snap.pageBlocks.flatMap((b) => b ?? []).map((b) => [b.id, b]));
+            translationsMap = snap.translations;
+            annotationsList = snap.annotations;
+          } else {
+            const dbFile = library.projectDbPath(docId);
+            if (existsSync(dbFile)) {
+              const ps = ProjectStore.open(dbFile);
+              try {
+                blocksMap = Object.fromEntries(ps.getBlocks().map((b) => [b.id, b]));
+                annotationsList = ps.getAnnotations();
+              } finally {
+                ps.close();
+              }
+            }
+          }
+
+          const { pdfBytes: outBytes } = await exportAnnotatedPdfBytes({
+            pdfBytes,
+            annotations: annotationsList,
+            blocks: blocksMap,
+            translations: translationsMap,
+          });
+          const baseTitle = (docMeta?.title || docId)
+            .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+            .replace(/\s+/g, '-')
+            .slice(0, 60) || docId;
+          res.writeHead(200, {
+            ...CORS_HEADERS,
+            'Content-Type': 'application/pdf',
+            'Content-Length': String(outBytes.byteLength),
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${baseTitle}-annotated.pdf`)}`,
+            'Cache-Control': 'no-store',
+          });
+          res.end(Buffer.from(outBytes));
           return;
         }
 

@@ -10,17 +10,36 @@ import { getDocument, type PDFDocumentProxy, type PDFPageProxy } from 'pdfjs-dis
 import type { BBox } from '@babelpaper/core';
 import { pdfAssetOptions } from './pdfAssets';
 
-export async function loadPdf(source: Uint8Array | { url: string }): Promise<PDFDocumentProxy> {
-  if (source instanceof Uint8Array) {
-    return getDocument({ data: source.slice(), ...pdfAssetOptions() }).promise;
+export async function loadPdf(
+  source: Uint8Array | { url: string },
+  password?: string,
+): Promise<PDFDocumentProxy> {
+  try {
+    if (source instanceof Uint8Array) {
+      return await getDocument({
+        data: source.slice(),
+        ...(password ? { password } : {}),
+        ...pdfAssetOptions(),
+      }).promise;
+    }
+    return await getDocument({
+      url: source.url,
+      ...(password ? { password } : {}),
+      disableAutoFetch: true,
+      disableStream: false,
+      rangeChunkSize: 65536,
+      ...pdfAssetOptions(),
+    }).promise;
+  } catch (err) {
+    const e = err as { name?: string; code?: number; message?: string };
+    if (e?.name === 'PasswordException' || /PDF_PASSWORD_|No password given/i.test(e?.message ?? '')) {
+      if (e?.code === 2 || /PDF_PASSWORD_INCORRECT|Incorrect Password/i.test(e?.message ?? '')) {
+        throw new Error('PDF_PASSWORD_INCORRECT: PDF 密码错误，请重新输入');
+      }
+      throw new Error('PDF_PASSWORD_REQUIRED: 该 PDF 受密码保护，请输入密码');
+    }
+    throw err;
   }
-  return getDocument({
-    url: source.url,
-    disableAutoFetch: true,
-    disableStream: false,
-    rangeChunkSize: 65536,
-    ...pdfAssetOptions(),
-  }).promise;
 }
 
 const pageCache = new WeakMap<PDFDocumentProxy, Map<number, Promise<PDFPageProxy>>>();

@@ -38,10 +38,10 @@ export interface OpenedSource {
 }
 
 export interface DocumentLoader {
-  load(data: Uint8Array, fileName: string): Promise<OpenedSource>;
+  load(data: Uint8Array, fileName: string, options?: { password?: string }): Promise<OpenedSource>;
 }
 
-export { createAnalysisState, type AnalysisState };
+export { createAnalysisState, loadPdfjs, assetDirs, type AnalysisState };
 
 type Pdfjs = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
 
@@ -158,10 +158,28 @@ async function extractNativeOutline(pdf: Awaited<ReturnType<Pdfjs['getDocument']
 }
 
 export const pdfLoader: DocumentLoader = {
-  async load(data, fileName) {
+  async load(data, fileName, options) {
     const pdfjs = await loadPdfjs();
     // pdf.js transfers the buffer it is given; keep the caller's copy intact.
-    const pdf = await pdfjs.getDocument({ data: data.slice(), cMapPacked: true, verbosity: 0, ...assetDirs() }).promise;
+    let pdf: Awaited<ReturnType<Pdfjs['getDocument']>['promise']>;
+    try {
+      pdf = await pdfjs.getDocument({
+        data: data.slice(),
+        ...(options?.password ? { password: options.password } : {}),
+        cMapPacked: true,
+        verbosity: 0,
+        ...assetDirs(),
+      }).promise;
+    } catch (err) {
+      const e = err as { name?: string; code?: number; message?: string };
+      if (e?.name === 'PasswordException' || /password/i.test(e?.message ?? '')) {
+        if (e?.code === 2) {
+          throw new Error('PDF_PASSWORD_INCORRECT: PDF 密码错误，请重新输入');
+        }
+        throw new Error('PDF_PASSWORD_REQUIRED: 该 PDF 受密码保护，请输入打开密码');
+      }
+      throw err;
+    }
     const [meta, nativeOutline] = await Promise.all([
       pdf.getMetadata().catch(() => null),
       extractNativeOutline(pdf).catch(() => [] as NativeOutlineItem[]),

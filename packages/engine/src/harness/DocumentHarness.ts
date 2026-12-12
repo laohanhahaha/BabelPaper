@@ -215,7 +215,7 @@ export class DocumentHarness {
   private async execute(command: EngineCommand, client: HarnessClient): Promise<CommandResultValue> {
     switch (command.type) {
       case 'openDocument':
-        return { type: 'opened', doc: await this.open(command.name, command.data) };
+        return { type: 'opened', doc: await this.open(command.name, command.data, command.password) };
       case 'closeDocument': {
         const session = this.sessions.get(command.docId);
         this.sessions.delete(command.docId);
@@ -287,7 +287,7 @@ export class DocumentHarness {
    * keyed by the file's hash, so reopening the same paper restores its
    * translations; a renamed copy maps to the same project.
    */
-  private async open(name: string, data: Uint8Array): Promise<import('@babelpaper/core').DocumentInfo> {
+  private async open(name: string, data: Uint8Array, password?: string): Promise<import('@babelpaper/core').DocumentInfo> {
     if (!(data instanceof Uint8Array) || data.byteLength === 0) {
       throw new CommandFailure({ code: 'invalid', message: 'empty file' });
     }
@@ -314,7 +314,7 @@ export class DocumentHarness {
         // Unknown formats must never erase a partially translated project.
         throw new CommandFailure({ code: 'invalid', message: '工程的解析版本不兼容，已保留原工程文件；请使用兼容版本打开。' });
       }
-      const source = await this.loader.load(project ? (store.getAsset(project.fileHash) ?? data) : data, name);
+      const source = await this.loader.load(project ? (store.getAsset(project.fileHash) ?? data) : data, name, { password });
       if (!project) {
         const tCfg = normalizeTranslationConfig(this.config.translationConfig);
         store.transaction(() =>

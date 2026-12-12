@@ -12,7 +12,7 @@
 - **超长文档懒解析、全量向量建库与跨库语义检索**：40 页以上按需懒解析 + HTTP `206` 分片加载；基于 `node:sqlite` 融合 FTS5 BM25、技术符号表、意图门控目录/附注与稠密向量（支持 OpenAI/Gemini/Ollama 及按需下载的本地离线 ONNX）4 路 RRF，支持单文档无上限全量后台向量建库进度控制与全库跨文档混合语义检索。
 - **自适应三层多 Agent 与多论文专题对比**：按复杂度路由同轮并行快路径 + 表格单元格溯源计算沙箱（Tier 1）、只读子 Agent 扇出（Tier 2）与两阶段盲态核验（Tier 3）；支持**多论文研究专题工作区**与 `/compare` 条件对齐跨文献对比矩阵，支持 `[p.N]` 及 `[doc:<id> p.N]` 跨文档直跳原页。
 - **扫描件轻量视觉转录与外部文献库生态**：纯扫描页或坏字形公式页支持调用现有 BYOK 多模态模型按需 OCR 转录并写入 FTS5/翻译链路；内置合集管理、DOI/arXiv 元数据自动补全，以及统一的**外部文献库导入向导**（支持本机 Zotero 快照只读直连、EndNote/Mendeley/JabRef `.bib`/`.ris`/`.xml` 含附件导入与本地论文目录递归扫描）；会话内同步支持图片/CSV/XLSX/DOCX/PPTX/代码与五大免 Key 学术库检索。
-- **本地托管、代理适配与安全隔离**：导入的 PDF 按 SHA-256 去重独立落盘（支持跨盘安全迁移），支持 Markdown、PDF 与 `.pptx` 导出；内置系统代理 / 自定义 HTTP(S) 代理 / 直连切换与一键导出自动脱敏诊断日志；API Key 经 Electron `safeStorage` 加密且仅单向注入引擎进程，本机 API 绑定 `127.0.0.1` 随机端口与 256-bit 令牌校验。
+- **本地托管、备份恢复、代理适配与安全隔离**：导入的 PDF 按 SHA-256 去重独立落盘（支持跨盘安全迁移与一键导出/恢复全库 `.zip` 备份包），支持导出 Markdown、双语 PDF、`.pptx` 以及**写回标准 ISO PDF 批注的原版 PDF**（Zotero / Acrobat 直接可见）；内置系统代理 / 自定义 HTTP(S) 代理 / 直连切换与自动脱敏诊断日志；API Key 经 Electron `safeStorage` 加密且仅单向注入引擎进程。
 
 ## 系统架构
 
@@ -56,9 +56,9 @@ pnpm web
 # 离线模拟引擎启动（无需 API Key，不产生外部请求）
 BABEL_FAKE_MODEL=1 pnpm dev
 
-# 类型检查、测试、构建与 Windows x64 打包
+# 类型检查、单测、真实窗口 E2E 冒烟测试与 Windows x64 打包
 pnpm typecheck && pnpm test
-pnpm build
+pnpm build && pnpm test:e2e
 pnpm package:win
 ```
 

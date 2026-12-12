@@ -21,6 +21,7 @@ import type { VectorIndexStatus } from '@babelpaper/engine';
 import {
   controlVectorIndex,
   deleteGlobalGlossaryEntry,
+  exportAnnotatedPdfUrl,
   exportDocumentPdf,
   exportGlobalGlossaryUrl,
   fetchDocStats,
@@ -658,8 +659,19 @@ function AnnotationList() {
       {saveError && <p role="alert" className="memory-error">{saveError}<button className="link-btn" onClick={() => useAnnotationStore.getState().retrySave()}>重试保存</button></p>}
       <div className="panel-toolbar">
         <input className="search" placeholder="搜索批注" value={query} onChange={(e) => setQuery(e.target.value)} />
+        {hasEngineApi && doc && (
+          <a
+            className="btn ghost"
+            style={{ textDecoration: 'none', fontSize: 11.5, padding: '3px 8px', whiteSpace: 'nowrap' }}
+            href={exportAnnotatedPdfUrl(doc.docId)}
+            download
+            title="导出写回标准 PDF 批注的原版 PDF（Zotero / Acrobat 可见）"
+          >
+            <IconDownload size={12} /> 批注 PDF
+          </a>
+        )}
         <button className="icon-btn" title="复制为 Markdown" onClick={exportMarkdown}>
-          <IconDownload />
+          <IconCopy size={13} />
         </button>
       </div>
       <ul className="anno-list">

@@ -18,6 +18,7 @@ import { ReadingView } from './components/ReadingView';
 import { AgentPane } from './components/AgentPane';
 import { ArtifactModal } from './components/ArtifactModal';
 import { SearchDialog } from './components/SearchDialog';
+import { Modal } from './components/Modal';
 import { Popover } from './components/Popover';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Welcome } from './components/Welcome';
@@ -505,7 +506,59 @@ export function App() {
       <SearchDialog />
       <ArtifactModal />
       <SettingsDialog />
+      <PdfPasswordModal />
       {createPortal(<div className="eye-dimmer-veil" aria-hidden="true" />, document.body)}
     </div>
+  );
+}
+
+function PdfPasswordModal() {
+  const prompt = useDocumentStore((s) => s.passwordPrompt);
+  const dismiss = useDocumentStore((s) => s.dismissPasswordPrompt);
+  const [pwd, setPwd] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  if (!prompt) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pwd) return;
+    setSubmitting(true);
+    const targetFile = prompt.file;
+    const entered = pwd;
+    setPwd('');
+    try {
+      await openFile({ ...targetFile, password: entered }, false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal title="输入 PDF 密码" onClose={dismiss} width={380}>
+      <form onSubmit={(e) => void handleSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <input
+          type="password"
+          className="st-input"
+          placeholder={prompt.file.name}
+          value={pwd}
+          onChange={(e) => setPwd(e.target.value)}
+          autoFocus
+        />
+        {prompt.wrongPassword && (
+          <p role="alert" className="field-error" style={{ margin: 0 }}>
+            密码错误，请重试
+          </p>
+        )}
+        <div className="modal-actions">
+          <button type="button" className="btn" onClick={dismiss}>
+            取消
+          </button>
+          <button type="submit" className="btn primary" disabled={submitting || !pwd}>
+            {submitting ? '解锁中…' : '解锁打开'}
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }

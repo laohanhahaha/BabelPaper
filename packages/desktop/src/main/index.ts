@@ -32,6 +32,7 @@ import {
   syncHostAndEngineProxy,
 } from './engineHost';
 import { executeLibraryRelocation, inspectLibraryDirectory } from './libraryRelocate';
+import { createLibraryBackupArchive, restoreLibraryBackupArchive } from './libraryBackup';
 import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
@@ -602,6 +603,66 @@ function registerIpc(): void {
     });
     await writeFile(picked.filePath, zipBuffer);
     return { saved: true, path: picked.filePath };
+  });
+  ipcMain.handle('library:backup', async (event, input?: { includePdfs?: boolean }) => {
+    const includePdfs = input?.includePdfs !== false;
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const suffix = includePdfs ? 'full' : 'db';
+    const saveOpts: Electron.SaveDialogOptions = {
+      title: includePdfs ? '导出全库备份（含原 PDF）' : '导出译文与数据库备份',
+      defaultPath: `babelpaper-backup-${suffix}-${stamp}.zip`,
+      filters: [{ name: 'BabelPaper 备份包 (.zip)', extensions: ['zip'] }],
+    };
+    const picked = win ? await dialog.showSaveDialog(win, saveOpts) : await dialog.showSaveDialog(saveOpts);
+    if (picked.canceled || !picked.filePath) return { canceled: true };
+
+    const activeDir = getActiveLibraryDir();
+    await stopEngine();
+    try {
+      const { zipBuffer, manifest } = createLibraryBackupArchive(activeDir, {
+        includePdfs,
+        appVersion: app.getVersion(),
+      });
+      await writeFile(picked.filePath, zipBuffer);
+      getMainLogger().info('backup', `Created library backup (${manifest.fileCount} files, includePdfs=${includePdfs})`);
+      return {
+        saved: true,
+        path: picked.filePath,
+        fileCount: manifest.fileCount,
+        bytes: zipBuffer.byteLength,
+      };
+    } finally {
+      await restartEngine();
+    }
+  });
+  ipcMain.handle('library:restore', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const openOpts: Electron.OpenDialogOptions = {
+      title: '选择要恢复的 BabelPaper 备份包 (.zip)',
+      filters: [{ name: 'BabelPaper 备份包 (.zip)', extensions: ['zip'] }],
+      properties: ['openFile'],
+    };
+    const picked = win ? await dialog.showOpenDialog(win, openOpts) : await dialog.showOpenDialog(openOpts);
+    const filePath = picked.filePaths[0];
+    if (picked.canceled || !filePath) return { canceled: true };
+
+    const zipBytes = new Uint8Array(await readFile(filePath));
+    const activeDir = getActiveLibraryDir();
+    const snapshotsDir = join(app.getPath('userData'), 'backups');
+    await stopEngine();
+    try {
+      const result = restoreLibraryBackupArchive(activeDir, zipBytes, {
+        snapshotParentDir: snapshotsDir,
+      });
+      getMainLogger().info('backup', `Restored library backup (${result.restoredFiles} files)`);
+      return {
+        restored: true,
+        restoredFiles: result.restoredFiles,
+      };
+    } finally {
+      await restartEngine();
+    }
   });
 }
 

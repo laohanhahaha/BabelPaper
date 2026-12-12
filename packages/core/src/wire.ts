@@ -22,7 +22,7 @@ export const PROTOCOL_VERSION = 2;
 
 export type EngineCommand =
   /** The UI passes the bytes it already holds; the engine never reads paths the UI names. */
-  | { type: 'openDocument'; name: string; data: Uint8Array; managedDocId?: string }
+  | { type: 'openDocument'; name: string; data: Uint8Array; managedDocId?: string; password?: string }
   | { type: 'closeDocument'; docId: string }
   | { type: 'getSnapshot'; docId: string }
   | { type: 'subscribe'; docId: string; afterSeq: number }
